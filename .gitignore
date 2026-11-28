@@ -3,5 +3,6 @@
 *.db
 *.db-wal
 *.db-shm
+*.keystore
 .DS_Store
 Thumbs.db

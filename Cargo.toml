@@ -69,6 +69,10 @@ name = "android.permission.ACCESS_NETWORK_STATE"
 [package.metadata.android.application]
 label = "Obsidian Chat"
 
+[package.metadata.android.signing.release]
+path = "release.keystore"
+keystore_password = "obsidianchat-release"
+
 [profile.dev]
 debug = "line-tables-only"
 
