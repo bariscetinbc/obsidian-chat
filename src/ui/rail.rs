@@ -1,0 +1,495 @@
+use egui::{
+    Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
+
+use crate::app::ObsidianApp;
+use crate::model::{AccountProvider, ChatFilter, MainView};
+use crate::theme::{
+    Icon, Palette, click_ripple, icon_button, lerp_color, paint_icon, paint_provider_badge,
+};
+
+pub const RAIL_WIDTH: f32 = 54.0;
+
+pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    let mut ctx_edit_id: Option<u64> = None;
+    let mut ctx_link_id: Option<u64> = None;
+    let mut ctx_teams_open_id: Option<u64> = None;
+    let mut ctx_logout_id: Option<u64> = None;
+    let mut ctx_mute_id: Option<u64> = None;
+    let mut ctx_delete_id: Option<u64> = None;
+
+    egui::Panel::left("account-rail")
+        .resizable(false)
+        .exact_size(RAIL_WIDTH)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter().line_segment(
+                [rect.right_top(), rect.right_bottom()],
+                Stroke::new(1.0, palette.outline),
+            );
+
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+
+                // Top: ZapZap-style account switcher with gliding active ring, tactile click ripple,
+                // WhatsApp & Microsoft Teams badges, and right-click context menu (Link/Open, Log Out, Edit, Mute, Delete).
+                let accounts_snapshot: Vec<(
+                    u64,
+                    AccountProvider,
+                    String,
+                    Color32,
+                    bool,
+                    bool,
+                    usize,
+                    bool,
+                )> = app
+                    .accounts
+                    .iter()
+                    .map(|a| {
+                        let logged_in = if a.provider.is_web_app() {
+                            app.teams_status(a.id).is_signed_in()
+                        } else {
+                            app.link_status(a.id).is_connected() || !a.chats.is_empty()
+                        };
+                        (
+                            a.id,
+                            a.provider,
+                            a.name.clone(),
+                            a.color(),
+                            a.enabled,
+                            a.muted,
+                            a.unread_total(),
+                            logged_in,
+                        )
+                    })
+                    .collect();
+
+                let mut selected_center_y: Option<f32> = None;
+
+                for (id, provider, name, color, enabled, muted, unread, logged_in) in
+                    accounts_snapshot
+                {
+                    let webapp_running =
+                        provider.is_web_app() && app.teams_status(id).is_running();
+                    let selected = app.active_account_id == id
+                        && matches!(app.view, MainView::Chats | MainView::Calls);
+                    let (btn_rect, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+                    if selected {
+                        selected_center_y = Some(btn_rect.center().y);
+                    }
+
+                    if ui.is_rect_visible(btn_rect) {
+                        let ctx = ui.ctx();
+                        let hover_t = ctx.animate_bool_with_time(
+                            resp.id.with("hover"),
+                            resp.hovered(),
+                            0.13,
+                        );
+                        let sel_t =
+                            ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
+                        let press_t = ctx.animate_bool_with_time(
+                            resp.id.with("press"),
+                            resp.is_pointer_button_down_on(),
+                            0.08,
+                        );
+                        let ripple = click_ripple(ctx, resp.id, resp.clicked());
+
+                        let draw_rect = btn_rect.shrink(press_t * 1.8);
+                        let base_bg =
+                            lerp_color(Color32::TRANSPARENT, palette.surface_hover, hover_t);
+                        let bg = lerp_color(base_bg, palette.surface, sel_t);
+                        if bg.a() > 0 {
+                            ui.painter()
+                                .rect_filled(draw_rect, CornerRadius::same(11), bg);
+                        }
+
+                        if hover_t > 0.01 && sel_t < 0.99 {
+                            let h_col = lerp_color(
+                                Color32::TRANSPARENT,
+                                palette.outline_strong,
+                                hover_t * (1.0 - sel_t),
+                            );
+                            ui.painter().rect_stroke(
+                                draw_rect,
+                                CornerRadius::same(11),
+                                Stroke::new(1.0, h_col),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        if let Some(rt) = ripple {
+                            let ease = 1.0 - (1.0 - rt).powi(3);
+                            let alpha = ((1.0 - ease) * 165.0) as u8;
+                            let ring_col = Color32::from_rgba_unmultiplied(
+                                palette.accent.r(),
+                                palette.accent.g(),
+                                palette.accent.b(),
+                                alpha,
+                            );
+                            ui.painter().rect_stroke(
+                                btn_rect.shrink((1.0 - ease) * 3.0),
+                                CornerRadius::same(11),
+                                Stroke::new(1.8, ring_col),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        let orb_r = 12.8 + hover_t * 0.7 - press_t * 0.9;
+                        paint_provider_badge(
+                            ui.painter(),
+                            draw_rect.center(),
+                            orb_r,
+                            provider,
+                            color,
+                            enabled,
+                        );
+
+                        // Status / unread dot
+                        if enabled && webapp_running {
+                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
+                            ui.painter().circle_filled(dot_c, 3.4, palette.accent);
+                        } else if enabled && !muted && unread > 0 {
+                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
+                            ui.painter().circle_filled(dot_c, 3.2, palette.accent);
+                        } else if muted && enabled {
+                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.bottom() - 7.0);
+                            ui.painter().circle_filled(dot_c, 3.0, palette.dim);
+                        }
+                    }
+
+                    let prov_tag = provider.short_label();
+                    let tip = if !enabled {
+                        format!("{name} ({prov_tag} · Disabled · right-click for options)")
+                    } else if webapp_running {
+                        format!("{name} ({prov_tag} · Running · right-click for options)")
+                    } else if muted {
+                        format!("{name} ({prov_tag} · Muted · right-click for options)")
+                    } else if unread > 0 {
+                        format!("{name} ({prov_tag}) · {unread} unread (right-click for options)")
+                    } else {
+                        format!("{name} ({prov_tag} · right-click for options)")
+                    };
+
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(178.0);
+                        ui.label(
+                            RichText::new(format!("{name} ({prov_tag})"))
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.separator();
+                        if provider == AccountProvider::WhatsApp {
+                            if ui.button("Link / QR Code").clicked() {
+                                ctx_link_id = Some(id);
+                                ui.close();
+                            }
+                        } else {
+                            let open_lbl = if logged_in {
+                                format!("Open {}", provider.short_label())
+                            } else {
+                                format!("Sign In to {}", provider.short_label())
+                            };
+                            if ui.button(open_lbl).clicked() {
+                                ctx_teams_open_id = Some(id);
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Edit Account").clicked() {
+                            ctx_edit_id = Some(id);
+                            ui.close();
+                        }
+                        if ui
+                            .button(if muted {
+                                "Unmute Notifications"
+                            } else {
+                                "Mute Notifications"
+                            })
+                            .clicked()
+                        {
+                            ctx_mute_id = Some(id);
+                            ui.close();
+                        }
+                        if logged_in {
+                            ui.separator();
+                            let lo_lbl = if provider == AccountProvider::WhatsApp {
+                                "Log Out & Clear Chats"
+                            } else {
+                                "Log Out & Clear Session"
+                            };
+                            if ui
+                                .button(RichText::new(lo_lbl).color(palette.warning))
+                                .clicked()
+                            {
+                                ctx_logout_id = Some(id);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete Account").color(palette.danger))
+                            .clicked()
+                        {
+                            ctx_delete_id = Some(id);
+                            ui.close();
+                        }
+                    });
+
+                    if resp.on_hover_text(tip).clicked() {
+                        app.select_account(id);
+                    }
+                    ui.add_space(5.0);
+                }
+
+                // Smoothly gliding emerald active outline frame between account buttons!
+                if let Some(target_y) = selected_center_y {
+                    let anim_y = ui.ctx().animate_value_with_time(
+                        egui::Id::unique("rail-active-account-y"),
+                        target_y,
+                        0.18,
+                    );
+                    let ring_rect =
+                        egui::Rect::from_center_size(pos2(rect.center().x, anim_y), vec2(42.0, 42.0));
+                    ui.painter().rect_stroke(
+                        ring_rect,
+                        CornerRadius::same(11),
+                        Stroke::new(1.6, palette.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                // ZapZap `user+` Add Account button right beneath account icons
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::UserPlus,
+                    36.0,
+                    app.account_form.open,
+                    "New account (Ctrl+U)",
+                )
+                .clicked()
+                {
+                    app.open_new_account_modal();
+                }
+
+                ui.add_space(8.0);
+                let (div1, _) = ui.allocate_exact_size(vec2(26.0, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [div1.left_center(), div1.right_center()],
+                    Stroke::new(1.0, palette.outline_strong),
+                );
+                ui.add_space(8.0);
+
+                // ZapFast main destinations: Chats & Calls
+                let chats_lit =
+                    app.view == MainView::Chats && app.chat_filter != ChatFilter::Starred;
+                if icon_button(ui, palette, Icon::Chats, 36.0, chats_lit, "Chats").clicked() {
+                    app.set_view(MainView::Chats);
+                    if app.chat_filter == ChatFilter::Starred {
+                        app.chat_filter = ChatFilter::All;
+                    }
+                }
+                ui.add_space(4.0);
+
+                let calls_lit = app.view == MainView::Calls;
+                if icon_button(ui, palette, Icon::PhoneCall, 36.0, calls_lit, "Calls").clicked() {
+                    app.set_view(MainView::Calls);
+                }
+
+                // Push bottom utilities to the foot of the rail
+                let bottom_cluster_h = 282.0;
+                let spare = (ui.available_height() - bottom_cluster_h).max(8.0);
+                ui.add_space(spare);
+
+                let starred_lit =
+                    app.view == MainView::Chats && app.chat_filter == ChatFilter::Starred;
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Star,
+                    34.0,
+                    starred_lit,
+                    "Starred messages",
+                )
+                .clicked()
+                {
+                    app.set_view(MainView::Chats);
+                    app.chat_filter = if starred_lit {
+                        ChatFilter::All
+                    } else {
+                        ChatFilter::Starred
+                    };
+                }
+                ui.add_space(3.0);
+
+                let grid_active = app.view == MainView::AccountsGrid;
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Grid,
+                    34.0,
+                    grid_active,
+                    "Accounts grid overview",
+                )
+                .clicked()
+                {
+                    app.set_view(if grid_active {
+                        MainView::Chats
+                    } else {
+                        MainView::AccountsGrid
+                    });
+                }
+                ui.add_space(3.0);
+
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::PhoneNumber,
+                    34.0,
+                    app.phone_dialog.open,
+                    "Message a phone number (Ctrl+M)",
+                )
+                .clicked()
+                {
+                    app.phone_dialog.open = !app.phone_dialog.open;
+                }
+                ui.add_space(3.0);
+
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Monitor,
+                    34.0,
+                    app.floating_monitor_open,
+                    "Floating monitoring panel",
+                )
+                .clicked()
+                {
+                    app.floating_monitor_open = !app.floating_monitor_open;
+                }
+                ui.add_space(3.0);
+
+                let mute_icon = if app.settings.global_mute {
+                    Icon::BellOff
+                } else {
+                    Icon::Bell
+                };
+                if icon_button(
+                    ui,
+                    palette,
+                    mute_icon,
+                    34.0,
+                    app.settings.global_mute,
+                    if app.settings.global_mute {
+                        "Unmute all notifications"
+                    } else {
+                        "Mute all notifications"
+                    },
+                )
+                .clicked()
+                {
+                    app.settings.global_mute = !app.settings.global_mute;
+                    app.dirty = true;
+                }
+                ui.add_space(3.0);
+
+                let (dl_rect, dl_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                if ui.is_rect_visible(dl_rect) {
+                    let ctx = ui.ctx();
+                    let h_t = ctx.animate_bool_with_time(
+                        dl_resp.id.with("h"),
+                        dl_resp.hovered(),
+                        0.13,
+                    );
+                    let a_t = ctx.animate_bool_with_time(
+                        dl_resp.id.with("a"),
+                        app.downloads_open,
+                        0.16,
+                    );
+                    let bg = lerp_color(
+                        lerp_color(Color32::TRANSPARENT, palette.surface_hover, h_t),
+                        palette.surface_active,
+                        a_t,
+                    );
+                    if bg.a() > 0 {
+                        ui.painter().rect_filled(dl_rect, CornerRadius::same(9), bg);
+                    }
+                    let fg = lerp_color(
+                        lerp_color(palette.secondary, palette.text, h_t),
+                        palette.accent,
+                        a_t,
+                    );
+                    paint_icon(ui.painter(), dl_rect.shrink(8.5), Icon::Download, fg);
+                    if !app.downloads.is_empty() {
+                        let badge_c = pos2(dl_rect.right() - 5.5, dl_rect.top() + 5.5);
+                        ui.painter().circle_filled(badge_c, 6.0, palette.accent);
+                        ui.painter().text(
+                            badge_c,
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", app.downloads.len().min(9)),
+                            FontId::proportional(8.5),
+                            palette.on_accent,
+                        );
+                    }
+                }
+                if dl_resp.on_hover_text("Downloads manager").clicked() {
+                    app.downloads_open = !app.downloads_open;
+                }
+                ui.add_space(3.0);
+
+                let settings_active = app.view == MainView::Settings;
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Settings,
+                    34.0,
+                    settings_active,
+                    "Settings (Ctrl+P)",
+                )
+                .clicked()
+                {
+                    app.set_view(if settings_active {
+                        MainView::Chats
+                    } else {
+                        MainView::Settings
+                    });
+                }
+                ui.add_space(8.0);
+            });
+        });
+
+    if let Some(id) = ctx_edit_id {
+        app.open_edit_account_modal(id);
+    }
+    if let Some(id) = ctx_link_id {
+        let st = app.link_status(id);
+        if matches!(
+            st,
+            crate::live::LiveLinkStatus::Offline
+                | crate::live::LiveLinkStatus::LoggedOut
+                | crate::live::LiveLinkStatus::Error(_)
+        ) {
+            app.start_live_connect(id, true);
+        } else {
+            app.link_modal_account_id = Some(id);
+        }
+    }
+    if let Some(id) = ctx_teams_open_id {
+        app.select_account(id);
+        app.launch_teams(id, None);
+    }
+    if let Some(id) = ctx_logout_id {
+        app.logout_account(id);
+    }
+    if let Some(id) = ctx_mute_id {
+        if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == id) {
+            acc.muted = !acc.muted;
+            app.dirty = true;
+        }
+    }
+    if let Some(id) = ctx_delete_id {
+        app.delete_account(id);
+    }
+}
