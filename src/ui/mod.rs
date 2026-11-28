@@ -1,6 +1,7 @@
 pub mod chats;
 pub mod conversation;
 pub mod grid;
+pub mod login;
 pub mod modals;
 pub mod rail;
 pub mod settings;

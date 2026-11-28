@@ -72,6 +72,26 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                                 .color(palette.secondary),
                         );
                     }
+                    crate::live::LiveLinkStatus::RequestingPairCode { phone } => {
+                        ui.add_space(50.0);
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Requesting a code for +{phone}…"))
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                    }
+                    crate::live::LiveLinkStatus::Paired { .. } => {
+                        ui.add_space(50.0);
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Linked. Waiting for your chats…")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.accent),
+                        );
+                    }
                     crate::live::LiveLinkStatus::QrCode(qr_payload) => {
                         if !app.pair_use_phone_mode {
                             render_qr_card(ui, qr_payload);

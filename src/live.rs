@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use chrono::{Local, TimeZone};
 use tokio::sync::mpsc as tokio_mpsc;
+use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::{
     Bot, BotHandle, Client, Event, EventHandler, Jid, MessageExt, SqliteStore, wa,
@@ -24,9 +25,15 @@ pub enum LiveLinkStatus {
     Offline,
     Connecting,
     QrCode(String),
+    RequestingPairCode {
+        phone: String,
+    },
     PairCode {
         code: String,
         phone: String,
+    },
+    Paired {
+        jid: Option<String>,
     },
     Connected {
         jid: Option<String>,
@@ -46,7 +53,9 @@ impl LiveLinkStatus {
             Self::Offline => "Offline",
             Self::Connecting => "Connecting…",
             Self::QrCode(_) => "Scan QR",
+            Self::RequestingPairCode { .. } => "Requesting Code…",
             Self::PairCode { .. } => "Enter Code",
+            Self::Paired { .. } => "Linked…",
             Self::Connected { .. } => "Live",
             Self::Disconnected(_) => "Reconnecting",
             Self::LoggedOut => "Logged out",
@@ -187,6 +196,10 @@ pub enum LiveCommand {
         account_id: u64,
         db_path: PathBuf,
     },
+    Relink {
+        account_id: u64,
+        db_path: PathBuf,
+    },
     PairWithPhone {
         account_id: u64,
         phone: String,
@@ -256,6 +269,7 @@ pub struct LiveManager {
 impl LiveManager {
     pub fn spawn() -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<LiveCommand>();
+        let worker_cmd_tx = cmd_tx.clone();
         let (evt_tx, evt_rx) = mpsc::channel::<LiveEvent>();
         let waker = UiWaker::default();
         let worker_waker = waker.clone();
@@ -277,10 +291,40 @@ impl LiveManager {
 
                 rt.block_on(async move {
                     let mut sessions: HashMap<u64, ActiveSession> = HashMap::new();
+                    let mut watch_tick =
+                        tokio::time::interval(std::time::Duration::from_secs(5));
+                    watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                    while let Some(cmd) = cmd_rx.recv().await {
+                    loop {
+                        let cmd = tokio::select! {
+                            maybe_cmd = cmd_rx.recv() => {
+                                match maybe_cmd {
+                                    Some(c) => c,
+                                    None => break,
+                                }
+                            }
+                            _ = watch_tick.tick() => {
+                                // ZapFast LinkWatch: recover silently wedged sockets after sleep/network switch
+                                for sess in sessions.values() {
+                                    if sess.connected.load(std::sync::atomic::Ordering::Relaxed)
+                                        && !sess.client.is_socket_connected()
+                                    {
+                                        let client = sess.client.clone();
+                                        tokio::spawn(async move {
+                                            client.reconnect_immediately().await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+
                         match cmd {
                             LiveCommand::Connect {
+                                account_id,
+                                db_path,
+                            }
+                            | LiveCommand::Relink {
                                 account_id,
                                 db_path,
                             } => {
@@ -302,16 +346,25 @@ impl LiveManager {
                                 let db_str = db_path.to_string_lossy().to_string();
                                 match SqliteStore::open(&db_str).await {
                                     Ok(store) => {
+                                        let connected_flag = Arc::new(
+                                            std::sync::atomic::AtomicBool::new(false),
+                                        );
+                                        let pairing_phone = Arc::new(Mutex::new(None::<String>));
                                         let handler = BridgeEventHandler {
                                             account_id,
+                                            db_path: db_path.clone(),
                                             evt_tx: evt_tx.clone(),
+                                            cmd_tx: worker_cmd_tx.clone(),
                                             waker: worker_waker.clone(),
+                                            connected: connected_flag.clone(),
+                                            pairing_phone: pairing_phone.clone(),
                                         };
                                         let bot_res = Bot::builder()
                                             .with_backend(store)
                                             .with_device_props(
                                                 DevicePropsOverride::new()
-                                                    .with_os("Obsidian Chat")
+                                                    .with_os(zapfast_device_name())
+                                                    .with_version(zapfast_app_version())
                                                     .with_platform_type(
                                                         wa::device_props::PlatformType::DESKTOP,
                                                     ),
@@ -326,7 +379,12 @@ impl LiveManager {
                                                 let client = handle.client();
                                                 sessions.insert(
                                                     account_id,
-                                                    ActiveSession { handle, client },
+                                                    ActiveSession {
+                                                        handle,
+                                                        client,
+                                                        connected: connected_flag,
+                                                        pairing_phone,
+                                                    },
                                                 );
                                                 emit(
                                                     &evt_tx,
@@ -334,7 +392,7 @@ impl LiveManager {
                                                     LiveEvent::Log {
                                                         level: "INFO",
                                                         message: format!(
-                                                            "Started live WhatsApp session for account #{account_id}."
+                                                            "Started ZapFast native WhatsApp session for account #{account_id}."
                                                         ),
                                                     },
                                                 );
@@ -385,6 +443,19 @@ impl LiveManager {
                                     continue;
                                 }
                                 if let Some(sess) = sessions.get(&account_id) {
+                                    if let Ok(mut g) = sess.pairing_phone.lock() {
+                                        *g = Some(clean_digits.clone());
+                                    }
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::LinkStatus {
+                                            account_id,
+                                            status: LiveLinkStatus::RequestingPairCode {
+                                                phone: clean_digits.clone(),
+                                            },
+                                        },
+                                    );
                                     let client = sess.client.clone();
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
@@ -794,28 +865,76 @@ impl LiveManager {
 struct ActiveSession {
     handle: BotHandle,
     client: Arc<Client>,
+    connected: Arc<std::sync::atomic::AtomicBool>,
+    pairing_phone: Arc<Mutex<Option<String>>>,
 }
 
 struct BridgeEventHandler {
     account_id: u64,
+    db_path: PathBuf,
     evt_tx: mpsc::Sender<LiveEvent>,
+    cmd_tx: tokio_mpsc::UnboundedSender<LiveCommand>,
     waker: UiWaker,
+    connected: Arc<std::sync::atomic::AtomicBool>,
+    pairing_phone: Arc<Mutex<Option<String>>>,
+}
+
+fn zapfast_device_name() -> String {
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_default();
+    let host = host.trim();
+    if host.is_empty() {
+        "Obsidian Chat".to_owned()
+    } else {
+        format!("Obsidian Chat ({host})")
+    }
+}
+
+fn zapfast_app_version() -> wa::device_props::AppVersion {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    let mut proto = wa::device_props::AppVersion::default();
+    proto.primary = parts.next().flatten();
+    proto.secondary = parts.next().flatten();
+    proto.tertiary = parts.next().flatten();
+    proto
 }
 
 impl EventHandler for BridgeEventHandler {
     fn handle_event(&self, event: Arc<Event>) {
         match event.as_ref() {
             Event::PairingQrCode(qr) => {
+                // ZapFast native camera deep-link prefix: allows even the stock phone camera
+                // to open WhatsApp directly at Linked devices.
+                let deep_link = format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code);
                 emit(
                     &self.evt_tx,
                     &self.waker,
                     LiveEvent::LinkStatus {
                         account_id: self.account_id,
-                        status: LiveLinkStatus::QrCode(qr.code.clone()),
+                        status: LiveLinkStatus::QrCode(deep_link),
                     },
                 );
             }
+            Event::PairingQrCodesExhausted(exhausted) => {
+                // ZapFast relink: WhatsApp serves 6 QR refs then shuts down the client.
+                // Spinning up a fresh client over the same device store immediately fetches fresh refs.
+                if exhausted.disconnected {
+                    let _ = self.cmd_tx.send(LiveCommand::Relink {
+                        account_id: self.account_id,
+                        db_path: self.db_path.clone(),
+                    });
+                }
+            }
             Event::PairingCode(pc) => {
+                let phone = self
+                    .pairing_phone
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_default();
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -823,28 +942,45 @@ impl EventHandler for BridgeEventHandler {
                         account_id: self.account_id,
                         status: LiveLinkStatus::PairCode {
                             code: pc.code.clone(),
-                            phone: String::new(),
+                            phone,
                         },
                     },
                 );
             }
+            Event::PairingCodeRefresh(_) => {
+                if let Some(phone) = self.pairing_phone.lock().ok().and_then(|g| g.clone()) {
+                    let _ = self.cmd_tx.send(LiveCommand::PairWithPhone {
+                        account_id: self.account_id,
+                        phone,
+                    });
+                }
+            }
             Event::PairingCodeError(err) => {
+                if let Ok(mut g) = self.pairing_phone.lock() {
+                    *g = None;
+                }
                 emit(
                     &self.evt_tx,
                     &self.waker,
                     LiveEvent::LinkStatus {
                         account_id: self.account_id,
-                        status: LiveLinkStatus::Error(format!("Pairing code error: {err:?}")),
+                        status: LiveLinkStatus::Error(format!(
+                            "Could not link by phone number: {}",
+                            err.error
+                        )),
                     },
                 );
             }
             Event::PairSuccess(ok) => {
+                if let Ok(mut g) = self.pairing_phone.lock() {
+                    *g = None;
+                }
                 emit(
                     &self.evt_tx,
                     &self.waker,
                     LiveEvent::LinkStatus {
                         account_id: self.account_id,
-                        status: LiveLinkStatus::Connected {
+                        status: LiveLinkStatus::Paired {
                             jid: Some(ok.id.to_string()),
                         },
                     },
@@ -861,6 +997,8 @@ impl EventHandler for BridgeEventHandler {
                 );
             }
             Event::Connected(_) => {
+                self.connected
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -871,6 +1009,8 @@ impl EventHandler for BridgeEventHandler {
                 );
             }
             Event::Disconnected(d) => {
+                self.connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -881,6 +1021,11 @@ impl EventHandler for BridgeEventHandler {
                 );
             }
             Event::LoggedOut(_) => {
+                self.connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut g) = self.pairing_phone.lock() {
+                    *g = None;
+                }
                 purge_account_local_files(self.account_id);
                 emit(
                     &self.evt_tx,

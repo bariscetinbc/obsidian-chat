@@ -569,7 +569,9 @@ impl ObsidianApp {
                             }
                         }
                     }
-                    if let LiveLinkStatus::Connected { jid } = &status {
+                    if let LiveLinkStatus::Paired { jid } | LiveLinkStatus::Connected { jid } =
+                        &status
+                    {
                         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                             if let Some(j) = jid {
                                 let phone = crate::live::friendly_jid_name(j);
@@ -578,6 +580,8 @@ impl ObsidianApp {
                                 }
                             }
                         }
+                    }
+                    if let LiveLinkStatus::Connected { .. } = &status {
                         if !was_connected {
                             let name = self
                                 .accounts

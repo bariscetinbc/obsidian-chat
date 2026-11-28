@@ -68,8 +68,10 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 palette.accent,
                                 palette.accent_dim,
                             ),
-                            (crate::live::LiveLinkStatus::Connecting, _) => (
-                                "Connecting…".to_owned(),
+                            (crate::live::LiveLinkStatus::Connecting, _)
+                            | (crate::live::LiveLinkStatus::RequestingPairCode { .. }, _)
+                            | (crate::live::LiveLinkStatus::Paired { .. }, _) => (
+                                link_status.label().to_owned(),
                                 palette.warning,
                                 palette.surface,
                             ),
