@@ -66,6 +66,7 @@ jobs:
           cp packaging/obsidian-chat.desktop AppDir/obsidian-chat.desktop
           cp packaging/obsidian-chat.desktop AppDir/usr/share/applications/obsidian-chat.desktop
           cp packaging/obsidian-chat.svg AppDir/obsidian-chat.svg
+          cp packaging/obsidian-chat.svg AppDir/.DirIcon
           cp packaging/obsidian-chat.svg AppDir/usr/share/icons/hicolor/scalable/apps/obsidian-chat.svg
           cat > AppDir/AppRun << 'EOF'
           #!/bin/sh
@@ -122,7 +123,7 @@ jobs:
 
   build-macos:
     name: macOS (${{ matrix.label }})
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
