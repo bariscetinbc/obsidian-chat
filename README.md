@@ -18,6 +18,7 @@ Pre-built binaries are published on the [GitHub Releases](https://github.com/bar
 - **Linux AppImage (x86_64)**
 - **Windows (x86_64 zip)**
 - **macOS (Apple Silicon arm64 & Intel x86_64 `.app` archives)**
+- **Android (arm64 `.apk`)** — uses 1-device Phone Number Pairing (8-character code with one-tap Copy Code, no QR scanner needed)
 
 ## Build from Source
 

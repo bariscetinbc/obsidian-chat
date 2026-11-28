@@ -22,6 +22,19 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 [panel_rect.right_top(), panel_rect.right_bottom()],
                 Stroke::new(1.0, palette.outline),
             );
+            show_contents(app, ui, palette);
+        });
+}
+
+pub fn show_mobile_full(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    egui::CentralPanel::no_frame()
+        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
+        .show(ui, |ui| {
+            show_contents(app, ui, palette);
+        });
+}
+
+fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             // ZapFast compact header (picture-2.png: bold "Chats" + sidebar toggle & compose icons)
             Frame::new()
@@ -682,7 +695,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             }
-        });
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

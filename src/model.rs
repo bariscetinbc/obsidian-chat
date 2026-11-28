@@ -610,11 +610,23 @@ pub fn default_teams_url() -> String {
     "https://teams.cloud.microsoft/".to_owned()
 }
 
+static ANDROID_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+pub fn set_android_data_dir(dir: std::path::PathBuf) {
+    let _ = ANDROID_DATA_DIR.set(dir);
+}
+
 /// Cross-platform user config directory (`obsidian-chat` subfolder).
+/// - Android: `AndroidApp::internal_data_path()/obsidian-chat`
 /// - Linux/BSD: `$XDG_CONFIG_HOME/obsidian-chat` or `$HOME/.config/obsidian-chat`
 /// - macOS: `$HOME/Library/Application Support/obsidian-chat`
 /// - Windows: `%APPDATA%\obsidian-chat` or `%LOCALAPPDATA%\obsidian-chat`
 pub fn app_data_dir() -> std::path::PathBuf {
+    if let Some(android_dir) = ANDROID_DATA_DIR.get() {
+        return android_dir.join("obsidian-chat");
+    }
+
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))

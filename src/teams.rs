@@ -111,7 +111,12 @@ pub fn detect_webapp_browser() -> Option<(&'static str, PathBuf)> {
         return None;
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        return None;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
         let candidates: &[(&str, &str)] = &[
             ("Google Chrome", "google-chrome-stable"),
@@ -260,7 +265,16 @@ impl TeamsManager {
                     .stderr(Stdio::null())
                     .spawn()
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            #[cfg(target_os = "android")]
+            {
+                Command::new("am")
+                    .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
             {
                 Command::new("xdg-open")
                     .arg(&url)
@@ -306,7 +320,16 @@ impl TeamsManager {
                     .stderr(Stdio::null())
                     .spawn()
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            #[cfg(target_os = "android")]
+            {
+                Command::new("am")
+                    .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
             {
                 Command::new("xdg-open")
                     .arg(&url)

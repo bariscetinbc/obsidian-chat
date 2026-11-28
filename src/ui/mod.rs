@@ -183,6 +183,7 @@ impl eframe::App for ObsidianApp {
 
         // Main Workspace Area with smooth cubic-out menu & view transition animations
         let view_ease = self.anim_progress(&ctx, self.view_anim_start, 0.18);
+        let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
         match self.view {
             MainView::Chats => {
                 let is_webapp = self
@@ -190,6 +191,24 @@ impl eframe::App for ObsidianApp {
                     .is_some_and(|a| a.provider.is_web_app());
                 if is_webapp {
                     teams::show(self, ui, &palette);
+                } else if is_mobile {
+                    let has_chats = self
+                        .active_account()
+                        .is_some_and(|a| !a.chats.is_empty())
+                        && !matches!(
+                            self.link_status(self.active_account_id),
+                            crate::live::LiveLinkStatus::LoggedOut
+                        );
+                    if has_chats && !self.mobile_show_conversation {
+                        chats::show_mobile_full(self, ui, &palette);
+                    } else {
+                        egui::CentralPanel::no_frame()
+                            .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
+                            .show(ui, |ui| {
+                                ui.multiply_opacity(0.30 + 0.70 * view_ease);
+                                conversation::show(self, ui, &palette);
+                            });
+                    }
                 } else {
                     if self.settings.show_chat_sidebar {
                         chats::show(self, ui, &palette);

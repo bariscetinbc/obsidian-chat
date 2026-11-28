@@ -1,15 +1,9 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-mod app;
-mod live;
-mod model;
-mod teams;
-mod theme;
-mod ui;
-
 use std::path::PathBuf;
 
-use app::ObsidianApp;
+use obsidian_chat::app::ObsidianApp;
+use obsidian_chat::live;
 
 fn parse_screenshot_arg() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);

@@ -108,8 +108,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let prov_short = provider.short_label();
     let host_label = provider.default_host();
 
-    // Left Service Navigation Sidebar (mirrors Chats sidebar geometry & obsidian styling)
-    if app.settings.show_chat_sidebar {
+    // Left Service Navigation Sidebar (hidden on mobile phone screens so the card fills cleanly)
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    if app.settings.show_chat_sidebar && !is_mobile {
         egui::Panel::left("webapp-sidebar")
             .resizable(true)
             .default_size(276.0)

@@ -83,7 +83,28 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             );
 
             ui.horizontal(|ui| {
-                if !app.settings.show_chat_sidebar {
+                let is_mobile =
+                    cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+                if is_mobile {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("< Chats")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.outline_strong))
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        app.mobile_show_conversation = false;
+                        app.chat_anim_start = app.last_time_sec;
+                    }
+                    ui.add_space(4.0);
+                } else if !app.settings.show_chat_sidebar {
                     if icon_button(
                         ui,
                         palette,
@@ -1442,6 +1463,9 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
 
     let mut trigger_connect = false;
     let mut trigger_pair_phone: Option<String> = None;
+    let mut copied_code: Option<String> = None;
+    let mut open_wa_app = false;
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
 
     egui::CentralPanel::no_frame()
         .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
@@ -1556,7 +1580,7 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
                                     }
                                 }
                                 crate::live::LiveLinkStatus::PairCode { code, phone } => {
-                                    ui.add_space(16.0);
+                                    ui.add_space(12.0);
                                     let formatted = if code.len() == 8 && !code.contains('-') {
                                         format!("{}-{}", &code[..4], &code[4..])
                                     } else {
@@ -1564,33 +1588,72 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
                                     };
                                     if !phone.is_empty() {
                                         ui.label(
-                                            RichText::new(format!("Enter on +{phone}"))
+                                            RichText::new(format!("1-Device Pairing Code for +{phone}"))
                                                 .size(12.5)
                                                 .color(palette.secondary),
                                         );
                                     }
                                     Frame::new()
                                         .fill(palette.surface)
-                                        .stroke(Stroke::new(1.5, palette.accent))
+                                        .stroke(Stroke::new(1.6, palette.accent))
                                         .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::symmetric(20, 12))
+                                        .inner_margin(Margin::symmetric(22, 12))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                RichText::new(formatted)
-                                                    .size(26.0)
+                                                RichText::new(&formatted)
+                                                    .size(28.0)
                                                     .monospace()
                                                     .strong()
                                                     .color(palette.accent),
                                             );
                                         });
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Copy Code")
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(palette.on_accent),
+                                                )
+                                                .min_size(vec2(120.0, 34.0))
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(9)),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(code.clone());
+                                            copied_code = Some(formatted.clone());
+                                        }
+                                        if is_mobile {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Copy & Open WhatsApp")
+                                                            .size(12.5)
+                                                            .color(palette.text),
+                                                    )
+                                                    .min_size(vec2(160.0, 34.0))
+                                                    .fill(palette.surface)
+                                                    .stroke(Stroke::new(1.0, palette.accent))
+                                                    .corner_radius(CornerRadius::same(9)),
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(code.clone());
+                                                copied_code = Some(formatted.clone());
+                                                open_wa_app = true;
+                                            }
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new(
-                                            "WhatsApp > Linked devices > Link a device > Link with phone number instead",
+                                            "Open WhatsApp on this phone > Settings > Linked devices > Link a device > Link with phone number instead > Paste code.",
                                         )
-                                        .size(11.8)
+                                        .size(11.6)
                                         .color(palette.secondary),
                                     );
-                                    if ui.button("Use QR code instead").clicked() {
+                                    if !cfg!(target_os = "android") && ui.button("Use QR code instead").clicked() {
                                         app.pair_use_phone_mode = false;
                                         trigger_connect = true;
                                     }
@@ -1677,6 +1740,8 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
                                     ui.label(
                                         RichText::new(if was_logged_out {
                                             "Logged out — all local chats, contacts, and session data were cleared."
+                                        } else if is_mobile || app.pair_use_phone_mode {
+                                            "1-Device Phone Pairing — no camera or second phone needed."
                                         } else {
                                             "Native dark WhatsApp desktop client with isolated multi-account profiles."
                                         })
@@ -1684,50 +1749,126 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
                                         .color(palette.secondary),
                                     );
                                     ui.add_space(6.0);
-                                    Frame::new()
-                                        .fill(palette.surface)
-                                        .stroke(Stroke::new(1.0, palette.outline))
-                                        .corner_radius(CornerRadius::same(10))
-                                        .inner_margin(Margin::symmetric(16, 12))
-                                        .show(ui, |ui| {
-                                            ui.with_layout(
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                                    ui.label(
-                                                        RichText::new("1. Open WhatsApp on your phone")
-                                                            .size(12.5)
-                                                            .color(palette.text),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new("2. Tap Settings > Linked devices > Link a device")
-                                                            .size(12.5)
-                                                            .color(palette.text),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new("3. Scan the live QR code or pair by phone number")
-                                                            .size(12.5)
-                                                            .color(palette.text),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    ui.add_space(12.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Connect & Show QR Code")
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(palette.on_accent),
+                                    if is_mobile || app.pair_use_phone_mode {
+                                        Frame::new()
+                                            .fill(palette.surface)
+                                            .stroke(Stroke::new(1.0, palette.outline))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(14, 12))
+                                            .show(ui, |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                                        ui.label(
+                                                            RichText::new("1. Enter your WhatsApp number with country code below")
+                                                                .size(12.0)
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("2. Tap Get 8-Character Code, then Copy Code")
+                                                                .size(12.0)
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("3. Paste it into WhatsApp > Linked devices > Link with phone number")
+                                                                .size(12.0)
+                                                                .color(palette.text),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.add(
+                                            TextEdit::singleline(&mut app.pair_phone_input)
+                                                .desired_width(250.0)
+                                                .hint_text("+90 555 123 4567"),
+                                        );
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Get 8-Character Pairing Code")
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(palette.on_accent),
+                                                )
+                                                .min_size(vec2(236.0, 36.0))
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(10)),
                                             )
-                                            .min_size(vec2(220.0, 36.0))
-                                            .fill(palette.accent)
-                                            .corner_radius(CornerRadius::same(10)),
-                                        )
-                                        .clicked()
-                                    {
-                                        trigger_connect = true;
+                                            .clicked()
+                                        {
+                                            app.pair_use_phone_mode = true;
+                                            trigger_pair_phone = Some(app.pair_phone_input.clone());
+                                        }
+                                        if ui
+                                            .button(
+                                                RichText::new("Use QR code instead (second device)")
+                                                    .size(11.8)
+                                                    .color(palette.secondary),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.pair_use_phone_mode = false;
+                                            trigger_connect = true;
+                                        }
+                                    } else {
+                                        Frame::new()
+                                            .fill(palette.surface)
+                                            .stroke(Stroke::new(1.0, palette.outline))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(16, 12))
+                                            .show(ui, |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                                        ui.label(
+                                                            RichText::new("1. Open WhatsApp on your phone")
+                                                                .size(12.5)
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("2. Tap Settings > Linked devices > Link a device")
+                                                                .size(12.5)
+                                                                .color(palette.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("3. Scan the live QR code or pair by phone number")
+                                                                .size(12.5)
+                                                                .color(palette.text),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        ui.add_space(12.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Connect & Show QR Code")
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(palette.on_accent),
+                                                )
+                                                .min_size(vec2(220.0, 36.0))
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_connect = true;
+                                        }
+                                        if ui
+                                            .button(
+                                                RichText::new("Pair with phone number instead (no camera)")
+                                                    .size(11.8)
+                                                    .color(palette.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.pair_use_phone_mode = true;
+                                        }
                                     }
                                 }
                             }
@@ -1736,6 +1877,16 @@ fn show_inline_link_or_empty(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palet
             });
         });
 
+    if let Some(code_str) = copied_code {
+        app.push_toast(
+            "Pairing Code Copied",
+            format!("{code_str} copied — paste in WhatsApp > Linked devices."),
+            "WhatsApp",
+        );
+    }
+    if open_wa_app {
+        app.open_whatsapp_app();
+    }
     if trigger_connect {
         app.start_live_connect(active_id, false);
     }

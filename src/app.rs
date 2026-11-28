@@ -78,6 +78,8 @@ pub struct ObsidianApp {
     pub link_modal_account_id: Option<u64>,
     pub pair_phone_input: String,
     pub pair_use_phone_mode: bool,
+    pub pending_pair_phone: HashMap<u64, String>,
+    pub mobile_show_conversation: bool,
 
     // Microsoft Teams isolated web-app engine (https://teams.cloud.microsoft/)
     pub teams: TeamsManager,
@@ -204,7 +206,9 @@ impl ObsidianApp {
             sync_progress: HashMap::new(),
             link_modal_account_id: None,
             pair_phone_input: String::new(),
-            pair_use_phone_mode: false,
+            pair_use_phone_mode: cfg!(target_os = "android"),
+            pending_pair_phone: HashMap::new(),
+            mobile_show_conversation: false,
 
             teams: TeamsManager::new(),
 
@@ -326,8 +330,50 @@ impl ObsidianApp {
     }
 
     pub fn request_pair_code(&mut self, account_id: u64, phone: String) {
+        let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() < 7 {
+            self.push_toast(
+                "Invalid Phone Number",
+                "Include country code (e.g. +90 555 123 4567).",
+                "WhatsApp Pairing",
+            );
+            return;
+        }
+        let status = self.link_status(account_id);
+        if matches!(
+            status,
+            LiveLinkStatus::Offline | LiveLinkStatus::LoggedOut | LiveLinkStatus::Error(_)
+        ) {
+            // Connect automatically and fire PairWithPhone as soon as the session is ready
+            self.pending_pair_phone.insert(account_id, digits);
+            self.start_live_connect(account_id, false);
+            return;
+        }
+        if matches!(status, LiveLinkStatus::Connecting) {
+            self.pending_pair_phone.insert(account_id, digits);
+            return;
+        }
         if let Some(live) = &self.live {
-            live.send(LiveCommand::PairWithPhone { account_id, phone });
+            live.send(LiveCommand::PairWithPhone {
+                account_id,
+                phone: digits,
+            });
+        }
+    }
+
+    pub fn open_whatsapp_app(&self) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = std::process::Command::new("am")
+                .args(["start", "-a", "android.intent.action.VIEW", "-d", "https://wa.me/"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = self.teams.open_in_system_browser("https://wa.me/");
         }
     }
 
@@ -513,6 +559,16 @@ impl ObsidianApp {
             match ev {
                 LiveEvent::LinkStatus { account_id, status } => {
                     let was_connected = self.link_status(account_id).is_connected();
+                    if matches!(status, LiveLinkStatus::QrCode(_)) {
+                        if let Some(pending_phone) = self.pending_pair_phone.remove(&account_id) {
+                            if let Some(live) = &self.live {
+                                live.send(LiveCommand::PairWithPhone {
+                                    account_id,
+                                    phone: pending_phone,
+                                });
+                            }
+                        }
+                    }
                     if let LiveLinkStatus::Connected { jid } = &status {
                         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                             if let Some(j) = jid {
@@ -1615,6 +1671,7 @@ impl ObsidianApp {
             self.chat_anim_start = self.last_time_sec;
             self.chat_slide_dir = slide_dir;
         }
+        self.mobile_show_conversation = true;
         if let Some((acc_id, jid, wa_ids)) = mark_read_req {
             if let Some(live) = &self.live {
                 live.send(LiveCommand::MarkRead {

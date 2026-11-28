@@ -187,9 +187,52 @@ jobs:
           name: release-macos-${{ matrix.label }}
           path: dist/obsidian-chat-*-macos-*.tar.gz
 
+  build-android:
+    name: Android APK (arm64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-apk and Android SDK platform 34
+        run: |
+          cargo install cargo-apk --locked
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android arm64 APK
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)}}"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          export ANDROID_NDK_HOME="$NDK_DIR"
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="${TOOLCHAIN}:${PATH}"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          cargo apk build --release --lib
+          mkdir -p dist
+          APK_FILE=$(find target/release/apk -maxdepth 2 -name "*.apk" | head -n 1)
+          test -n "$APK_FILE"
+          cp "$APK_FILE" "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-android-arm64.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/obsidian-chat-*-android-arm64.apk
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows, build-macos, build-android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -213,6 +256,7 @@ jobs:
           - **Windows (x86_64)**: `obsidian-chat-*-windows-x86_64.zip`
           - **macOS Apple Silicon (M1/M2/M3/M4)**: `obsidian-chat-*-macos-arm64.tar.gz`
           - **macOS Intel**: `obsidian-chat-*-macos-x86_64.tar.gz`
+          - **Android (arm64 APK)**: `obsidian-chat-*-android-arm64.apk` — includes 1-Device Phone Number Pairing (8-character code with one-tap Copy Code, no QR camera needed)
 
           Licensed under **GNU General Public License v2.0 or later (GPL-2.0-or-later)**.
           EOF

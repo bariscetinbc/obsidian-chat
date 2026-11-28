@@ -166,13 +166,27 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             .inner_margin(Margin::symmetric(22, 14))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(formatted)
+                                    RichText::new(&formatted)
                                         .size(28.0)
                                         .monospace()
                                         .strong()
                                         .color(palette.accent),
                                 );
                             });
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Copy Code")
+                                        .strong()
+                                        .color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(code.clone());
+                        }
                         ui.label(
                             RichText::new(
                                 "WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead",
