@@ -54,8 +54,9 @@ winit = "0.30"
 
 [package.metadata.android]
 package = "org.obsidianchat.app"
-label = "Obsidian Chat"
 build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
 min_sdk_version = 24
 target_sdk_version = 34
 

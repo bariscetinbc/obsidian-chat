@@ -221,7 +221,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
           cargo apk build --release --lib
           mkdir -p dist
-          APK_FILE=$(find target/release/apk -maxdepth 2 -name "*.apk" | head -n 1)
+          APK_FILE=$(find target -path "*/apk/*.apk" | head -n 1)
           test -n "$APK_FILE"
           cp "$APK_FILE" "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-android-arm64.apk"
 
