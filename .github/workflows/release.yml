@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir -p dist/obsidian-chat-linux-x86_64
           cp target/release/obsidian-chat dist/obsidian-chat-linux-x86_64/
-          cp LICENSE README.md dist/obsidian-chat-linux-x86_64/
+          cp LICENSE README.md CHANGELOG.md dist/obsidian-chat-linux-x86_64/
           tar -C dist -czf "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" obsidian-chat-linux-x86_64
 
       - name: Build Linux AppImage
@@ -112,7 +112,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist\obsidian-chat-windows-x86_64 | Out-Null
           Copy-Item target\release\obsidian-chat.exe dist\obsidian-chat-windows-x86_64\
-          Copy-Item LICENSE, README.md dist\obsidian-chat-windows-x86_64\
+          Copy-Item LICENSE, README.md, CHANGELOG.md dist\obsidian-chat-windows-x86_64\
           Compress-Archive -Path dist\obsidian-chat-windows-x86_64\* `
             -DestinationPath "dist\obsidian-chat-${{ steps.meta.outputs.tag }}-windows-x86_64.zip"
 
@@ -155,8 +155,10 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp "target/${{ matrix.target }}/release/obsidian-chat" "$APP_DIR/Contents/MacOS/obsidian-chat"
           chmod +x "$APP_DIR/Contents/MacOS/obsidian-chat"
-          cp LICENSE README.md "$APP_DIR/Contents/Resources/"
-          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          cp LICENSE README.md CHANGELOG.md "$APP_DIR/Contents/Resources/"
+          VERSION="${{ steps.meta.outputs.tag }}"
+          VERSION="${VERSION#v}"
+          cat > "$APP_DIR/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -168,9 +170,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>org.obsidianchat.app</string>
             <key>CFBundleVersion</key>
-            <string>0.3.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.3.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>obsidian-chat</string>
             <key>CFBundlePackageType</key>
@@ -251,9 +253,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          NOTES=$(cat << 'EOF'
-          ## Obsidian Chat — Multi-Platform Release (GPL-2.0-or-later)
-
+          SECTION=""
+          if [ -f CHANGELOG.md ]; then
+            SECTION=$(awk -v tag="$TAG" '
+              $0 == "## " tag { found=1; next }
+              /^## / && found { exit }
+              /^---$/ && found { next }
+              found { print }
+            ' CHANGELOG.md)
+          fi
+          {
+            echo "## Obsidian Chat ${TAG} — Multi-Platform Release (GPL-2.0-or-later)"
+            echo ""
+            if [ -n "$SECTION" ]; then
+              printf '%s\n\n' "$SECTION"
+            fi
+            cat << 'EOF'
           ### Downloads
           - **Linux (x86_64 archive)**: `obsidian-chat-*-linux-x86_64.tar.gz`
           - **Linux AppImage (x86_64)**: `obsidian-chat-*-linux-x86_64.AppImage` (`chmod +x` and run directly)
@@ -264,11 +279,12 @@ jobs:
 
           Licensed under **GNU General Public License v2.0 or later (GPL-2.0-or-later)**.
           EOF
-          )
+          } > release_notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Obsidian Chat ${TAG}" --notes-file release_notes.md
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
               --title "Obsidian Chat ${TAG}" \
-              --notes "$NOTES"
+              --notes-file release_notes.md
           fi

@@ -298,6 +298,7 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let mut edit_id = None;
     let mut logout_id = None;
     let mut del_id = None;
+    let mut move_req: Option<(usize, usize)> = None;
     let mut quick_add_prov: Option<crate::model::AccountProvider> = None;
     let mut changed = false;
 
@@ -377,7 +378,8 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             );
         }
 
-        for acc in &mut app.accounts {
+        let acc_count = app.accounts.len();
+        for (idx, acc) in app.accounts.iter_mut().enumerate() {
             let is_logged_in = logged_in_ids.contains(&acc.id);
             Frame::new()
                 .fill(palette.surface)
@@ -457,6 +459,28 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             if ui.small_button("Edit").clicked() {
                                 edit_id = Some(acc.id);
                             }
+                            if acc_count > 1 {
+                                if ui
+                                    .add_enabled(
+                                        idx + 1 < acc_count,
+                                        egui::Button::new(RichText::new("Down").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account down in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx + 1));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        idx > 0,
+                                        egui::Button::new(RichText::new("Up").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account up in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx - 1));
+                                }
+                            }
                             ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
                             if toggle_switch(ui, palette, &mut acc.muted).changed() {
                                 changed = true;
@@ -482,6 +506,9 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     }
     if let Some(id) = logout_id {
         app.logout_account(id);
+    }
+    if let Some((from_idx, to_idx)) = move_req {
+        app.move_account(from_idx, to_idx);
     }
     if let Some(id) = del_id {
         app.delete_account(id);

@@ -80,6 +80,8 @@ pub struct ObsidianApp {
     pub pair_use_phone_mode: bool,
     pub pending_pair_phone: HashMap<u64, String>,
     pub mobile_show_conversation: bool,
+    pub dragging_account_id: Option<u64>,
+    pub dragging_account_start_y: f32,
 
     // Microsoft Teams isolated web-app engine (https://teams.cloud.microsoft/)
     pub teams: TeamsManager,
@@ -209,6 +211,8 @@ impl ObsidianApp {
             pair_use_phone_mode: cfg!(target_os = "android"),
             pending_pair_phone: HashMap::new(),
             mobile_show_conversation: false,
+            dragging_account_id: None,
+            dragging_account_start_y: 0.0,
 
             teams: TeamsManager::new(),
 
@@ -1489,6 +1493,21 @@ impl ObsidianApp {
             // Smooth cubic ease-out
             1.0 - (1.0 - t).powi(3)
         }
+    }
+
+    pub fn move_account(&mut self, from_idx: usize, to_idx: usize) {
+        if from_idx >= self.accounts.len() || to_idx >= self.accounts.len() || from_idx == to_idx {
+            return;
+        }
+        let acc = self.accounts.remove(from_idx);
+        let name = acc.name.clone();
+        self.accounts.insert(to_idx, acc);
+        self.log(
+            "INFO",
+            format!("Moved account '{name}' to position {}.", to_idx + 1),
+        );
+        self.dirty = true;
+        self.save_if_dirty();
     }
 
     pub fn delete_account(&mut self, id: u64) {

@@ -18,6 +18,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let mut ctx_logout_id: Option<u64> = None;
     let mut ctx_mute_id: Option<u64> = None;
     let mut ctx_delete_id: Option<u64> = None;
+    let mut reorder_req: Option<(usize, usize)> = None;
 
     egui::Panel::left("account-rail")
         .resizable(false)
@@ -67,17 +68,44 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     })
                     .collect();
 
+                let total_accounts = accounts_snapshot.len();
                 let mut selected_center_y: Option<f32> = None;
+                let mut slot_rects: Vec<egui::Rect> = Vec::with_capacity(total_accounts);
+                let mut drag_visual: Option<(usize, AccountProvider, Color32, bool)> = None;
 
-                for (id, provider, name, color, enabled, muted, unread, logged_in) in
-                    accounts_snapshot
+                for (idx, (id, provider, name, color, enabled, muted, unread, logged_in)) in
+                    accounts_snapshot.into_iter().enumerate()
                 {
                     let webapp_running =
                         provider.is_web_app() && app.teams_status(id).is_running();
                     let selected = app.active_account_id == id
                         && matches!(app.view, MainView::Chats | MainView::Calls);
-                    let (btn_rect, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
-                    if selected {
+                    let (btn_rect, resp) =
+                        ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click_and_drag());
+                    slot_rects.push(btn_rect);
+
+                    // Track drag-to-reorder past a small vertical deadzone so normal clicks stay snappy
+                    if resp.drag_started() {
+                        if let Some(p) = ui.ctx().pointer_interact_pos() {
+                            app.dragging_account_start_y = p.y;
+                        }
+                    }
+                    if resp.dragged() && total_accounts > 1 {
+                        if let Some(p) = ui.ctx().pointer_interact_pos() {
+                            if app.dragging_account_id == Some(id)
+                                || (p.y - app.dragging_account_start_y).abs() >= 5.0
+                            {
+                                app.dragging_account_id = Some(id);
+                            }
+                        }
+                    }
+
+                    let is_being_dragged = app.dragging_account_id == Some(id);
+                    if is_being_dragged {
+                        drag_visual = Some((idx, provider, color, enabled));
+                    }
+
+                    if selected && !is_being_dragged {
                         selected_center_y = Some(btn_rect.center().y);
                     }
 
@@ -85,96 +113,122 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         let ctx = ui.ctx();
                         let hover_t = ctx.animate_bool_with_time(
                             resp.id.with("hover"),
-                            resp.hovered(),
+                            resp.hovered() && app.dragging_account_id.is_none(),
                             0.13,
                         );
                         let sel_t =
                             ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
                         let press_t = ctx.animate_bool_with_time(
                             resp.id.with("press"),
-                            resp.is_pointer_button_down_on(),
+                            resp.is_pointer_button_down_on() && !is_being_dragged,
                             0.08,
                         );
                         let ripple = click_ripple(ctx, resp.id, resp.clicked());
 
                         let draw_rect = btn_rect.shrink(press_t * 1.8);
-                        let base_bg =
-                            lerp_color(Color32::TRANSPARENT, palette.surface_hover, hover_t);
-                        let bg = lerp_color(base_bg, palette.surface, sel_t);
-                        if bg.a() > 0 {
-                            ui.painter()
-                                .rect_filled(draw_rect, CornerRadius::same(11), bg);
-                        }
-
-                        if hover_t > 0.01 && sel_t < 0.99 {
-                            let h_col = lerp_color(
-                                Color32::TRANSPARENT,
-                                palette.outline_strong,
-                                hover_t * (1.0 - sel_t),
+                        if is_being_dragged {
+                            // Subtle placeholder slot while dragged icon floats under cursor
+                            ui.painter().rect_filled(
+                                draw_rect.shrink(2.0),
+                                CornerRadius::same(11),
+                                Color32::from_rgba_unmultiplied(
+                                    palette.surface.r(),
+                                    palette.surface.g(),
+                                    palette.surface.b(),
+                                    90,
+                                ),
                             );
                             ui.painter().rect_stroke(
-                                draw_rect,
+                                draw_rect.shrink(2.0),
                                 CornerRadius::same(11),
-                                Stroke::new(1.0, h_col),
+                                Stroke::new(1.0, palette.outline_strong),
                                 StrokeKind::Inside,
                             );
-                        }
+                        } else {
+                            let base_bg =
+                                lerp_color(Color32::TRANSPARENT, palette.surface_hover, hover_t);
+                            let bg = lerp_color(base_bg, palette.surface, sel_t);
+                            if bg.a() > 0 {
+                                ui.painter()
+                                    .rect_filled(draw_rect, CornerRadius::same(11), bg);
+                            }
 
-                        if let Some(rt) = ripple {
-                            let ease = 1.0 - (1.0 - rt).powi(3);
-                            let alpha = ((1.0 - ease) * 165.0) as u8;
-                            let ring_col = Color32::from_rgba_unmultiplied(
-                                palette.accent.r(),
-                                palette.accent.g(),
-                                palette.accent.b(),
-                                alpha,
+                            if hover_t > 0.01 && sel_t < 0.99 {
+                                let h_col = lerp_color(
+                                    Color32::TRANSPARENT,
+                                    palette.outline_strong,
+                                    hover_t * (1.0 - sel_t),
+                                );
+                                ui.painter().rect_stroke(
+                                    draw_rect,
+                                    CornerRadius::same(11),
+                                    Stroke::new(1.0, h_col),
+                                    StrokeKind::Inside,
+                                );
+                            }
+
+                            if let Some(rt) = ripple {
+                                let ease = 1.0 - (1.0 - rt).powi(3);
+                                let alpha = ((1.0 - ease) * 165.0) as u8;
+                                let ring_col = Color32::from_rgba_unmultiplied(
+                                    palette.accent.r(),
+                                    palette.accent.g(),
+                                    palette.accent.b(),
+                                    alpha,
+                                );
+                                ui.painter().rect_stroke(
+                                    btn_rect.shrink((1.0 - ease) * 3.0),
+                                    CornerRadius::same(11),
+                                    Stroke::new(1.8, ring_col),
+                                    StrokeKind::Inside,
+                                );
+                            }
+
+                            let orb_r = 12.8 + hover_t * 0.7 - press_t * 0.9;
+                            paint_provider_badge(
+                                ui.painter(),
+                                draw_rect.center(),
+                                orb_r,
+                                provider,
+                                color,
+                                enabled,
                             );
-                            ui.painter().rect_stroke(
-                                btn_rect.shrink((1.0 - ease) * 3.0),
-                                CornerRadius::same(11),
-                                Stroke::new(1.8, ring_col),
-                                StrokeKind::Inside,
-                            );
-                        }
 
-                        let orb_r = 12.8 + hover_t * 0.7 - press_t * 0.9;
-                        paint_provider_badge(
-                            ui.painter(),
-                            draw_rect.center(),
-                            orb_r,
-                            provider,
-                            color,
-                            enabled,
-                        );
-
-                        // Status / unread dot
-                        if enabled && webapp_running {
-                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
-                            ui.painter().circle_filled(dot_c, 3.4, palette.accent);
-                        } else if enabled && !muted && unread > 0 {
-                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
-                            ui.painter().circle_filled(dot_c, 3.2, palette.accent);
-                        } else if muted && enabled {
-                            let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.bottom() - 7.0);
-                            ui.painter().circle_filled(dot_c, 3.0, palette.dim);
+                            // Status / unread dot
+                            if enabled && webapp_running {
+                                let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
+                                ui.painter().circle_filled(dot_c, 3.4, palette.accent);
+                            } else if enabled && !muted && unread > 0 {
+                                let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
+                                ui.painter().circle_filled(dot_c, 3.2, palette.accent);
+                            } else if muted && enabled {
+                                let dot_c =
+                                    pos2(draw_rect.right() - 7.0, draw_rect.bottom() - 7.0);
+                                ui.painter().circle_filled(dot_c, 3.0, palette.dim);
+                            }
                         }
                     }
 
                     let prov_tag = provider.short_label();
-                    let tip = if !enabled {
-                        format!("{name} ({prov_tag} · Disabled · right-click for options)")
-                    } else if webapp_running {
-                        format!("{name} ({prov_tag} · Running · right-click for options)")
-                    } else if muted {
-                        format!("{name} ({prov_tag} · Muted · right-click for options)")
-                    } else if unread > 0 {
-                        format!("{name} ({prov_tag}) · {unread} unread (right-click for options)")
+                    let reorder_hint = if total_accounts > 1 {
+                        "drag to reorder · right-click for options"
                     } else {
-                        format!("{name} ({prov_tag} · right-click for options)")
+                        "right-click for options"
+                    };
+                    let tip = if !enabled {
+                        format!("{name} ({prov_tag} · Disabled · {reorder_hint})")
+                    } else if webapp_running {
+                        format!("{name} ({prov_tag} · Running · {reorder_hint})")
+                    } else if muted {
+                        format!("{name} ({prov_tag} · Muted · {reorder_hint})")
+                    } else if unread > 0 {
+                        format!("{name} ({prov_tag}) · {unread} unread ({reorder_hint})")
+                    } else {
+                        format!("{name} ({prov_tag} · {reorder_hint})")
                     };
 
                     resp.context_menu(|ui| {
-                        ui.set_min_width(178.0);
+                        ui.set_min_width(182.0);
                         ui.label(
                             RichText::new(format!("{name} ({prov_tag})"))
                                 .strong()
@@ -201,6 +255,18 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             ctx_edit_id = Some(id);
                             ui.close();
                         }
+                        if total_accounts > 1 {
+                            ui.separator();
+                            if idx > 0 && ui.button("Move Up").clicked() {
+                                reorder_req = Some((idx, idx - 1));
+                                ui.close();
+                            }
+                            if idx + 1 < total_accounts && ui.button("Move Down").clicked() {
+                                reorder_req = Some((idx, idx + 1));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
                         if ui
                             .button(if muted {
                                 "Unmute Notifications"
@@ -237,10 +303,94 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         }
                     });
 
-                    if resp.on_hover_text(tip).clicked() {
+                    if app.dragging_account_id.is_none() && resp.on_hover_text(tip).clicked() {
                         app.select_account(id);
                     }
                     ui.add_space(5.0);
+                }
+
+                // Render live drag-to-reorder insertion bar + floating ghost badge while dragging
+                if let Some((from_idx, prov, col, en)) = drag_visual {
+                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let insert_at = slot_rects
+                            .iter()
+                            .filter(|r| r.center().y < pointer.y)
+                            .count();
+
+                        // Glowing emerald insertion bar between slots
+                        let line_y = if insert_at == 0 {
+                            slot_rects[0].top() - 2.5
+                        } else if insert_at >= slot_rects.len() {
+                            slot_rects[slot_rects.len() - 1].bottom() + 2.5
+                        } else {
+                            (slot_rects[insert_at - 1].bottom() + slot_rects[insert_at].top())
+                                * 0.5
+                        };
+                        let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::unique("rail-drag-overlay"),
+                        ));
+                        let bar_left = rect.left() + 7.0;
+                        let bar_right = rect.right() - 7.0;
+                        fg_painter.line_segment(
+                            [pos2(bar_left, line_y), pos2(bar_right, line_y)],
+                            Stroke::new(2.5, palette.accent),
+                        );
+                        fg_painter.circle_filled(pos2(bar_left, line_y), 3.0, palette.accent);
+                        fg_painter.circle_filled(pos2(bar_right, line_y), 3.0, palette.accent);
+
+                        // Lifted floating account badge following cursor Y
+                        let min_y = slot_rects[0].top();
+                        let max_y = slot_rects[slot_rects.len() - 1].bottom();
+                        let ghost_y = pointer.y.clamp(min_y - 10.0, max_y + 10.0);
+                        let ghost_rect = egui::Rect::from_center_size(
+                            pos2(rect.center().x, ghost_y),
+                            vec2(44.0, 44.0),
+                        );
+                        fg_painter.rect_filled(
+                            ghost_rect.translate(vec2(0.0, 3.0)),
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                        );
+                        fg_painter.rect_filled(
+                            ghost_rect,
+                            CornerRadius::same(12),
+                            palette.surface_active,
+                        );
+                        fg_painter.rect_stroke(
+                            ghost_rect,
+                            CornerRadius::same(12),
+                            Stroke::new(1.6, palette.accent),
+                            StrokeKind::Inside,
+                        );
+                        paint_provider_badge(
+                            &fg_painter,
+                            ghost_rect.center(),
+                            13.5,
+                            prov,
+                            col,
+                            en,
+                        );
+
+                        if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                            let target_idx = if insert_at > from_idx {
+                                insert_at.saturating_sub(1)
+                            } else {
+                                insert_at
+                            };
+                            if target_idx != from_idx {
+                                reorder_req = Some((from_idx, target_idx));
+                            }
+                            app.dragging_account_id = None;
+                        }
+                    } else if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                        app.dragging_account_id = None;
+                    }
+                } else if app.dragging_account_id.is_some()
+                    && !ui.ctx().input(|i| i.pointer.primary_down())
+                {
+                    app.dragging_account_id = None;
                 }
 
                 // Smoothly gliding emerald active outline frame between account buttons!
@@ -488,6 +638,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             acc.muted = !acc.muted;
             app.dirty = true;
         }
+    }
+    if let Some((from_idx, to_idx)) = reorder_req {
+        app.move_account(from_idx, to_idx);
     }
     if let Some(id) = ctx_delete_id {
         app.delete_account(id);

@@ -8,7 +8,9 @@ Licensed under the **GNU General Public License v2.0 or later (GPL-2.0-or-later)
 
 - **Native Live WhatsApp**: Multi-device QR and 8-character phone pairing, isolated per-account SQLite sessions, real contact names, group metadata, profile photos, typing & read receipts, and full session wipe on logout.
 - **Multi-Service Hub**: Run isolated dark web-app profiles for **Microsoft Teams**, **Telegram**, **Discord**, **Slack**, **Messenger**, **Instagram DMs**, **Google Messages**, **Apple Messages (via Mac/Beeper bridge)**, or any **Custom Web App** — each with its own cookies, storage, and one-click Logout & Clear Session.
-- **Obsidian Dark UI**: Deep dark and OLED pitch-black themes, smooth hover/click/contact-switching animations, Accounts Overview grid, Contact Info drawer, and full keyboard shortcuts.
+- **Obsidian Dark UI**: Deep dark and OLED pitch-black themes, drag-and-drop account reordering in the sidebar, smooth hover/click/contact-switching animations, Accounts Overview grid, Contact Info drawer, and full keyboard shortcuts.
+
+See [CHANGELOG.md](CHANGELOG.md) for version notes across releases.
 
 ## Downloads
 
