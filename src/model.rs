@@ -47,12 +47,8 @@ pub enum SettingsSection {
     Accounts,
     Appearance,
     Notifications,
-    SystemStartup,
-    LanguageDownloads,
-    NetworkPrivacy,
-    Permissions,
-    Customizations,
-    Performance,
+    SystemTray,
+    PrivacyDownloads,
     DiagnosticsAbout,
 }
 
@@ -62,12 +58,8 @@ impl SettingsSection {
             Self::Accounts,
             Self::Appearance,
             Self::Notifications,
-            Self::SystemStartup,
-            Self::LanguageDownloads,
-            Self::NetworkPrivacy,
-            Self::Permissions,
-            Self::Customizations,
-            Self::Performance,
+            Self::SystemTray,
+            Self::PrivacyDownloads,
             Self::DiagnosticsAbout,
         ]
     }
@@ -77,13 +69,9 @@ impl SettingsSection {
             Self::Accounts => "Accounts",
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
-            Self::SystemStartup => "System & Startup",
-            Self::LanguageDownloads => "Language & Downloads",
-            Self::NetworkPrivacy => "Network & Privacy",
-            Self::Permissions => "Permissions",
-            Self::Customizations => "Customizations",
-            Self::Performance => "Performance",
-            Self::DiagnosticsAbout => "Diagnostics & About",
+            Self::SystemTray => "System & Tray",
+            Self::PrivacyDownloads => "Privacy & Downloads",
+            Self::DiagnosticsAbout => "About & Diagnostics",
         }
     }
 
@@ -92,13 +80,9 @@ impl SettingsSection {
             Self::Accounts => "Manage isolated profiles, colors, mute state, and active sessions.",
             Self::Appearance => "Obsidian dark depth, bubbles, sidebar, zoom, and floating monitor.",
             Self::Notifications => "Desktop alerts, previews, sound, and quiet hours.",
-            Self::SystemStartup => "Autostart, system tray behavior, and background execution.",
-            Self::LanguageDownloads => "Interface locale, spell checker, custom dictionary, and downloads.",
-            Self::NetworkPrivacy => "Proxy routing, app lock passcode, and privacy controls.",
-            Self::Permissions => "Control camera, microphone, clipboard, and media access.",
-            Self::Customizations => "Inject custom CSS, JavaScript snippets, and user-agent rules.",
-            Self::Performance => "Hardware acceleration, auto-suspend, and profile resource monitor.",
-            Self::DiagnosticsAbout => "Environment summary, activity logs, crash reports, and updates.",
+            Self::SystemTray => "System tray icon and background execution when closed.",
+            Self::PrivacyDownloads => "App lock passcode, read receipts, and download folder.",
+            Self::DiagnosticsAbout => "App version, shortcuts, GitHub updates, and live activity logs.",
         }
     }
 }
@@ -121,59 +105,8 @@ impl FloatingPanelMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TrayIconStyle {
-    #[default]
-    Default,
-    SymbolicLight,
-    SymbolicDark,
-}
-
-impl TrayIconStyle {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Color badge",
-            Self::SymbolicLight => "Symbolic light",
-            Self::SymbolicDark => "Symbolic dark",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DownloadBehavior {
-    #[default]
-    AutoSave,
-    AskWhereToSave,
-}
-
-impl DownloadBehavior {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AutoSave => "Save directly to folder",
-            Self::AskWhereToSave => "Ask where to save each file",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProxyType {
-    #[default]
-    None,
-    Http,
-    Socks5,
-}
-
-impl ProxyType {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "No proxy (direct)",
-            Self::Http => "HTTP / HTTPS proxy",
-            Self::Socks5 => "SOCKS5 proxy",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     // Appearance
     pub theme: ThemeMode,
@@ -184,17 +117,15 @@ pub struct AppSettings {
     pub show_menu_bar: bool,
     pub integrated_account_selector: bool,
     pub zoom_percent: u16,
-    pub show_composer_hints: bool,
 
-    // Floating Monitoring Panel (ZapZap)
+    // Floating Monitoring Panel
     pub floating_panel_enabled: bool,
     pub floating_panel_mode: FloatingPanelMode,
     pub floating_panel_on_top: bool,
     pub floating_panel_lock_pos: bool,
 
-    // Notifications (ZapZap)
+    // Notifications
     pub notifications_enabled: bool,
-    pub notify_show_photo: bool,
     pub notify_show_name: bool,
     pub notify_show_preview: bool,
     pub notify_hide_when_locked: bool,
@@ -204,53 +135,15 @@ pub struct AppSettings {
     pub quiet_hours_start: String,
     pub quiet_hours_end: String,
 
-    // System & Startup (ZapZap)
-    pub start_with_system: bool,
-    pub start_minimized: bool,
+    // System & Tray
     pub keep_in_background: bool,
     pub show_tray_icon: bool,
-    pub tray_icon_style: TrayIconStyle,
 
-    // Language & Downloads (ZapZap)
-    pub language: String,
-    pub spellcheck_enabled: bool,
-    pub spellcheck_languages: Vec<String>,
-    pub custom_dictionary: Vec<String>,
+    // Privacy & Downloads
     pub download_folder: String,
-    pub download_behavior: DownloadBehavior,
-
-    // Network & Privacy (ZapZap)
-    pub proxy_type: ProxyType,
-    pub proxy_host: String,
-    pub proxy_port: String,
-    pub proxy_user: String,
-    pub proxy_pass: String,
     pub app_lock_enabled: bool,
     pub app_lock_pin: String,
     pub send_read_receipts: bool,
-    pub show_typing_indicator: bool,
-    pub blur_when_unfocused: bool,
-
-    // Permissions (ZapZap)
-    pub perm_camera: bool,
-    pub perm_microphone: bool,
-    pub perm_notifications: bool,
-    pub perm_geolocation: bool,
-    pub perm_clipboard: bool,
-    pub perm_autoplay: bool,
-
-    // Advanced Customizations (ZapZap)
-    pub custom_css_enabled: bool,
-    pub global_custom_css: String,
-    pub custom_js_enabled: bool,
-    pub global_custom_js: String,
-    pub custom_user_agent: String,
-
-    // Performance & Experimental (ZapZap)
-    pub hardware_acceleration: bool,
-    pub auto_suspend_enabled: bool,
-    pub auto_suspend_minutes: u32,
-    pub crash_prompts_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -264,7 +157,6 @@ impl Default for AppSettings {
             show_menu_bar: false,
             integrated_account_selector: false,
             zoom_percent: 100,
-            show_composer_hints: true,
 
             floating_panel_enabled: true,
             floating_panel_mode: FloatingPanelMode::OnDemand,
@@ -272,7 +164,6 @@ impl Default for AppSettings {
             floating_panel_lock_pos: false,
 
             notifications_enabled: true,
-            notify_show_photo: true,
             notify_show_name: true,
             notify_show_preview: true,
             notify_hide_when_locked: true,
@@ -282,53 +173,13 @@ impl Default for AppSettings {
             quiet_hours_start: "23:00".to_owned(),
             quiet_hours_end: "07:30".to_owned(),
 
-            start_with_system: false,
-            start_minimized: false,
             keep_in_background: true,
             show_tray_icon: true,
-            tray_icon_style: TrayIconStyle::Default,
 
-            language: "English (US)".to_owned(),
-            spellcheck_enabled: true,
-            spellcheck_languages: vec!["en_US".to_owned()],
-            custom_dictionary: vec![
-                "obsidian".to_owned(),
-                "zapfast".to_owned(),
-                "zapzap".to_owned(),
-                "wayland".to_owned(),
-                "flatpak".to_owned(),
-            ],
             download_folder: "~/Downloads/ObsidianChat".to_owned(),
-            download_behavior: DownloadBehavior::AutoSave,
-
-            proxy_type: ProxyType::None,
-            proxy_host: "127.0.0.1".to_owned(),
-            proxy_port: "8080".to_owned(),
-            proxy_user: String::new(),
-            proxy_pass: String::new(),
             app_lock_enabled: false,
             app_lock_pin: "1234".to_owned(),
             send_read_receipts: true,
-            show_typing_indicator: true,
-            blur_when_unfocused: false,
-
-            perm_camera: true,
-            perm_microphone: true,
-            perm_notifications: true,
-            perm_geolocation: false,
-            perm_clipboard: true,
-            perm_autoplay: true,
-
-            custom_css_enabled: false,
-            global_custom_css: "/* Applied to message surfaces */\n.chat-canvas { background: #040709; }\n.bubble-out { background: #003b30; }".to_owned(),
-            custom_js_enabled: false,
-            global_custom_js: "// Executed on profile session start\nconsole.info('Obsidian session active');".to_owned(),
-            custom_user_agent: concat!("ObsidianChat/", env!("CARGO_PKG_VERSION"), " (Native)").to_owned(),
-
-            hardware_acceleration: true,
-            auto_suspend_enabled: true,
-            auto_suspend_minutes: 20,
-            crash_prompts_enabled: true,
         }
     }
 }
@@ -338,6 +189,34 @@ pub enum DeliveryStatus {
     Sent,
     Delivered,
     Read,
+}
+
+impl DeliveryStatus {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Sent => 1,
+            Self::Delivered => 2,
+            Self::Read => 3,
+        }
+    }
+
+    /// Monotonically advances message delivery state (`Sent -> Delivered -> Read`)
+    /// so out-of-order multi-device receipts never downgrade blue ticks back to grey.
+    pub fn advance(self, next: Self) -> Self {
+        if next.rank() > self.rank() {
+            next
+        } else {
+            self
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "Sent",
+            Self::Delivered => "Delivered",
+            Self::Read => "Read",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -360,13 +239,27 @@ pub struct QuotedReply {
     pub accent_seed: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    Document,
+    Sticker,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LinkPreview {
-    pub domain: String,
-    pub title: String,
-    pub description: String,
-    pub url: String,
-    pub accent_rgb: [u8; 3],
+pub struct MediaDownloadSpec {
+    pub direct_path: String,
+    pub media_key: Vec<u8>,
+    pub file_sha256: Vec<u8>,
+    pub file_enc_sha256: Vec<u8>,
+    pub file_length: u64,
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub mimetype: String,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,6 +268,8 @@ pub struct Message {
     #[serde(default)]
     pub wa_id: Option<String>,
     pub sender: String,
+    #[serde(default)]
+    pub sender_jid: Option<String>,
     pub outgoing: bool,
     #[serde(default)]
     pub timestamp_secs: i64,
@@ -388,10 +283,30 @@ pub struct Message {
     pub reply_to: Option<QuotedReply>,
     pub attachment: Option<DocAttachment>,
     pub voice_note: Option<VoiceNote>,
-    pub link_preview: Option<LinkPreview>,
     #[serde(default)]
     pub media_caption: Option<String>,
+    #[serde(default)]
+    pub media_path: Option<String>,
+    #[serde(default)]
+    pub media_spec: Option<MediaDownloadSpec>,
+    #[serde(default)]
+    pub delivered_by: Vec<String>,
+    #[serde(default)]
+    pub read_by: Vec<String>,
     pub reactions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub jid: String,
+    #[serde(default)]
+    pub phone_jid: Option<String>,
+    #[serde(default)]
+    pub lid_jid: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_admin: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -413,6 +328,8 @@ pub struct Chat {
     pub participant_count: Option<u32>,
     #[serde(default)]
     pub participants: Vec<String>,
+    #[serde(default)]
+    pub participant_entries: Vec<GroupMember>,
     #[serde(default)]
     pub avatar_path: Option<String>,
     #[serde(default)]
@@ -663,15 +580,12 @@ pub struct Account {
     pub color_rgb: [u8; 3],
     pub enabled: bool,
     pub muted: bool,
-    pub suspended: bool,
     #[serde(default)]
     pub live_synced: bool,
     #[serde(default)]
     pub contact_names: HashMap<String, String>,
     #[serde(default)]
     pub lid_pn_map: HashMap<String, String>,
-    pub custom_css: String,
-    pub custom_js: String,
     pub chats: Vec<Chat>,
     pub active_chat_id: Option<u64>,
 }
@@ -744,12 +658,9 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x22, 0xc5, 0x5e],
             enabled: true,
             muted: false,
-            suspended: false,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
-            custom_css: String::new(),
-            custom_js: String::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },
@@ -764,12 +675,9 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x58, 0x45, 0xd8],
             enabled: true,
             muted: false,
-            suspended: false,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
-            custom_css: String::new(),
-            custom_js: String::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },
@@ -784,12 +692,9 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x62, 0x64, 0xa7],
             enabled: true,
             muted: false,
-            suspended: false,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
-            custom_css: String::new(),
-            custom_js: String::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },

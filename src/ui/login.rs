@@ -244,6 +244,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         .clicked()
                                     {
                                         ui.ctx().copy_text(code.clone());
+                                        crate::android_bridge::copy_to_clipboard(code);
                                         copied_code = Some(formatted.clone());
                                     }
                                     if is_mobile {
@@ -262,6 +263,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             .clicked()
                                         {
                                             ui.ctx().copy_text(code.clone());
+                                            crate::android_bridge::copy_to_clipboard(code);
                                             copied_code = Some(formatted.clone());
                                             open_wa_app = true;
                                         }
@@ -452,13 +454,14 @@ fn phone_pair_input_view(
     {
         *trigger_pair_phone = Some(app.pair_phone_input.clone());
     }
-    if ui
-        .button(
-            RichText::new("Link with QR code instead")
-                .size(12.0)
-                .color(palette.secondary),
-        )
-        .clicked()
+    if !cfg!(target_os = "android")
+        && ui
+            .button(
+                RichText::new("Link with QR code instead")
+                    .size(12.0)
+                    .color(palette.secondary),
+            )
+            .clicked()
     {
         app.pair_use_phone_mode = false;
         if !connected_for_qr {

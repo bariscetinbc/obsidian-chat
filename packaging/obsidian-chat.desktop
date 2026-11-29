@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Obsidian Chat
-Comment=Darker native desktop multi-account messaging client
+Comment=Obsidian Messages — darker native multi-account messaging client
 Exec=obsidian-chat
 Icon=obsidian-chat
 Categories=Network;InstantMessaging;Chat;
 Terminal=false
-StartupWMClass=obsidian-chat
+StartupWMClass=com.obsidianchat.app

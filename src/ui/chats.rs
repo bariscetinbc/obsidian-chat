@@ -339,58 +339,52 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             rows.sort_by_key(|r| !r.pinned);
 
-            // Resolve cached circular profile photo textures for visible rows
-            let mut row_textures: Vec<Option<egui::TextureHandle>> = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let tex = row
-                    .avatar_path
-                    .as_deref()
-                    .and_then(|p| app.avatar_texture(ui.ctx(), p));
-                row_textures.push(tex);
-            }
-
             let mut selected_row_rect: Option<egui::Rect> = None;
 
-            ScrollArea::vertical()
-                .id_salt("chat-list-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(6, 0))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            if rows.is_empty() {
-                                ui.add_space(36.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(if is_logged_out {
-                                            "Logged out"
-                                        } else {
-                                            "No conversations yet"
-                                        })
-                                        .size(13.0)
-                                        .color(palette.secondary),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(if is_logged_out {
-                                            "All local chats were cleared. Link again to sync."
-                                        } else {
-                                            "Link your WhatsApp account to sync chats"
-                                        })
-                                        .size(11.5)
-                                        .color(palette.dim),
-                                    );
-                                });
-                            }
-                            for (row, avatar_tex) in rows.into_iter().zip(row_textures.into_iter()) {
-                                let selected = active_chat_id == Some(row.id);
-                                let width = ui.available_width();
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
-                                if selected {
-                                    selected_row_rect = Some(rect);
-                                }
+            if rows.is_empty() {
+                ui.add_space(36.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if is_logged_out {
+                            "Logged out"
+                        } else {
+                            "No conversations yet"
+                        })
+                        .size(13.0)
+                        .color(palette.secondary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if is_logged_out {
+                            "All local chats were cleared. Link again to sync."
+                        } else {
+                            "Link your WhatsApp account to sync chats"
+                        })
+                        .size(11.5)
+                        .color(palette.dim),
+                    );
+                });
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("chat-list-scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 56.0, rows.len(), |ui, row_range| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(6, 0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for row in &rows[row_range] {
+                                    let avatar_tex = row
+                                        .avatar_path
+                                        .as_deref()
+                                        .and_then(|p| app.avatar_texture(ui.ctx(), p));
+                                    let selected = active_chat_id == Some(row.id);
+                                    let width = ui.available_width();
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
+                                    if selected {
+                                        selected_row_rect = Some(rect);
+                                    }
 
                                 if ui.is_rect_visible(rect) {
                                     let ctx = ui.ctx();
@@ -564,15 +558,15 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         if let Some(st) = row.out_status {
                                             let tick_r = egui::Rect::from_min_size(
                                                 pos2(preview_x, rect.bottom() - 21.0),
-                                                vec2(13.0, 13.0),
+                                                vec2(15.0, 12.0),
                                             );
                                             let (icon, col) = match st {
-                                                DeliveryStatus::Sent => (Icon::CheckSingle, palette.dim),
-                                                DeliveryStatus::Delivered => (Icon::CheckDouble, palette.dim),
+                                                DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
+                                                DeliveryStatus::Delivered => (Icon::CheckDouble, palette.secondary),
                                                 DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
                                             };
                                             paint_icon(ui.painter(), tick_r, icon, col);
-                                            preview_x += 16.0;
+                                            preview_x += 18.0;
                                         }
                                     }
 
@@ -656,7 +650,8 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     .rect_filled(pill, CornerRadius::same(2), palette.accent);
                             }
                         });
-                });
+                    });
+            }
 
             if let Some(id) = clicked_chat {
                 app.select_chat(id);

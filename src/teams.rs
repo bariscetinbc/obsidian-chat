@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::model::default_teams_url;
 
@@ -153,6 +155,7 @@ pub fn detect_webapp_browser() -> Option<(&'static str, PathBuf)> {
 pub struct TeamsManager {
     children: HashMap<u64, (Child, String)>,
     last_error: HashMap<u64, String>,
+    saved_cache: RefCell<HashMap<u64, (bool, Instant)>>,
 }
 
 impl TeamsManager {
@@ -170,6 +173,7 @@ impl TeamsManager {
         }
         for id in exited {
             self.children.remove(&id);
+            self.saved_cache.borrow_mut().remove(&id);
         }
     }
 
@@ -182,7 +186,22 @@ impl TeamsManager {
         if let Some(err) = self.last_error.get(&account_id) {
             return TeamsStatus::Error(err.clone());
         }
-        if has_saved_teams_session(account_id) {
+        let now = Instant::now();
+        {
+            let cache = self.saved_cache.borrow();
+            if let Some(&(saved, ts)) = cache.get(&account_id) {
+                if now.duration_since(ts) < Duration::from_secs(5) {
+                    return if saved {
+                        TeamsStatus::SignedInSaved
+                    } else {
+                        TeamsStatus::NotSignedIn
+                    };
+                }
+            }
+        }
+        let saved = has_saved_teams_session(account_id);
+        self.saved_cache.borrow_mut().insert(account_id, (saved, now));
+        if saved {
             TeamsStatus::SignedInSaved
         } else {
             TeamsStatus::NotSignedIn
@@ -246,6 +265,18 @@ impl TeamsManager {
             }
         }
 
+        #[cfg(target_os = "android")]
+        {
+            if crate::android_bridge::open_url(&url) {
+                self.last_error.remove(&account_id);
+                return Ok("Android Browser".to_owned());
+            }
+            let msg = format!("Could not open {url} on Android");
+            self.last_error.insert(account_id, msg.clone());
+            return Err(msg);
+        }
+
+        #[cfg(not(target_os = "android"))]
         let spawn_res = {
             #[cfg(target_os = "windows")]
             {
@@ -265,16 +296,7 @@ impl TeamsManager {
                     .stderr(Stdio::null())
                     .spawn()
             }
-            #[cfg(target_os = "android")]
-            {
-                Command::new("am")
-                    .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
                 Command::new("xdg-open")
                     .arg(&url)
@@ -284,6 +306,7 @@ impl TeamsManager {
                     .spawn()
             }
         };
+        #[cfg(not(target_os = "android"))]
         match spawn_res {
             Ok(child) => {
                 self.last_error.remove(&account_id);
@@ -301,48 +324,51 @@ impl TeamsManager {
 
     pub fn open_in_system_browser(&self, raw_url: &str) -> Result<(), String> {
         let url = normalize_teams_url(raw_url);
-        let res = {
-            #[cfg(target_os = "windows")]
-            {
-                Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Command::new("open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-            #[cfg(target_os = "android")]
-            {
-                Command::new("am")
-                    .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
-            {
-                Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
-        };
-        res.map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
+        #[cfg(target_os = "android")]
+        {
+            return if crate::android_bridge::open_url(&url) {
+                Ok(())
+            } else {
+                Err(format!("Could not open {url} on Android"))
+            };
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let res = {
+                #[cfg(target_os = "windows")]
+                {
+                    Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Command::new("open")
+                        .arg(&url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    Command::new("xdg-open")
+                        .arg(&url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                }
+            };
+            res.map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
+        }
     }
 
     pub fn stop(&mut self, account_id: u64) {
+        self.saved_cache.borrow_mut().remove(&account_id);
         if let Some((mut child, _)) = self.children.remove(&account_id) {
             let _ = child.kill();
             let _ = child.wait();
@@ -377,5 +403,8 @@ impl TeamsManager {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
+        self.saved_cache
+            .borrow_mut()
+            .insert(account_id, (false, Instant::now()));
     }
 }

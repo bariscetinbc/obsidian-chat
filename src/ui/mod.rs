@@ -47,17 +47,29 @@ impl eframe::App for ObsidianApp {
 
         // Drain live WhatsApp events (QR codes, history sync, incoming messages, typing, receipts)
         self.poll_live_events(&ctx);
-        // Keep polling gently while any live session is active so incoming messages & status
-        // changes always appear promptly even if a Wayland compositor coalesces wakeups.
-        if self.screenshot_path.is_none() && self.live.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // Poll desktop services (decoded images, file picker, GitHub update check, tray, window title)
+        self.poll_background_services(&ctx);
+        // Keep polling gently ONLY when background tasks need wakeups; avoid hammering GPU when idle
+        if self.screenshot_path.is_none() {
+            if self.has_pending_image_decodes()
+                || self.file_picker_rx.is_some()
+                || self.update_rx.is_some()
+            {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            } else if self.live.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(750));
+            } else if self.tray.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+            }
         }
 
-        // Advance active voice playback smoothly
+        // Advance active voice playback smoothly using the real voice note duration
         if self.playing_voice_id.is_some() {
             let dt = ctx.input(|i| i.stable_dt).min(0.1);
-            self.voice_progress += (dt / 12.0) * self.voice_speed;
+            let dur = self.active_playing_voice_duration_secs();
+            self.voice_progress += (dt / dur) * self.voice_speed;
             if self.voice_progress >= 1.0 {
+                self.audio_player.stop();
                 self.playing_voice_id = None;
                 self.voice_progress = 0.0;
             } else {
@@ -65,16 +77,53 @@ impl eframe::App for ObsidianApp {
             }
         }
 
-        // Apply UI zoom factor cleanly
+        // Apply UI zoom factor ONLY when changed (avoids per-frame style churn)
         let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.75, 1.5);
-        ctx.set_zoom_factor(zoom);
+        if (zoom - self.last_applied_zoom).abs() > 0.001 {
+            self.last_applied_zoom = zoom;
+            ctx.set_zoom_factor(zoom);
+        }
 
         // Handle ZapZap & messaging keyboard shortcuts
         handle_shortcuts(self, &ctx);
 
-        // Apply darker Obsidian / selected palette to egui visuals
+        // Apply darker Obsidian / selected palette to egui visuals ONLY when theme/darkness changes
         let palette = self.palette(&ctx);
-        palette.apply_to_ctx(&ctx);
+        let sys_dark = ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
+        let palette_key = (
+            self.settings.theme,
+            (self.settings.darkness_depth * 1000.0).round() as u16,
+            sys_dark,
+        );
+        if self.last_applied_palette_key != Some(palette_key) {
+            self.last_applied_palette_key = Some(palette_key);
+            palette.apply_to_ctx(&ctx);
+        }
+
+        // Keep Android soft keyboard synchronized with text-input focus and reserve safe insets
+        // for the Android status bar / notch and bottom gesture navigation bar.
+        crate::android_bridge::sync_soft_keyboard(ctx.egui_wants_keyboard_input());
+        let (safe_top, safe_bottom) =
+            crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        if safe_top > 0.0 {
+            egui::Panel::top("android-safe-top")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(safe_top)
+                .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
+                .show(ui, |_ui| {});
+        }
+        if safe_bottom > 0.0 {
+            egui::Panel::bottom("android-safe-bottom")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(safe_bottom)
+                .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
+                .show(ui, |_ui| {});
+        }
 
         // Optional Top Menu Bar (ZapZap View -> Show Menu Bar)
         if self.settings.show_menu_bar {
@@ -107,7 +156,15 @@ impl eframe::App for ObsidianApp {
                                 ui.close();
                             }
                             ui.separator();
+                            if ui.button("Quick Switcher (Ctrl+K)").clicked() {
+                                self.quick_switcher_open = true;
+                                self.quick_switcher_query.clear();
+                                self.quick_switcher_selected = 0;
+                                ui.close();
+                            }
                             if ui.button("Quit").clicked() {
+                                self.flush_save_sync();
+                                self.force_quit = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                         });
@@ -283,8 +340,56 @@ impl eframe::App for ObsidianApp {
             }
         }
 
-        // Floating modals, monitor panel, downloads drawer, toasts, and lock screen
+        // Floating modals, lightbox, Ctrl+K quick switcher, monitor panel, downloads drawer, toasts, and lock screen
         modals::show_all(self, &ctx, &palette);
+
+        // Drag-and-drop file attachment support across the whole chat window
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if let Some(first_path) = dropped.into_iter().next() {
+            self.attach_file_from_path(first_path);
+        }
+        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering_file {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("obsidian-drop-overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_rgba_unmultiplied(6, 12, 16, 195),
+            );
+            let card = egui::Rect::from_center_size(screen.center(), egui::vec2(340.0, 120.0));
+            painter.rect_filled(card, egui::CornerRadius::same(16), palette.panel);
+            painter.rect_stroke(
+                card,
+                egui::CornerRadius::same(16),
+                Stroke::new(2.0, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                card.center() - egui::vec2(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                "Drop photo or file to attach",
+                egui::FontId::proportional(16.0),
+                palette.text,
+            );
+            painter.text(
+                card.center() + egui::vec2(0.0, 16.0),
+                egui::Align2::CENTER_CENTER,
+                "Release to stage it in the active conversation",
+                egui::FontId::proportional(12.0),
+                palette.accent,
+            );
+        }
 
         // Persist user changes cleanly
         self.save_if_dirty();
@@ -342,7 +447,14 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
     let (ctrl, alt) = ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if app.phone_dialog.open {
+        if app.message_info_target.is_some() {
+            app.message_info_target = None;
+        } else if app.lightbox_image.is_some() {
+            app.lightbox_image = None;
+        } else if app.quick_switcher_open {
+            app.quick_switcher_open = false;
+            app.quick_switcher_query.clear();
+        } else if app.phone_dialog.open {
             app.phone_dialog.open = false;
         } else if app.account_form.open {
             app.account_form.open = false;
@@ -364,6 +476,29 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
     }
 
     if ctrl && !alt {
+        if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+            app.quick_switcher_open = !app.quick_switcher_open;
+            if app.quick_switcher_open {
+                app.quick_switcher_query.clear();
+                app.quick_switcher_selected = 0;
+            }
+        }
+        // Only query image clipboard on Ctrl+V when egui did NOT receive a text Paste event,
+        // so pasting text never blocks on X11/Wayland image clipboard negotiation.
+        let has_text_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::V))
+            && !has_text_paste
+            && app.view == MainView::Chats
+            && !app.quick_switcher_open
+            && !app.account_form.open
+            && !app.phone_dialog.open
+        {
+            let _ = app.attach_clipboard_image();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::P)) {
             app.set_view(if app.view == MainView::Settings {
                 MainView::Chats

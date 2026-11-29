@@ -57,7 +57,6 @@ impl BubbleStyle {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
@@ -73,7 +72,6 @@ pub struct Palette {
     pub secondary: Color32,
     pub dim: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub accent_dim: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
@@ -139,7 +137,6 @@ impl Palette {
             secondary: Color32::from_rgb(0x8c, 0x9b, 0xa5),
             dim: Color32::from_rgb(0x66, 0x76, 0x82),
             accent: Color32::from_rgb(0x00, 0xa8, 0x84),
-            accent_hover: Color32::from_rgb(0x08, 0xcb, 0x9e),
             accent_dim: Color32::from_rgb(0x06, 0x31, 0x28),
             on_accent: Color32::from_rgb(0x04, 0x0a, 0x0d),
             danger: Color32::from_rgb(0xf1, 0x5c, 0x6d),
@@ -171,7 +168,6 @@ impl Palette {
             secondary: Color32::from_rgb(0x88, 0x98, 0xa3),
             dim: Color32::from_rgb(0x5b, 0x6b, 0x76),
             accent: Color32::from_rgb(0x00, 0xb0, 0x8a),
-            accent_hover: Color32::from_rgb(0x12, 0xd4, 0xa7),
             accent_dim: Color32::from_rgb(0x03, 0x26, 0x1f),
             on_accent: Color32::from_rgb(0x02, 0x06, 0x08),
             danger: Color32::from_rgb(0xf1, 0x5c, 0x6d),
@@ -203,7 +199,6 @@ impl Palette {
             secondary: Color32::from_rgb(0x97, 0xa5, 0xae),
             dim: Color32::from_rgb(0x8a, 0x98, 0x9f),
             accent: Color32::from_rgb(0x00, 0xa8, 0x84),
-            accent_hover: Color32::from_rgb(0x06, 0xcf, 0x9c),
             accent_dim: Color32::from_rgb(0x0a, 0x3b, 0x31),
             on_accent: Color32::from_rgb(0x0b, 0x14, 0x1a),
             danger: Color32::from_rgb(0xf1, 0x5c, 0x6d),
@@ -235,7 +230,6 @@ impl Palette {
             secondary: Color32::from_rgb(0x51, 0x5f, 0x67),
             dim: Color32::from_rgb(0x6b, 0x78, 0x80),
             accent: Color32::from_rgb(0x00, 0x80, 0x69),
-            accent_hover: Color32::from_rgb(0x00, 0x6e, 0x5a),
             accent_dim: Color32::from_rgb(0xd8, 0xf2, 0xec),
             on_accent: Color32::WHITE,
             danger: Color32::from_rgb(0xd9, 0x23, 0x44),
@@ -312,7 +306,6 @@ fn scale_rgb(c: Color32, f: f32) -> Color32 {
     )
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Chats,
@@ -339,22 +332,15 @@ pub enum Icon {
     Smiley,
     Mic,
     Send,
-    Keyboard,
     Close,
     Star,
-    Reply,
-    Trash,
-    Globe,
     Shield,
-    Zap,
-    Code,
     Sliders,
     Info,
     Users,
     UserPlus,
     PhoneCall,
     VideoCall,
-    Archive,
     Refresh,
 }
 
@@ -508,14 +494,34 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pos2(c.x, c.y + s * 0.04), pos2(c.x, c.y + s * 0.32)], stroke);
         }
         Icon::CheckSingle => {
-            painter.line_segment([pos2(c.x - s * 0.26, c.y + s * 0.02), pos2(c.x - s * 0.06, c.y + s * 0.22)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.06, c.y + s * 0.22), pos2(c.x + s * 0.28, c.y - s * 0.20)], stroke);
+            let w = rect.width();
+            let h = rect.height();
+            let tick_stroke = Stroke::new(1.45, color);
+            let pts = vec![
+                pos2(c.x - w * 0.24, c.y + h * 0.04),
+                pos2(c.x - w * 0.05, c.y + h * 0.26),
+                pos2(c.x + w * 0.28, c.y - h * 0.24),
+            ];
+            painter.add(egui::Shape::line(pts, tick_stroke));
         }
         Icon::CheckDouble => {
-            painter.line_segment([pos2(c.x - s * 0.36, c.y + s * 0.04), pos2(c.x - s * 0.18, c.y + s * 0.22)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.18, c.y + s * 0.22), pos2(c.x + s * 0.10, c.y - s * 0.18)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.06, c.y + s * 0.14), pos2(c.x + s * 0.04, c.y + s * 0.22)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.04, c.y + s * 0.22), pos2(c.x + s * 0.36, c.y - s * 0.18)], stroke);
+            let w = rect.width();
+            let h = rect.height();
+            let tick_stroke = Stroke::new(1.45, color);
+            // First checkmark (left)
+            let pts1 = vec![
+                pos2(c.x - w * 0.44, c.y + h * 0.04),
+                pos2(c.x - w * 0.24, c.y + h * 0.28),
+                pos2(c.x + w * 0.10, c.y - h * 0.26),
+            ];
+            painter.add(egui::Shape::line(pts1, tick_stroke));
+            // Second checkmark (right, parallel and non-colliding WhatsApp double-tick)
+            let pts2 = vec![
+                pos2(c.x - w * 0.06, c.y + h * 0.16),
+                pos2(c.x + w * 0.06, c.y + h * 0.28),
+                pos2(c.x + w * 0.44, c.y - h * 0.26),
+            ];
+            painter.add(egui::Shape::line(pts2, tick_stroke));
         }
         Icon::FileDoc => {
             let r = Rect::from_center_size(c, vec2(s * 0.56, s * 0.70));
@@ -572,14 +578,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ];
             painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
-        Icon::Keyboard => {
-            let r = Rect::from_center_size(c, vec2(s * 0.76, s * 0.48));
-            painter.rect_stroke(r, CornerRadius::same(3), stroke, StrokeKind::Middle);
-            for x in [-0.22_f32, -0.07, 0.07, 0.22] {
-                painter.circle_filled(pos2(c.x + x * s, c.y - s * 0.07), s * 0.035, color);
-            }
-            painter.line_segment([pos2(c.x - s * 0.18, c.y + s * 0.10), pos2(c.x + s * 0.18, c.y + s * 0.10)], thin);
-        }
         Icon::Close => {
             let r = s * 0.24;
             painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], stroke);
@@ -594,24 +592,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
             painter.add(egui::Shape::line(pts, stroke));
         }
-        Icon::Reply => {
-            painter.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.06), pos2(c.x - s * 0.08, c.y - s * 0.26)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.06), pos2(c.x - s * 0.08, c.y + s * 0.14)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.26, c.y - s * 0.06), pos2(c.x + s * 0.18, c.y - s * 0.06)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.18, c.y - s * 0.06), pos2(c.x + s * 0.28, c.y + s * 0.22)], stroke);
-        }
-        Icon::Trash => {
-            painter.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.20), pos2(c.x + s * 0.28, c.y - s * 0.20)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.10, c.y - s * 0.30), pos2(c.x + s * 0.10, c.y - s * 0.30)], stroke);
-            let body = Rect::from_min_max(pos2(c.x - s * 0.22, c.y - s * 0.18), pos2(c.x + s * 0.22, c.y + s * 0.30));
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle);
-        }
-        Icon::Globe => {
-            let r = s * 0.34;
-            painter.circle_stroke(c, r, stroke);
-            painter.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], thin);
-            painter.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], thin);
-        }
         Icon::Shield => {
             let pts = vec![
                 pos2(c.x, c.y - s * 0.34),
@@ -623,25 +603,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pos2(c.x, c.y - s * 0.34),
             ];
             painter.add(egui::Shape::line(pts, stroke));
-        }
-        Icon::Zap => {
-            let pts = vec![
-                pos2(c.x + s * 0.04, c.y - s * 0.34),
-                pos2(c.x - s * 0.22, c.y + s * 0.04),
-                pos2(c.x + s * 0.02, c.y + s * 0.04),
-                pos2(c.x - s * 0.06, c.y + s * 0.34),
-                pos2(c.x + s * 0.22, c.y - s * 0.04),
-                pos2(c.x - s * 0.02, c.y - s * 0.04),
-                pos2(c.x + s * 0.04, c.y - s * 0.34),
-            ];
-            painter.add(egui::Shape::line(pts, stroke));
-        }
-        Icon::Code => {
-            painter.line_segment([pos2(c.x - s * 0.14, c.y - s * 0.20), pos2(c.x - s * 0.32, c.y)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.32, c.y), pos2(c.x - s * 0.14, c.y + s * 0.20)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.14, c.y - s * 0.20), pos2(c.x + s * 0.32, c.y)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.32, c.y), pos2(c.x + s * 0.14, c.y + s * 0.20)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.06, c.y - s * 0.26), pos2(c.x - s * 0.06, c.y + s * 0.26)], thin);
         }
         Icon::Sliders => {
             for (dy, knob) in [(-0.22_f32, -0.10_f32), (0.0, 0.14), (0.22, -0.04)] {
@@ -710,13 +671,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pos2(body.right(), c.y + s * 0.08),
             ];
             painter.add(egui::Shape::line(lens, stroke));
-        }
-        Icon::Archive => {
-            let lid = Rect::from_center_size(c + vec2(0.0, -s * 0.20), vec2(s * 0.74, s * 0.18));
-            let box_r = Rect::from_center_size(c + vec2(0.0, s * 0.10), vec2(s * 0.64, s * 0.42));
-            painter.rect_stroke(lid, CornerRadius::same(2), stroke, StrokeKind::Middle);
-            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Middle);
-            painter.line_segment([pos2(c.x - s * 0.12, c.y + s * 0.06), pos2(c.x + s * 0.12, c.y + s * 0.06)], stroke);
         }
         Icon::Refresh => {
             let r = s * 0.28;
@@ -914,44 +868,298 @@ pub fn paint_avatar(
     );
 }
 
-/// Paints ZapZap-style circular account badge (picture-1.png: white-ringed colored speech orb with stylized bolt).
+/// Paints the signature faceted **Obsidian Chat** volcanic crystal chat-gem badge.
+/// Tinted subtly by each account's accent color so Personal, Work, etc. stay unmistakable.
 pub fn paint_zap_account_badge(painter: &Painter, center: Pos2, radius: f32, color: Color32, enabled: bool) {
-    let main_col = if enabled {
+    let accent = if enabled {
         color
     } else {
         Color32::from_rgb(0x45, 0x4f, 0x56)
     };
-    let ring_col = if enabled {
-        Color32::from_rgb(0xf2, 0xf6, 0xf8)
+    let rim_col = if enabled {
+        lerp_color(accent, Color32::from_rgb(0xa8, 0xff, 0xec), 0.35)
     } else {
-        Color32::from_rgb(0x7c, 0x87, 0x90)
+        Color32::from_rgb(0x70, 0x7b, 0x84)
     };
-    // Outer soft white chat bubble silhouette
-    painter.circle_filled(center, radius, ring_col);
-    // Small speech bubble tail bottom-left
-    let tail = vec![
-        center + vec2(-radius * 0.88, radius * 0.92),
-        center + vec2(-radius * 0.62, radius * 0.25),
-        center + vec2(-radius * 0.12, radius * 0.78),
-    ];
-    painter.add(egui::Shape::convex_polygon(tail, ring_col, Stroke::NONE));
+    let dark_obsidian = Color32::from_rgb(0x0a, 0x10, 0x16);
+    let facet_top_l = lerp_color(Color32::from_rgb(0x1f, 0x30, 0x3d), accent, 0.14);
+    let facet_top_r = lerp_color(Color32::from_rgb(0x13, 0x20, 0x2a), accent, 0.10);
+    let facet_bot_r = lerp_color(Color32::from_rgb(0x0c, 0x18, 0x20), accent, 0.22);
+    let core_hi = lerp_color(accent, Color32::WHITE, 0.42);
+    let core_dark = lerp_color(accent, Color32::from_rgb(0x03, 0x12, 0x16), 0.55);
 
-    // Inner colored disc
-    painter.circle_filled(center, radius * 0.76, main_col);
+    // Outer hexagonal obsidian crystal vertices (chat gem silhouette)
+    let p_top = center + vec2(0.0, -radius * 1.00);
+    let p_tr = center + vec2(radius * 0.86, -radius * 0.48);
+    let p_br = center + vec2(radius * 0.86, radius * 0.44);
+    let p_bot = center + vec2(0.0, radius * 0.92);
+    let p_bl_in = center + vec2(-radius * 0.40, radius * 0.72);
+    let p_tail = center + vec2(-radius * 0.88, radius * 0.96);
+    let p_bl = center + vec2(-radius * 0.86, radius * 0.44);
+    let p_tl = center + vec2(-radius * 0.86, -radius * 0.48);
 
-    // Stylized horizontal-Z / bolt slash inside the orb (clean original geometric mark)
-    let bolt = vec![
-        center + vec2(-radius * 0.42, -radius * 0.14),
-        center + vec2(radius * 0.42, -radius * 0.34),
-        center + vec2(radius * 0.04, radius * 0.02),
-        center + vec2(radius * 0.42, radius * 0.14),
-        center + vec2(-radius * 0.42, radius * 0.36),
-        center + vec2(-radius * 0.04, -radius * 0.02),
-    ];
-    painter.add(egui::Shape::line(
-        bolt,
-        Stroke::new((radius * 0.16).clamp(1.6, 2.6), ring_col),
+    // Chat tail crystal shard (bottom-left)
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_tail, p_bl, p_bl_in],
+        accent,
+        Stroke::new((radius * 0.08).clamp(1.0, 1.8), rim_col),
     ));
+
+    // Main obsidian hex crystal body
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_top, p_tr, p_br, p_bot, p_bl, p_tl],
+        dark_obsidian,
+        Stroke::new((radius * 0.11).clamp(1.2, 2.4), rim_col),
+    ));
+
+    // Faceted obsidian planes
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_top, center, p_tl],
+        facet_top_l,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_top, p_tr, center],
+        facet_top_r,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_tr, p_br, p_bot, center],
+        facet_bot_r,
+        Stroke::NONE,
+    ));
+
+    // Luminous inner obsidian crystal core
+    let c_top = center + vec2(0.0, -radius * 0.56);
+    let c_tr = center + vec2(radius * 0.44, -radius * 0.22);
+    let c_br = center + vec2(radius * 0.30, radius * 0.34);
+    let c_bot = center + vec2(0.0, radius * 0.52);
+    let c_bl = center + vec2(-radius * 0.30, radius * 0.34);
+    let c_tl = center + vec2(-radius * 0.44, -radius * 0.22);
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![c_top, c_tr, c_br, c_bot, c_bl, c_tl],
+        accent,
+        Stroke::new((radius * 0.06).clamp(0.8, 1.4), core_hi),
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![c_top, c_tr, center],
+        core_hi,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![center, c_br, c_bot],
+        core_dark,
+        Stroke::NONE,
+    ));
+
+    let ridge = Stroke::new((radius * 0.05).clamp(0.7, 1.2), rim_col);
+    painter.line_segment([p_top, c_top], ridge);
+
+    // Three crisp luminous message dots inside the crystal core ("Obsidian Messages")
+    let dot_r = (radius * 0.105).clamp(1.25, 4.4);
+    let dot_dx = radius * 0.24;
+    let dot_y = center.y - radius * 0.02;
+    let dot_col = if enabled {
+        Color32::from_rgb(0xee, 0xff, 0xfa)
+    } else {
+        Color32::from_rgb(0xb8, 0xc2, 0xca)
+    };
+    let dot_shadow = Color32::from_rgba_unmultiplied(0x04, 0x16, 0x18, 130);
+    for dx in [-dot_dx, 0.0, dot_dx] {
+        let p = pos2(center.x + dx, dot_y);
+        painter.circle_filled(p + vec2(0.0, dot_r * 0.22), dot_r * 1.08, dot_shadow);
+        painter.circle_filled(p, dot_r, dot_col);
+    }
+}
+
+/// Builds a crisp 128×128 RGBA faceted Obsidian Messages crystal gem icon for OS windows/taskbars.
+pub fn window_icon_data() -> egui::IconData {
+    let size = 128u32;
+    let rgba = render_obsidian_gem_rgba(size, false);
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}
+
+/// Renders the faceted **Obsidian Messages** crystal chat-gem icon into a 4×4 supersampled
+/// anti-aliased RGBA buffer — shared identically by the OS taskbar/window icon, the Linux
+/// desktop icon, and the desktop status-bar system tray icon.
+pub fn render_obsidian_gem_rgba(size: u32, has_unread: bool) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let cx = s * 0.50;
+    let cy = s * 0.48;
+    let r = s * 0.45;
+
+    let point_in_poly = |px: f32, py: f32, poly: &[(f32, f32)]| -> bool {
+        let mut inside = false;
+        let mut j = poly.len() - 1;
+        for i in 0..poly.len() {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+
+    // Frameless faceted hexagonal obsidian crystal with unmistakable bottom-left speech-bubble tail
+    let outer = [
+        (cx, cy - r * 0.98),
+        (cx + r * 0.86, cy - r * 0.46),
+        (cx + r * 0.86, cy + r * 0.44),
+        (cx, cy + r * 0.90),
+        (cx - r * 0.42, cy + r * 0.70),
+        (cx - r * 0.90, cy + r * 0.98),
+        (cx - r * 0.74, cy + r * 0.48),
+        (cx - r * 0.86, cy + r * 0.40),
+        (cx - r * 0.86, cy - r * 0.46),
+    ];
+    let inner_body = [
+        (cx, cy - r * 0.85),
+        (cx + r * 0.74, cy - r * 0.39),
+        (cx + r * 0.74, cy + r * 0.37),
+        (cx, cy + r * 0.77),
+        (cx - r * 0.74, cy + r * 0.37),
+        (cx - r * 0.74, cy - r * 0.39),
+    ];
+    let tail_shard = [
+        (cx - r * 0.44, cy + r * 0.62),
+        (cx - r * 0.80, cy + r * 0.88),
+        (cx - r * 0.67, cy + r * 0.44),
+    ];
+    let core = [
+        (cx, cy - r * 0.56),
+        (cx + r * 0.46, cy - r * 0.20),
+        (cx + r * 0.34, cy + r * 0.34),
+        (cx, cy + r * 0.52),
+        (cx - r * 0.34, cy + r * 0.34),
+        (cx - r * 0.46, cy - r * 0.20),
+    ];
+    let core_inner = [
+        (cx, cy - r * 0.49),
+        (cx + r * 0.40, cy - r * 0.17),
+        (cx + r * 0.29, cy + r * 0.29),
+        (cx, cy + r * 0.45),
+        (cx - r * 0.29, cy + r * 0.29),
+        (cx - r * 0.40, cy - r * 0.17),
+    ];
+
+    let dot_r = r * 0.102;
+    let dot_dx = r * 0.225;
+    let dot_y = cy - r * 0.02;
+    let dots = [(cx - dot_dx, dot_y), (cx, dot_y), (cx + dot_dx, dot_y)];
+
+    // Unread notification pip (top-right, with dark obsidian separation ring)
+    let ux = s * 0.80;
+    let uy = s * 0.20;
+    let ur_ring = s * 0.21;
+    let ur_fill = s * 0.155;
+
+    // 4×4 supersampling for silky anti-aliased crystal edges at all sizes (32px, 64px, 128px)
+    const SS: usize = 4;
+    let inv_ss = 1.0 / (SS as f32);
+    let sample_at = |px: f32, py: f32| -> [f32; 4] {
+        if has_unread {
+            let d = ((px - ux).powi(2) + (py - uy).powi(2)).sqrt();
+            if d <= ur_fill {
+                return [0x34 as f32, 0xf5 as f32, 0xb8 as f32, 255.0];
+            } else if d <= ur_ring {
+                return [0x07 as f32, 0x0d as f32, 0x11 as f32, 255.0];
+            }
+        }
+        if !point_in_poly(px, py, &outer) {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        // Check 3 luminous message dots inside the emerald core
+        for &(dx, dy) in &dots {
+            let d2 = (px - dx).powi(2) + (py - dy).powi(2);
+            if d2 <= dot_r * dot_r {
+                return [0xee as f32, 0xff as f32, 0xfa as f32, 255.0];
+            }
+            // Subtle shadow under each dot for crisp pop
+            let ds2 = (px - dx).powi(2) + (py - (dy + dot_r * 0.28)).powi(2);
+            if ds2 <= (dot_r * 1.12).powi(2) {
+                return [0x03 as f32, 0x45 as f32, 0x3b as f32, 255.0];
+            }
+        }
+        if point_in_poly(px, py, &core) {
+            if !point_in_poly(px, py, &core_inner) {
+                // Bright crystal core rim
+                return [0x7e as f32, 0xfc as f32, 0xe0 as f32, 255.0];
+            }
+            if py < cy && px >= cx {
+                return [0x3c as f32, 0xec as f32, 0xc2 as f32, 255.0];
+            } else if py >= cy && px >= cx {
+                return [0x04 as f32, 0x72 as f32, 0x5d as f32, 255.0];
+            } else if py < cy {
+                return [0x00 as f32, 0xc4 as f32, 0x9b as f32, 255.0];
+            } else {
+                return [0x00 as f32, 0x9e as f32, 0x7d as f32, 255.0];
+            }
+        }
+        if point_in_poly(px, py, &inner_body) {
+            // Subtle vertical top crystal ridge line
+            if py < cy - r * 0.54 && (px - cx).abs() < (r * 0.035).max(0.55) {
+                return [0x6c as f32, 0xfc as f32, 0xe0 as f32, 255.0];
+            }
+            if py < cy && px < cx {
+                return [0x24 as f32, 0x38 as f32, 0x47 as f32, 255.0];
+            } else if py < cy {
+                return [0x14 as f32, 0x24 as f32, 0x30 as f32, 255.0];
+            } else if px >= cx {
+                return [0x0d as f32, 0x2b as f32, 0x2a as f32, 255.0];
+            } else {
+                return [0x0a as f32, 0x12 as f32, 0x19 as f32, 255.0];
+            }
+        }
+        if point_in_poly(px, py, &tail_shard) {
+            return [0x00 as f32, 0xa8 as f32, 0x84 as f32, 255.0];
+        }
+        // Luminous outer crystal rim gradient (bright mint-cyan top -> deep emerald bottom)
+        let t = ((py - (cy - r)) / (2.0 * r)).clamp(0.0, 1.0);
+        let rr = 0x6c as f32 * (1.0 - t) + 0x00 as f32 * t;
+        let gg = 0xfc as f32 * (1.0 - t) + 0xa8 as f32 * t;
+        let bb = 0xe0 as f32 * (1.0 - t) + 0x84 as f32 * t;
+        [rr, gg, bb, 255.0]
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+            for sy in 0..SS {
+                let py = y as f32 + (sy as f32 + 0.5) * inv_ss;
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) * inv_ss;
+                    let c = sample_at(px, py);
+                    let a = c[3] / 255.0;
+                    acc_r += c[0] * a;
+                    acc_g += c[1] * a;
+                    acc_b += c[2] * a;
+                    acc_a += c[3];
+                }
+            }
+            let samples = (SS * SS) as f32;
+            let avg_a = acc_a / samples;
+            let idx = ((y * size + x) * 4) as usize;
+            if avg_a > 0.5 {
+                let norm = avg_a / 255.0 * samples;
+                rgba[idx] = (acc_r / norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 1] = (acc_g / norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 2] = (acc_b / norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 3] = avg_a.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    rgba
 }
 
 /// Paints a crisp vector Microsoft Teams account badge for the left rail and Teams workspace.
@@ -1253,94 +1461,166 @@ pub fn paint_provider_badge(
     }
 }
 
-/// Paints a denser, ZapFast-like low-contrast doodle wallpaper across the obsidian chat canvas.
+/// Paints a crisp ZapFast-like low-contrast doodle wallpaper across the obsidian chat canvas.
+/// Uses a cached 256×256 repeating GPU texture so the entire canvas renders in ONE single quad
+/// instead of tessellating thousands of stroked vector shapes on the CPU every frame.
 pub fn paint_doodle_wallpaper(painter: &Painter, rect: Rect, color: Color32) {
-    let cell = 54.0_f32;
-    let stroke = Stroke::new(1.0, color);
-    let cols = (rect.width() / cell).ceil() as i32 + 2;
-    let rows = (rect.height() / cell).ceil() as i32 + 2;
+    let ctx = painter.ctx();
+    let cache_id = egui::Id::unique("obsidian-doodle-tile-tex");
+    let cached: Option<(Color32, egui::TextureHandle)> = ctx.data(|d| d.get_temp(cache_id));
+    let tex = match cached {
+        Some((c, handle)) if c == color => handle,
+        _ => {
+            let tile = build_doodle_tile_image(color);
+            let opts = egui::TextureOptions {
+                magnification: egui::TextureFilter::Linear,
+                minification: egui::TextureFilter::Linear,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            };
+            let handle = ctx.load_texture("obsidian-doodle-tile", tile, opts);
+            ctx.data_mut(|d| d.insert_temp(cache_id, (color, handle.clone())));
+            handle
+        }
+    };
+    let tile_size = 256.0_f32;
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(rect.width() / tile_size, rect.height() / tile_size),
+    );
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
+}
 
-    for row in 0..rows {
-        for col in 0..cols {
-            let offset_x = if row % 2 == 0 { 0.0 } else { cell * 0.48 };
-            let jitter_x = (((row * 17 + col * 31).rem_euclid(9)) as f32 - 4.0) * 1.8;
-            let jitter_y = (((row * 23 + col * 11).rem_euclid(9)) as f32 - 4.0) * 1.8;
-            let cx = rect.left() + col as f32 * cell + offset_x + 14.0 + jitter_x;
-            let cy = rect.top() + row as f32 * cell + 14.0 + jitter_y;
-            let c = pos2(cx, cy);
-            if !rect.expand(24.0).contains(c) {
-                continue;
+fn build_doodle_tile_image(color: Color32) -> egui::ColorImage {
+    const S: usize = 256;
+    let mut pixels = vec![Color32::TRANSPARENT; S * S];
+    let plot = |pixels: &mut [Color32], x: i32, y: i32, c: Color32| {
+        let wx = x.rem_euclid(S as i32) as usize;
+        let wy = y.rem_euclid(S as i32) as usize;
+        pixels[wy * S + wx] = c;
+    };
+    let draw_line = |pixels: &mut [Color32], x0: i32, y0: i32, x1: i32, y1: i32, c: Color32| {
+        let mut x = x0;
+        let mut y = y0;
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            plot(pixels, x, y, c);
+            if x == x1 && y == y1 {
+                break;
             }
-            let kind = ((row * 11 + col * 7).rem_euclid(10)) as u32;
-            match kind {
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    };
+    let draw_rect = |pixels: &mut [Color32], x: i32, y: i32, w: i32, h: i32, c: Color32| {
+        draw_line(pixels, x, y, x + w, y, c);
+        draw_line(pixels, x + w, y, x + w, y + h, c);
+        draw_line(pixels, x + w, y + h, x, y + h, c);
+        draw_line(pixels, x, y + h, x, y, c);
+    };
+    let draw_circle = |pixels: &mut [Color32], cx: i32, cy: i32, r: i32, c: Color32| {
+        let mut x = r;
+        let mut y = 0;
+        let mut err = 1 - r;
+        while x >= y {
+            for (px, py) in [
+                (cx + x, cy + y),
+                (cx + y, cy + x),
+                (cx - y, cy + x),
+                (cx - x, cy + y),
+                (cx - x, cy - y),
+                (cx - y, cy - x),
+                (cx + y, cy - x),
+                (cx + x, cy - y),
+            ] {
+                plot(pixels, px, py, c);
+            }
+            y += 1;
+            if err < 0 {
+                err += 2 * y + 1;
+            } else {
+                x -= 1;
+                err += 2 * (y - x) + 1;
+            }
+        }
+    };
+
+    let cell = 64_i32;
+    for row in 0..4_i32 {
+        for col in 0..4_i32 {
+            let offset_x = if row % 2 == 0 { 0 } else { cell / 2 };
+            let jx = ((row * 17 + col * 31).rem_euclid(9) - 4) * 2;
+            let jy = ((row * 23 + col * 11).rem_euclid(9) - 4) * 2;
+            let cx = col * cell + offset_x + 18 + jx;
+            let cy = row * cell + 18 + jy;
+            match (row * 5 + col * 3).rem_euclid(8) {
                 0 => {
                     // Chat bubble
-                    let b = Rect::from_center_size(c, vec2(17.0, 12.0));
-                    painter.rect_stroke(b, CornerRadius::same(4), stroke, StrokeKind::Middle);
-                    painter.line_segment([pos2(b.left() + 3.0, b.bottom()), pos2(b.left(), b.bottom() + 4.0)], stroke);
+                    draw_rect(&mut pixels, cx - 8, cy - 6, 16, 11, color);
+                    draw_line(&mut pixels, cx - 5, cy + 5, cx - 8, cy + 9, color);
                 }
                 1 => {
-                    // Sparkle star + tiny dot
-                    painter.line_segment([c + vec2(-6.0, 0.0), c + vec2(6.0, 0.0)], stroke);
-                    painter.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, 6.0)], stroke);
-                    painter.circle_stroke(c + vec2(10.0, -8.0), 2.5, stroke);
+                    // Sparkle star + dot
+                    draw_line(&mut pixels, cx - 6, cy, cx + 6, cy, color);
+                    draw_line(&mut pixels, cx, cy - 6, cx, cy + 6, color);
+                    draw_circle(&mut pixels, cx + 10, cy - 8, 2, color);
                 }
                 2 => {
                     // Envelope
-                    let e = Rect::from_center_size(c, vec2(16.0, 11.0));
-                    painter.rect_stroke(e, CornerRadius::same(2), stroke, StrokeKind::Middle);
-                    painter.line_segment([e.left_top(), c + vec2(0.0, 1.5)], stroke);
-                    painter.line_segment([e.right_top(), c + vec2(0.0, 1.5)], stroke);
+                    draw_rect(&mut pixels, cx - 8, cy - 5, 16, 11, color);
+                    draw_line(&mut pixels, cx - 8, cy - 5, cx, cy + 1, color);
+                    draw_line(&mut pixels, cx + 8, cy - 5, cx, cy + 1, color);
                 }
                 3 => {
                     // Camera
-                    let cam = Rect::from_center_size(c, vec2(16.0, 11.0));
-                    painter.rect_stroke(cam, CornerRadius::same(2), stroke, StrokeKind::Middle);
-                    painter.circle_stroke(c, 3.2, stroke);
+                    draw_rect(&mut pixels, cx - 8, cy - 5, 16, 11, color);
+                    draw_circle(&mut pixels, cx, cy, 3, color);
                 }
                 4 => {
                     // Paper plane
-                    painter.line_segment([c + vec2(-8.0, 2.0), c + vec2(8.0, -6.0)], stroke);
-                    painter.line_segment([c + vec2(8.0, -6.0), c + vec2(1.5, 7.0)], stroke);
-                    painter.line_segment([c + vec2(-8.0, 2.0), c + vec2(1.5, 7.0)], stroke);
+                    draw_line(&mut pixels, cx - 8, cy + 2, cx + 8, cy - 6, color);
+                    draw_line(&mut pixels, cx + 8, cy - 6, cx + 2, cy + 7, color);
+                    draw_line(&mut pixels, cx - 8, cy + 2, cx + 2, cy + 7, color);
                 }
                 5 => {
                     // Music note
-                    painter.circle_stroke(c + vec2(-4.0, 5.0), 3.0, stroke);
-                    painter.line_segment([c + vec2(-1.0, 5.0), c + vec2(-1.0, -7.0)], stroke);
-                    painter.line_segment([c + vec2(-1.0, -7.0), c + vec2(6.0, -4.5)], stroke);
+                    draw_circle(&mut pixels, cx - 4, cy + 5, 3, color);
+                    draw_line(&mut pixels, cx - 1, cy + 5, cx - 1, cy - 7, color);
+                    draw_line(&mut pixels, cx - 1, cy - 7, cx + 6, cy - 4, color);
                 }
                 6 => {
-                    // Coffee mug
-                    let cup = Rect::from_center_size(c, vec2(12.0, 12.0));
-                    painter.rect_stroke(cup, CornerRadius::same(2), stroke, StrokeKind::Middle);
-                    painter.circle_stroke(pos2(cup.right() + 2.0, c.y), 3.0, stroke);
-                }
-                7 => {
-                    // Heart / leaf diamond
-                    let pts = vec![
-                        c + vec2(0.0, -7.0),
-                        c + vec2(6.5, 0.0),
-                        c + vec2(0.0, 7.0),
-                        c + vec2(-6.5, 0.0),
-                        c + vec2(0.0, -7.0),
-                    ];
-                    painter.add(egui::Shape::line(pts, stroke));
-                }
-                8 => {
-                    // Open book
-                    painter.rect_stroke(Rect::from_center_size(c + vec2(-4.5, 0.0), vec2(8.0, 11.0)), CornerRadius::same(1), stroke, StrokeKind::Middle);
-                    painter.rect_stroke(Rect::from_center_size(c + vec2(4.5, 0.0), vec2(8.0, 11.0)), CornerRadius::same(1), stroke, StrokeKind::Middle);
+                    // Diamond
+                    draw_line(&mut pixels, cx, cy - 7, cx + 6, cy, color);
+                    draw_line(&mut pixels, cx + 6, cy, cx, cy + 7, color);
+                    draw_line(&mut pixels, cx, cy + 7, cx - 6, cy, color);
+                    draw_line(&mut pixels, cx - 6, cy, cx, cy - 7, color);
                 }
                 _ => {
                     // Sound wave bars
-                    for (i, h) in [3.5_f32, 8.0, 5.5, 9.5, 4.0].iter().enumerate() {
-                        let x = c.x - 8.0 + i as f32 * 4.0;
-                        painter.line_segment([pos2(x, c.y - h * 0.5), pos2(x, c.y + h * 0.5)], stroke);
+                    for (i, h) in [3_i32, 8, 5, 9, 4].iter().enumerate() {
+                        let x = cx - 8 + i as i32 * 4;
+                        draw_line(&mut pixels, x, cy - h / 2, x, cy + h / 2, color);
                     }
                 }
             }
         }
+    }
+
+    egui::ColorImage {
+        size: [S, S],
+        source_size: vec2(S as f32, S as f32),
+        pixels,
     }
 }
 

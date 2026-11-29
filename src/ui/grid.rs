@@ -266,8 +266,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         |ui| {
                                                             let st = if !acc.enabled {
                                                                 "Offline"
-                                                            } else if acc.suspended {
-                                                                "Auto-suspended"
                                                             } else if acc.muted {
                                                                 "Muted"
                                                             } else {

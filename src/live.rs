@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use chrono::{Local, TimeZone};
 use tokio::sync::mpsc as tokio_mpsc;
+use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::{
@@ -12,12 +13,15 @@ use whatsapp_rust::prelude::{
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::wacore::net::HttpRequest;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::{
     AppStateResyncMode, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    WAPatchName,
+    UploadOptions, WAPatchName,
 };
 
-use crate::model::DeliveryStatus;
+use crate::model::{
+    DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, VoiceNote,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LiveLinkStatus {
@@ -68,11 +72,20 @@ impl LiveLinkStatus {
 pub struct LiveMessageData {
     pub wa_id: String,
     pub sender: String,
+    pub sender_jid: Option<String>,
+    pub sender_alt_jid: Option<String>,
     pub outgoing: bool,
     pub timestamp_secs: i64,
     pub time_label: String,
     pub body: String,
     pub status: DeliveryStatus,
+    pub media_caption: Option<String>,
+    pub media_path: Option<String>,
+    pub media_spec: Option<MediaDownloadSpec>,
+    pub attachment: Option<DocAttachment>,
+    pub voice_note: Option<VoiceNote>,
+    pub delivered_by: Vec<String>,
+    pub read_by: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +112,7 @@ pub enum LiveEvent {
         account_id: u64,
         chats: Vec<LiveChatSync>,
         pushnames: Vec<(String, String)>,
+        lid_pn_mappings: Vec<(String, String)>,
         progress: Option<u32>,
     },
     ContactName {
@@ -117,7 +131,7 @@ pub enum LiveEvent {
         about: Option<String>,
         is_business: bool,
         participant_count: Option<u32>,
-        participants: Vec<String>,
+        participants: Vec<GroupMember>,
     },
     AvatarLoaded {
         account_id: u64,
@@ -175,6 +189,8 @@ pub enum LiveEvent {
         account_id: u64,
         chat_jid: String,
         alt_jid: Option<String>,
+        actor_jid: Option<String>,
+        actor_alt_jid: Option<String>,
         wa_ids: Vec<String>,
         status: DeliveryStatus,
     },
@@ -184,6 +200,21 @@ pub enum LiveEvent {
         wa_id: Option<String>,
         ok: bool,
         error: Option<String>,
+    },
+    MediaDownloaded {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        local_path: PathBuf,
+        saved_download_path: Option<PathBuf>,
+        filename: String,
+        size_bytes: u64,
+        auto_play_voice: bool,
+    },
+    MediaDownloadFailed {
+        account_id: u64,
+        wa_id: String,
+        error: String,
     },
     Log {
         level: &'static str,
@@ -210,6 +241,24 @@ pub enum LiveCommand {
         jid: String,
         text: String,
     },
+    SendMedia {
+        account_id: u64,
+        local_msg_id: u64,
+        jid: String,
+        bytes: Vec<u8>,
+        filename: String,
+        mimetype: String,
+        caption: Option<String>,
+        is_image: bool,
+    },
+    DownloadMedia {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        spec: MediaDownloadSpec,
+        save_to_downloads: Option<PathBuf>,
+        auto_play_voice: bool,
+    },
     MarkRead {
         account_id: u64,
         jid: String,
@@ -227,6 +276,14 @@ pub enum LiveCommand {
         jid: String,
         alt_jid: Option<String>,
         is_group: bool,
+    },
+    FetchHistory {
+        account_id: u64,
+        chat_jid: String,
+        anchor_msg_id: String,
+        anchor_from_me: bool,
+        anchor_timestamp_ms: i64,
+        count: i32,
     },
     Disconnect {
         account_id: u64,
@@ -566,6 +623,252 @@ impl LiveManager {
                                     });
                                 }
                             }
+                            LiveCommand::SendMedia {
+                                account_id,
+                                local_msg_id,
+                                jid,
+                                bytes,
+                                filename,
+                                mimetype,
+                                caption,
+                                is_image,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let parsed: Result<Jid, _> = jid.parse();
+                                        match parsed {
+                                            Ok(target) => {
+                                                let media_type = if is_image {
+                                                    MediaType::Image
+                                                } else {
+                                                    MediaType::Document
+                                                };
+                                                let (img_dims, thumb_bytes) = if is_image {
+                                                    build_image_thumbnail(&bytes)
+                                                } else {
+                                                    (None, None)
+                                                };
+                                                let file_len = bytes.len() as u64;
+                                                match client
+                                                    .upload(bytes, media_type, UploadOptions::default())
+                                                    .await
+                                                {
+                                                    Ok(up) => {
+                                                        let mut wa_msg = wa::Message::default();
+                                                        if is_image {
+                                                            let mut im = wa::message::ImageMessage::default();
+                                                            im.url = Some(up.url);
+                                                            im.direct_path = Some(up.direct_path);
+                                                            im.media_key = Some(up.media_key.to_vec());
+                                                            im.file_sha256 = Some(up.file_sha256.to_vec());
+                                                            im.file_enc_sha256 =
+                                                                Some(up.file_enc_sha256.to_vec());
+                                                            im.file_length = Some(up.file_length.max(file_len));
+                                                            im.media_key_timestamp =
+                                                                Some(up.media_key_timestamp);
+                                                            im.mimetype = Some(mimetype);
+                                                            if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
+                                                                im.caption = Some(cap);
+                                                            }
+                                                            if let Some((w, h)) = img_dims {
+                                                                im.width = Some(w);
+                                                                im.height = Some(h);
+                                                            }
+                                                            if let Some(t) = thumb_bytes {
+                                                                im.jpeg_thumbnail = Some(t);
+                                                            }
+                                                            wa_msg.image_message = MessageField::some(im);
+                                                        } else {
+                                                            let mut dm = wa::message::DocumentMessage::default();
+                                                            dm.url = Some(up.url);
+                                                            dm.direct_path = Some(up.direct_path);
+                                                            dm.media_key = Some(up.media_key.to_vec());
+                                                            dm.file_sha256 = Some(up.file_sha256.to_vec());
+                                                            dm.file_enc_sha256 =
+                                                                Some(up.file_enc_sha256.to_vec());
+                                                            dm.file_length = Some(up.file_length.max(file_len));
+                                                            dm.media_key_timestamp =
+                                                                Some(up.media_key_timestamp);
+                                                            dm.mimetype = Some(mimetype);
+                                                            dm.file_name = Some(filename.clone());
+                                                            dm.title = Some(filename);
+                                                            if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
+                                                                dm.caption = Some(cap);
+                                                            }
+                                                            wa_msg.document_message = MessageField::some(dm);
+                                                        }
+                                                        match client.send_message(target, wa_msg).await {
+                                                            Ok(res) => emit(
+                                                                &tx,
+                                                                &wk,
+                                                                LiveEvent::MessageSent {
+                                                                    account_id,
+                                                                    local_msg_id,
+                                                                    wa_id: Some(res.message_id.to_string()),
+                                                                    ok: true,
+                                                                    error: None,
+                                                                },
+                                                            ),
+                                                            Err(err) => emit(
+                                                                &tx,
+                                                                &wk,
+                                                                LiveEvent::MessageSent {
+                                                                    account_id,
+                                                                    local_msg_id,
+                                                                    wa_id: None,
+                                                                    ok: false,
+                                                                    error: Some(err.to_string()),
+                                                                },
+                                                            ),
+                                                        }
+                                                    }
+                                                    Err(err) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::MessageSent {
+                                                            account_id,
+                                                            local_msg_id,
+                                                            wa_id: None,
+                                                            ok: false,
+                                                            error: Some(format!("Upload failed: {err}")),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: None,
+                                                    ok: false,
+                                                    error: Some(format!("Invalid recipient JID: {err}")),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::DownloadMedia {
+                                account_id,
+                                chat_jid,
+                                wa_id,
+                                spec,
+                                save_to_downloads,
+                                auto_play_voice,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let mtype = match spec.kind {
+                                            MediaKind::Image => MediaType::Image,
+                                            MediaKind::Video => MediaType::Video,
+                                            MediaKind::Audio => MediaType::Audio,
+                                            MediaKind::Document => MediaType::Document,
+                                            MediaKind::Sticker => MediaType::Sticker,
+                                        };
+                                        let params = DownloadParams::encrypted(
+                                            spec.direct_path.clone(),
+                                            &spec.media_key,
+                                            &spec.file_sha256,
+                                            &spec.file_enc_sha256,
+                                            spec.file_length,
+                                            mtype,
+                                        );
+                                        match params {
+                                            Ok(p) => {
+                                                let limits = DownloadLimits::new(
+                                                    64 * 1024 * 1024,
+                                                    64 * 1024 * 1024,
+                                                );
+                                                match client.download(&p, limits).await {
+                                                    Ok(bytes) => {
+                                                        let ext = extension_for_media(
+                                                            spec.kind,
+                                                            &spec.mimetype,
+                                                            spec.filename.as_deref(),
+                                                        );
+                                                        let cache_path = media_cache_path(
+                                                            account_id,
+                                                            &wa_id,
+                                                            &ext,
+                                                            false,
+                                                        );
+                                                        if let Some(parent) = cache_path.parent() {
+                                                            let _ = std::fs::create_dir_all(parent);
+                                                        }
+                                                        if let Err(err) = std::fs::write(&cache_path, &bytes) {
+                                                            emit(
+                                                                &tx,
+                                                                &wk,
+                                                                LiveEvent::MediaDownloadFailed {
+                                                                    account_id,
+                                                                    wa_id,
+                                                                    error: format!("Save failed: {err}"),
+                                                                },
+                                                            );
+                                                            return;
+                                                        }
+                                                        let filename = spec
+                                                            .filename
+                                                            .clone()
+                                                            .filter(|s| !s.trim().is_empty())
+                                                            .unwrap_or_else(|| {
+                                                                format!("media_{wa_id}.{ext}")
+                                                            });
+                                                        let mut saved_dl: Option<PathBuf> = None;
+                                                        if let Some(dl_dir) = save_to_downloads {
+                                                            let _ = std::fs::create_dir_all(&dl_dir);
+                                                            let dest = dl_dir.join(&filename);
+                                                            if std::fs::write(&dest, &bytes).is_ok() {
+                                                                saved_dl = Some(dest);
+                                                            }
+                                                        }
+                                                        emit(
+                                                            &tx,
+                                                            &wk,
+                                                            LiveEvent::MediaDownloaded {
+                                                                account_id,
+                                                                chat_jid,
+                                                                wa_id,
+                                                                local_path: cache_path,
+                                                                saved_download_path: saved_dl,
+                                                                filename,
+                                                                size_bytes: bytes.len() as u64,
+                                                                auto_play_voice,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::MediaDownloadFailed {
+                                                            account_id,
+                                                            wa_id,
+                                                            error: format!("Download failed: {err}"),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::MediaDownloadFailed {
+                                                    account_id,
+                                                    wa_id,
+                                                    error: format!("Invalid media metadata: {err}"),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
                             LiveCommand::MarkRead {
                                 account_id,
                                 jid,
@@ -720,16 +1023,90 @@ impl LiveManager {
                                         if is_group {
                                             if let Ok(meta) = client.groups().fetch_metadata(&parsed).await {
                                                 let count = meta.participants.len() as u32;
-                                                let members: Vec<String> = meta
+                                                let lookup_jids: Vec<Jid> = meta
                                                     .participants
                                                     .iter()
+                                                    .take(100)
                                                     .map(|p| {
                                                         p.phone_number
                                                             .as_ref()
-                                                            .map(|pn| friendly_jid_name(&pn.to_string()))
-                                                            .unwrap_or_else(|| {
-                                                                friendly_jid_name(&p.jid.to_string())
-                                                            })
+                                                            .unwrap_or(&p.jid)
+                                                            .to_non_ad()
+                                                    })
+                                                    .collect();
+                                                let info_map = if !lookup_jids.is_empty() {
+                                                    client
+                                                        .contacts()
+                                                        .get_user_info(&lookup_jids)
+                                                        .await
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    HashMap::new()
+                                                };
+                                                let members: Vec<GroupMember> = meta
+                                                    .participants
+                                                    .iter()
+                                                    .map(|p| {
+                                                        let jid_str = p.jid.to_non_ad().to_string();
+                                                        let mut phone_jid = p
+                                                            .phone_number
+                                                            .as_ref()
+                                                            .map(|j| j.to_non_ad().to_string())
+                                                            .or_else(|| {
+                                                                jid_str
+                                                                    .ends_with("@s.whatsapp.net")
+                                                                    .then(|| jid_str.clone())
+                                                            });
+                                                        let mut lid_jid = p
+                                                            .lid
+                                                            .as_ref()
+                                                            .map(|j| j.to_non_ad().to_string())
+                                                            .or_else(|| {
+                                                                jid_str
+                                                                    .ends_with("@lid")
+                                                                    .then(|| jid_str.clone())
+                                                            });
+                                                        let lookup_key = p
+                                                            .phone_number
+                                                            .as_ref()
+                                                            .unwrap_or(&p.jid)
+                                                            .to_non_ad();
+                                                        let mut display_name = p
+                                                            .username
+                                                            .as_ref()
+                                                            .map(|u| u.to_string())
+                                                            .filter(|s| !s.trim().is_empty());
+                                                        if let Some(uinfo) = info_map
+                                                            .get(&lookup_key)
+                                                            .or_else(|| info_map.get(&p.jid.to_non_ad()))
+                                                        {
+                                                            if phone_jid.is_none() {
+                                                                phone_jid = uinfo
+                                                                    .pn_jid
+                                                                    .as_ref()
+                                                                    .map(|j| j.to_non_ad().to_string());
+                                                            }
+                                                            if lid_jid.is_none() {
+                                                                lid_jid = uinfo
+                                                                    .lid
+                                                                    .as_ref()
+                                                                    .map(|j| j.to_non_ad().to_string());
+                                                            }
+                                                            if display_name.is_none() {
+                                                                display_name = uinfo
+                                                                    .verified_name
+                                                                    .as_ref()
+                                                                    .and_then(|v| v.name.clone())
+                                                                    .filter(|s| !s.trim().is_empty());
+                                                            }
+                                                        }
+                                                        GroupMember {
+                                                            jid: jid_str,
+                                                            phone_jid,
+                                                            lid_jid,
+                                                            display_name,
+                                                            is_admin: p.is_admin(),
+                                                        }
                                                     })
                                                     .collect();
                                                 emit(
@@ -741,7 +1118,9 @@ impl LiveManager {
                                                         pn_jid: None,
                                                         lid_jid: None,
                                                         display_name: meta.subject,
-                                                        about: None,
+                                                        about: meta
+                                                            .description
+                                                            .filter(|s| !s.trim().is_empty()),
                                                         is_business: false,
                                                         participant_count: Some(count),
                                                         participants: members,
@@ -800,6 +1179,55 @@ impl LiveManager {
                                                     path,
                                                 },
                                             );
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::FetchHistory {
+                                account_id,
+                                chat_jid,
+                                anchor_msg_id,
+                                anchor_from_me,
+                                anchor_timestamp_ms,
+                                count,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(parsed) = chat_jid.parse::<Jid>() {
+                                            match client
+                                                .fetch_message_history(
+                                                    &parsed,
+                                                    &anchor_msg_id,
+                                                    anchor_from_me,
+                                                    anchor_timestamp_ms,
+                                                    count,
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "INFO",
+                                                        message: format!(
+                                                            "Requested on-demand history ({count} msgs) for {chat_jid}."
+                                                        ),
+                                                    },
+                                                ),
+                                                Err(err) => emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "WARN",
+                                                        message: format!(
+                                                            "On-demand history request for {chat_jid} failed: {err}"
+                                                        ),
+                                                    },
+                                                ),
+                                            }
                                         }
                                     });
                                 }
@@ -1039,6 +1467,28 @@ impl EventHandler for BridgeEventHandler {
             Event::HistorySync(lazy) => {
                 let progress = lazy.progress();
                 if let Some(sync) = lazy.get() {
+                    let lid_pn_mappings: Vec<(String, String)> = sync
+                        .phone_number_to_lid_mappings
+                        .iter()
+                        .filter_map(|m| {
+                            let pn = m.pn_jid.as_deref().filter(|s| !s.is_empty())?;
+                            let lid = m.lid_jid.as_deref().filter(|s| !s.is_empty())?;
+                            let norm_pn = pn
+                                .parse::<Jid>()
+                                .map(|j| j.to_non_ad().to_string())
+                                .unwrap_or_else(|_| pn.to_owned());
+                            let norm_lid = lid
+                                .parse::<Jid>()
+                                .map(|j| j.to_non_ad().to_string())
+                                .unwrap_or_else(|_| lid.to_owned());
+                            Some((norm_pn, norm_lid))
+                        })
+                        .collect();
+                    let mut lid_map_local: HashMap<&str, &str> = HashMap::new();
+                    for (pn, lid) in &lid_pn_mappings {
+                        lid_map_local.insert(pn.as_str(), lid.as_str());
+                        lid_map_local.insert(lid.as_str(), pn.as_str());
+                    }
                     let pushnames_vec: Vec<(String, String)> = sync
                         .pushnames
                         .iter()
@@ -1102,8 +1552,39 @@ impl EventHandler for BridgeEventHandler {
                             let outgoing = key.from_me.unwrap_or(false);
                             let wa_id = key.id.clone().unwrap_or_default();
                             let ts = info.message_timestamp.unwrap_or(0) as i64;
+                            let raw_participant = info
+                                .participant
+                                .as_deref()
+                                .or(key.participant.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| {
+                                    s.parse::<Jid>()
+                                        .map(|j| j.to_non_ad().to_string())
+                                        .unwrap_or_else(|_| s.to_owned())
+                                });
                             let sender = if outgoing {
                                 "You".to_owned()
+                            } else if is_group {
+                                info.push_name
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        raw_participant.as_deref().and_then(|pj| {
+                                            pushnames.get(pj).copied().or_else(|| {
+                                                lid_map_local
+                                                    .get(pj)
+                                                    .and_then(|alt| pushnames.get(*alt).copied())
+                                            })
+                                        })
+                                    })
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or_else(|| {
+                                        raw_participant
+                                            .as_deref()
+                                            .map(friendly_jid_name)
+                                            .unwrap_or_else(|| "Member".to_owned())
+                                    })
                             } else {
                                 info.push_name
                                     .as_deref()
@@ -1111,7 +1592,50 @@ impl EventHandler for BridgeEventHandler {
                                     .map(ToOwned::to_owned)
                                     .unwrap_or_else(|| name.clone())
                             };
-                            let status = match info.status {
+                            let mut delivered_by: Vec<String> = Vec::new();
+                            let mut read_by: Vec<String> = Vec::new();
+                            let mut total_ur_users: usize = 0;
+                            let mut any_unread_ur = false;
+                            let mut any_undelivered_ur = false;
+                            if outgoing {
+                                let mut seen_ur = std::collections::HashSet::new();
+                                for ur in &info.user_receipt {
+                                    let uid = ur.user_jid.trim();
+                                    if uid.is_empty() {
+                                        continue;
+                                    }
+                                    let norm = uid
+                                        .parse::<Jid>()
+                                        .map(|j| j.to_non_ad().to_string())
+                                        .unwrap_or_else(|_| uid.to_owned());
+                                    if seen_ur.insert(norm.clone()) {
+                                        total_ur_users += 1;
+                                    }
+                                    let is_read = ur.read_timestamp.unwrap_or(0) > 0
+                                        || ur.played_timestamp.unwrap_or(0) > 0;
+                                    let is_deliv = is_read
+                                        || ur.receipt_timestamp.unwrap_or(0) > 0
+                                        || !ur.delivered_device_jid.is_empty();
+                                    if is_read {
+                                        if !read_by.contains(&norm) {
+                                            read_by.push(norm.clone());
+                                        }
+                                        if !delivered_by.contains(&norm) {
+                                            delivered_by.push(norm);
+                                        }
+                                    } else {
+                                        any_unread_ur = true;
+                                        if is_deliv {
+                                            if !delivered_by.contains(&norm) {
+                                                delivered_by.push(norm);
+                                            }
+                                        } else {
+                                            any_undelivered_ur = true;
+                                        }
+                                    }
+                                }
+                            }
+                            let raw_proto_status = match info.status {
                                 Some(wa::web_message_info::Status::READ)
                                 | Some(wa::web_message_info::Status::PLAYED) => DeliveryStatus::Read,
                                 Some(wa::web_message_info::Status::DELIVERY_ACK) => {
@@ -1119,15 +1643,40 @@ impl EventHandler for BridgeEventHandler {
                                 }
                                 _ => DeliveryStatus::Sent,
                             };
+                            // For historical group messages that include per-user receipts, derive
+                            // the exact Sent/Delivered/Read state from those receipts so partial
+                            // group reads never falsely show blue ticks and complete reads do.
+                            let status = if is_group && outgoing && total_ur_users > 0 {
+                                if !any_unread_ur && read_by.len() >= total_ur_users {
+                                    DeliveryStatus::Read
+                                } else if !any_undelivered_ur && delivered_by.len() >= total_ur_users
+                                {
+                                    DeliveryStatus::Delivered
+                                } else {
+                                    DeliveryStatus::Sent
+                                }
+                            } else {
+                                raw_proto_status
+                            };
                             let (time_label, _) = format_unix_ts(ts);
+                            let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
                             msgs.push(LiveMessageData {
                                 wa_id,
                                 sender,
+                                sender_jid: raw_participant,
+                                sender_alt_jid: None,
                                 outgoing,
                                 timestamp_secs: ts,
                                 time_label,
-                                body,
+                                body: extracted.body_override.unwrap_or(body),
                                 status,
+                                media_caption: extracted.media_caption,
+                                media_path: extracted.media_path,
+                                media_spec: extracted.media_spec,
+                                attachment: extracted.attachment,
+                                voice_note: extracted.voice_note,
+                                delivered_by,
+                                read_by,
                             });
                         }
                         msgs.sort_by_key(|m| m.timestamp_secs);
@@ -1152,7 +1701,10 @@ impl EventHandler for BridgeEventHandler {
                             messages: msgs,
                         });
                     }
-                    if !synced_chats.is_empty() || !pushnames_vec.is_empty() {
+                    if !synced_chats.is_empty()
+                        || !pushnames_vec.is_empty()
+                        || !lid_pn_mappings.is_empty()
+                    {
                         synced_chats.sort_by(|a, b| b.last_timestamp_secs.cmp(&a.last_timestamp_secs));
                         emit(
                             &self.evt_tx,
@@ -1161,6 +1713,7 @@ impl EventHandler for BridgeEventHandler {
                                 account_id: self.account_id,
                                 chats: synced_chats,
                                 pushnames: pushnames_vec,
+                                lid_pn_mappings,
                                 progress,
                             },
                         );
@@ -1317,6 +1870,28 @@ impl EventHandler for BridgeEventHandler {
                     };
                     let ts = inbound.info.timestamp.as_secs();
                     let (time_label, _) = format_unix_ts(ts);
+                    let wa_id = inbound.info.id.to_string();
+                    let extracted = extract_wa_media(self.account_id, &wa_id, &inbound.message);
+                    if let Some(spec) = extracted.media_spec.as_ref() {
+                        if matches!(spec.kind, MediaKind::Image | MediaKind::Sticker) {
+                            let _ = self.cmd_tx.send(LiveCommand::DownloadMedia {
+                                account_id: self.account_id,
+                                chat_jid: chat_jid.clone(),
+                                wa_id: wa_id.clone(),
+                                spec: spec.clone(),
+                                save_to_downloads: None,
+                                auto_play_voice: false,
+                            });
+                        }
+                    }
+                    let sender_jid_str = inbound.info.source.sender.to_non_ad().to_string();
+                    let sender_alt_str = inbound
+                        .info
+                        .source
+                        .sender_alt
+                        .as_ref()
+                        .map(|j| j.to_non_ad().to_string())
+                        .filter(|s| s != &sender_jid_str);
                     emit(
                         &self.evt_tx,
                         &self.waker,
@@ -1327,13 +1902,26 @@ impl EventHandler for BridgeEventHandler {
                             chat_name,
                             is_group,
                             msg: LiveMessageData {
-                                wa_id: inbound.info.id.to_string(),
+                                wa_id,
                                 sender,
+                                sender_jid: (!outgoing).then_some(sender_jid_str),
+                                sender_alt_jid: (!outgoing).then_some(sender_alt_str).flatten(),
                                 outgoing,
                                 timestamp_secs: ts,
                                 time_label,
-                                body,
-                                status: DeliveryStatus::Delivered,
+                                body: extracted.body_override.unwrap_or(body),
+                                status: if outgoing {
+                                    DeliveryStatus::Sent
+                                } else {
+                                    DeliveryStatus::Delivered
+                                },
+                                media_caption: extracted.media_caption,
+                                media_path: extracted.media_path,
+                                media_spec: extracted.media_spec,
+                                attachment: extracted.attachment,
+                                voice_note: extracted.voice_note,
+                                delivered_by: Vec::new(),
+                                read_by: Vec::new(),
                             },
                         },
                     );
@@ -1364,27 +1952,59 @@ impl EventHandler for BridgeEventHandler {
                 );
             }
             Event::Receipt(r) => {
+                // `ReadSelf` / `PlayedSelf` means WE read an incoming message on another device
+                // (e.g. our phone) — clear local unread count instead of marking outgoing ticks Read!
+                if matches!(r.r#type, ReceiptType::ReadSelf | ReceiptType::PlayedSelf) {
+                    emit(
+                        &self.evt_tx,
+                        &self.waker,
+                        LiveEvent::ChatStateSync {
+                            account_id: self.account_id,
+                            jid: r.source.chat.to_non_ad().to_string(),
+                            pinned: None,
+                            muted: None,
+                            archived: None,
+                            mark_read: Some(true),
+                            deleted: false,
+                            cleared: false,
+                        },
+                    );
+                    return;
+                }
                 let status = match r.r#type {
-                    ReceiptType::Read | ReceiptType::ReadSelf | ReceiptType::Played => {
-                        Some(DeliveryStatus::Read)
-                    }
+                    ReceiptType::Read | ReceiptType::Played => Some(DeliveryStatus::Read),
                     ReceiptType::Delivered => Some(DeliveryStatus::Delivered),
+                    ReceiptType::Sent | ReceiptType::Sender => Some(DeliveryStatus::Sent),
                     _ => None,
                 };
                 if let Some(status) = status {
-                    let alt_jid = r
+                    let chat_str = r.source.chat.to_non_ad().to_string();
+                    let actor_str = r.source.sender.to_non_ad().to_string();
+                    let actor_alt = r
                         .source
                         .sender_alt
                         .as_ref()
-                        .or(r.source.recipient_alt.as_ref())
-                        .map(|j| j.to_non_ad().to_string());
+                        .map(|j| j.to_non_ad().to_string())
+                        .filter(|s| s != &actor_str);
+                    let alt_jid = if chat_str.ends_with("@g.us") {
+                        None
+                    } else {
+                        r.source
+                            .sender_alt
+                            .as_ref()
+                            .or(r.source.recipient_alt.as_ref())
+                            .map(|j| j.to_non_ad().to_string())
+                            .filter(|s| s != &chat_str)
+                    };
                     emit(
                         &self.evt_tx,
                         &self.waker,
                         LiveEvent::ReceiptUpdate {
                             account_id: self.account_id,
-                            chat_jid: r.source.chat.to_non_ad().to_string(),
+                            chat_jid: chat_str,
                             alt_jid,
+                            actor_jid: (!actor_str.is_empty()).then_some(actor_str),
+                            actor_alt_jid: actor_alt,
                             wa_ids: r.message_ids.iter().map(|s| s.to_string()).collect(),
                             status,
                         },
@@ -1613,6 +2233,307 @@ pub fn purge_account_local_files(account_id: u64) {
                 }
             }
         }
+    }
+    let media_dir = crate::model::app_data_dir().join("media_cache");
+    if let Ok(entries) = std::fs::read_dir(&media_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExtractedMedia {
+    body_override: Option<String>,
+    media_caption: Option<String>,
+    media_path: Option<String>,
+    media_spec: Option<MediaDownloadSpec>,
+    attachment: Option<DocAttachment>,
+    voice_note: Option<VoiceNote>,
+}
+
+fn sanitize_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(48)
+        .collect()
+}
+
+pub fn media_cache_path(account_id: u64, wa_id: &str, ext: &str, is_thumb: bool) -> PathBuf {
+    let safe_id = sanitize_id(wa_id);
+    let kind_tag = if is_thumb { "thumb" } else { "full" };
+    crate::model::app_data_dir()
+        .join("media_cache")
+        .join(format!("acc_{account_id}_{kind_tag}_{safe_id}.{ext}"))
+}
+
+fn extension_for_media(kind: MediaKind, mimetype: &str, filename: Option<&str>) -> String {
+    if let Some(name) = filename {
+        if let Some(ext) = std::path::Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+        {
+            let clean: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect();
+            if !clean.is_empty() {
+                return clean.to_ascii_lowercase();
+            }
+        }
+    }
+    let mt = mimetype.to_ascii_lowercase();
+    if mt.contains("png") {
+        "png".to_owned()
+    } else if mt.contains("webp") {
+        "webp".to_owned()
+    } else if mt.contains("jpeg") || mt.contains("jpg") {
+        "jpg".to_owned()
+    } else if mt.contains("pdf") {
+        "pdf".to_owned()
+    } else if mt.contains("ogg") || mt.contains("opus") {
+        "ogg".to_owned()
+    } else if mt.contains("mpeg") || mt.contains("mp3") {
+        "mp3".to_owned()
+    } else if mt.contains("mp4") {
+        if matches!(kind, MediaKind::Audio) {
+            "m4a".to_owned()
+        } else {
+            "mp4".to_owned()
+        }
+    } else {
+        match kind {
+            MediaKind::Image => "jpg".to_owned(),
+            MediaKind::Sticker => "webp".to_owned(),
+            MediaKind::Video => "mp4".to_owned(),
+            MediaKind::Audio => "ogg".to_owned(),
+            MediaKind::Document => "bin".to_owned(),
+        }
+    }
+}
+
+fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 32 {
+        return None;
+    }
+    let path = media_cache_path(account_id, wa_id, "jpg", true);
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&path, bytes).is_err() {
+            return None;
+        }
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn make_spec(
+    kind: MediaKind,
+    direct_path: Option<&String>,
+    media_key: Option<&Vec<u8>>,
+    file_sha256: Option<&Vec<u8>>,
+    file_enc_sha256: Option<&Vec<u8>>,
+    file_length: Option<u64>,
+    mimetype: Option<&String>,
+    filename: Option<String>,
+) -> Option<MediaDownloadSpec> {
+    let dp = direct_path.filter(|s| !s.is_empty())?.clone();
+    let mk = media_key.filter(|b| b.len() == 32)?.clone();
+    let sha = file_sha256.filter(|b| b.len() == 32)?.clone();
+    let esha = file_enc_sha256.filter(|b| b.len() == 32)?.clone();
+    Some(MediaDownloadSpec {
+        direct_path: dp,
+        media_key: mk,
+        file_sha256: sha,
+        file_enc_sha256: esha,
+        file_length: file_length.unwrap_or(0),
+        kind,
+        mimetype: mimetype.cloned().unwrap_or_default(),
+        filename,
+    })
+}
+
+fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> ExtractedMedia {
+    let base = msg.get_base_message();
+    let mut out = ExtractedMedia::default();
+
+    if let Some(img) = base.image_message.as_option() {
+        let cap = img
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        out.body_override = Some(cap.clone().unwrap_or_default());
+        out.media_caption = Some(cap.unwrap_or_else(|| "Photo".to_owned()));
+        if let Some(thumb) = img.jpeg_thumbnail.as_deref() {
+            out.media_path = save_thumbnail(account_id, wa_id, thumb);
+        }
+        out.media_spec = make_spec(
+            MediaKind::Image,
+            img.direct_path.as_ref(),
+            img.media_key.as_ref(),
+            img.file_sha256.as_ref(),
+            img.file_enc_sha256.as_ref(),
+            img.file_length,
+            img.mimetype.as_ref(),
+            None,
+        );
+        return out;
+    }
+
+    if let Some(stk) = base.sticker_message.as_option() {
+        out.body_override = Some(String::new());
+        out.media_caption = Some("Sticker".to_owned());
+        if let Some(thumb) = stk.png_thumbnail.as_deref() {
+            out.media_path = save_thumbnail(account_id, wa_id, thumb);
+        }
+        out.media_spec = make_spec(
+            MediaKind::Sticker,
+            stk.direct_path.as_ref(),
+            stk.media_key.as_ref(),
+            stk.file_sha256.as_ref(),
+            stk.file_enc_sha256.as_ref(),
+            stk.file_length,
+            stk.mimetype.as_ref(),
+            None,
+        );
+        return out;
+    }
+
+    if let Some(vid) = base.video_message.as_option() {
+        let cap = vid
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        out.body_override = Some(cap.clone().unwrap_or_default());
+        out.media_caption = Some(cap.unwrap_or_else(|| "Video".to_owned()));
+        if let Some(thumb) = vid.jpeg_thumbnail.as_deref() {
+            out.media_path = save_thumbnail(account_id, wa_id, thumb);
+        }
+        out.media_spec = make_spec(
+            MediaKind::Video,
+            vid.direct_path.as_ref(),
+            vid.media_key.as_ref(),
+            vid.file_sha256.as_ref(),
+            vid.file_enc_sha256.as_ref(),
+            vid.file_length,
+            vid.mimetype.as_ref(),
+            None,
+        );
+        return out;
+    }
+
+    if let Some(doc) = base.document_message.as_option() {
+        let fname = doc
+            .file_name
+            .as_deref()
+            .or(doc.title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Document")
+            .to_owned();
+        let size_bytes = doc.file_length.unwrap_or(0);
+        let ext_label = std::path::Path::new(&fname)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| "FILE".to_owned());
+        let size_label = format_bytes_short(size_bytes);
+        out.body_override = Some(
+            doc.caption
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned(),
+        );
+        out.attachment = Some(DocAttachment {
+            filename: fname.clone(),
+            meta: format!("{ext_label} · {size_label}"),
+            size_bytes,
+        });
+        out.media_spec = make_spec(
+            MediaKind::Document,
+            doc.direct_path.as_ref(),
+            doc.media_key.as_ref(),
+            doc.file_sha256.as_ref(),
+            doc.file_enc_sha256.as_ref(),
+            doc.file_length,
+            doc.mimetype.as_ref(),
+            Some(fname),
+        );
+        return out;
+    }
+
+    if let Some(aud) = base.audio_message.as_option() {
+        let dur = aud.seconds.unwrap_or(0);
+        let bars = if let Some(wf) = aud.waveform.as_deref().filter(|w| !w.is_empty()) {
+            let step = (wf.len() as f32 / 24.0).max(1.0);
+            (0..24)
+                .map(|i| {
+                    let idx = ((i as f32 * step) as usize).min(wf.len() - 1);
+                    let v = (wf[idx] as f32 / 100.0 * 10.0).round() as u8;
+                    v.clamp(2, 10)
+                })
+                .collect()
+        } else {
+            vec![4, 7, 5, 9, 6, 8, 4, 10, 7, 5, 8, 9, 6, 4, 7, 9, 5, 6, 8, 4, 6, 5, 4, 3]
+        };
+        out.body_override = Some(String::new());
+        out.voice_note = Some(VoiceNote {
+            duration_secs: dur,
+            bars,
+        });
+        out.media_spec = make_spec(
+            MediaKind::Audio,
+            aud.direct_path.as_ref(),
+            aud.media_key.as_ref(),
+            aud.file_sha256.as_ref(),
+            aud.file_enc_sha256.as_ref(),
+            aud.file_length,
+            aud.mimetype.as_ref(),
+            None,
+        );
+        return out;
+    }
+
+    out
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes / 1024).max(1))
+    } else if bytes > 0 {
+        format!("{bytes} B")
+    } else {
+        "File".to_owned()
+    }
+}
+
+fn build_image_thumbnail(bytes: &[u8]) -> (Option<(u32, u32)>, Option<Vec<u8>>) {
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return (None, None);
+    };
+    let dims = (img.width(), img.height());
+    let thumb = img.thumbnail(160, 160);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    if thumb
+        .to_rgb8()
+        .write_to(&mut buf, image::ImageFormat::Jpeg)
+        .is_ok()
+    {
+        (Some(dims), Some(buf.into_inner()))
+    } else {
+        (Some(dims), None)
     }
 }
 

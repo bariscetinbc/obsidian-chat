@@ -2,6 +2,21 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## Unreleased
+
+### What's New
+- **Unified Obsidian Messages Icon**: Faceted volcanic obsidian crystal chat-bubble icon with three luminous message dots shared identically across the taskbar, status bar system tray, desktop notifications, in-app badges, and Android launcher (with automatic Wayland `app_id` and desktop icon sync on Linux).
+- **Full Native WhatsApp Media**: Encrypted photo, sticker, document, and voice-note upload/download with inline thumbnails, click-to-zoom lightbox, native OS file picker, drag-and-drop, clipboard image paste (`Ctrl+V`), and real voice-note playback.
+- **Desktop Notifications, Sound & System Tray**: Native OS message alerts, subtle chime, minimize-to-tray background mode, live `(N) Obsidian Chat` unread title badge, `Ctrl+K` Global Quick Switcher, and automatic GitHub Releases update checker.
+- **Native Android App Polish**: Added Android JNI bridge (`ClipboardManager`, deep-link URL launcher, IME soft keyboard, safe display insets), adaptive launcher icons, and `apksigner` v2+v3 APK signing.
+
+### Fixes & Streamlining
+- **Group Chat Names & Historical Senders**: Resolves real contact names for group participants and automatically requests on-demand phone history sync to recover missing sender names on older group messages, with distinct per-sender colors.
+- **Accurate Message Status Ticks & Group Receipts**: Fixed monotonic `Sent → Delivered → Read` progression, separated `ReadSelf` events, added per-participant group receipt tracking, hover tooltips, and a clickable **Message Info** modal.
+- **Performance & Codebase Cleanup**: Cached GPU wallpaper tile, async background image/avatar decoder, debounced atomic state persistence, virtualized chat list, and removed ~900 lines of unused settings tabs, legacy stubs, duplicate helpers, and dead icons.
+
+---
+
 ## v0.4.0
 
 ### What's New

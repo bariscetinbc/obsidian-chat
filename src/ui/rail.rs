@@ -447,6 +447,22 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 if icon_button(ui, palette, Icon::PhoneCall, 36.0, calls_lit, "Calls").clicked() {
                     app.set_view(MainView::Calls);
                 }
+                ui.add_space(4.0);
+
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Search,
+                    36.0,
+                    app.quick_switcher_open,
+                    "Quick Switcher — jump to any chat, message, or command (Ctrl+K)",
+                )
+                .clicked()
+                {
+                    app.quick_switcher_open = !app.quick_switcher_open;
+                    app.quick_switcher_query.clear();
+                    app.quick_switcher_selected = 0;
+                }
 
                 // Push bottom utilities to the foot of the rail
                 let bottom_cluster_h = 282.0;
@@ -590,16 +606,27 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 ui.add_space(3.0);
 
                 let settings_active = app.view == MainView::Settings;
-                if icon_button(
+                let has_update = matches!(
+                    app.update_state,
+                    crate::desktop_services::UpdateCheckState::UpdateAvailable { .. }
+                );
+                let set_resp = icon_button(
                     ui,
                     palette,
                     Icon::Settings,
                     34.0,
                     settings_active,
-                    "Settings (Ctrl+P)",
-                )
-                .clicked()
-                {
+                    if has_update {
+                        "Settings (Ctrl+P) — Update available!"
+                    } else {
+                        "Settings (Ctrl+P)"
+                    },
+                );
+                if has_update {
+                    let dot_c = pos2(set_resp.rect.right() - 6.0, set_resp.rect.top() + 6.0);
+                    ui.painter().circle_filled(dot_c, 4.5, palette.accent);
+                }
+                if set_resp.clicked() {
                     app.set_view(if settings_active {
                         MainView::Chats
                     } else {

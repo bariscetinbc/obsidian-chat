@@ -4,9 +4,7 @@ use egui::{
 };
 
 use crate::app::ObsidianApp;
-use crate::model::{
-    DownloadBehavior, FloatingPanelMode, MainView, ProxyType, SettingsSection, TrayIconStyle,
-};
+use crate::model::{FloatingPanelMode, MainView, SettingsSection};
 use crate::theme::{
     BubbleStyle, Icon, Palette, ThemeMode, click_ripple, icon_button, lerp_color, paint_icon,
     toggle_switch,
@@ -226,12 +224,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         SettingsSection::Accounts => page_accounts(app, ui, palette),
                         SettingsSection::Appearance => page_appearance(app, ui, palette),
                         SettingsSection::Notifications => page_notifications(app, ui, palette),
-                        SettingsSection::SystemStartup => page_system_startup(app, ui, palette),
-                        SettingsSection::LanguageDownloads => page_language_downloads(app, ui, palette),
-                        SettingsSection::NetworkPrivacy => page_network_privacy(app, ui, palette),
-                        SettingsSection::Permissions => page_permissions(app, ui, palette),
-                        SettingsSection::Customizations => page_customizations(app, ui, palette),
-                        SettingsSection::Performance => page_performance(app, ui, palette),
+                        SettingsSection::SystemTray => page_system_tray(app, ui, palette),
+                        SettingsSection::PrivacyDownloads => page_privacy_downloads(app, ui, palette),
                         SettingsSection::DiagnosticsAbout => page_diagnostics_about(app, ui, palette),
                     }
                 });
@@ -243,12 +237,8 @@ fn section_icon(sec: SettingsSection) -> Icon {
         SettingsSection::Accounts => Icon::Users,
         SettingsSection::Appearance => Icon::Sliders,
         SettingsSection::Notifications => Icon::Bell,
-        SettingsSection::SystemStartup => Icon::Monitor,
-        SettingsSection::LanguageDownloads => Icon::Download,
-        SettingsSection::NetworkPrivacy => Icon::Shield,
-        SettingsSection::Permissions => Icon::Lock,
-        SettingsSection::Customizations => Icon::Code,
-        SettingsSection::Performance => Icon::Zap,
+        SettingsSection::SystemTray => Icon::Monitor,
+        SettingsSection::PrivacyDownloads => Icon::Shield,
         SettingsSection::DiagnosticsAbout => Icon::Info,
     }
 }
@@ -634,17 +624,9 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.settings.integrated_account_selector,
             &mut app.dirty,
         );
-        toggle_row(
-            ui,
-            palette,
-            "Show composer shortcut hints",
-            "Display formatting and keyboard shortcuts below the message box.",
-            &mut app.settings.show_composer_hints,
-            &mut app.dirty,
-        );
     });
 
-    settings_card(ui, palette, "Floating Monitoring Panel (ZapZap)", |ui| {
+    settings_card(ui, palette, "Floating Monitoring Panel", |ui| {
         toggle_row(
             ui,
             palette,
@@ -709,14 +691,6 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             "Global Do Not Disturb (Mute All)",
             "Silence all notification banners and alert sounds immediately.",
             &mut app.settings.global_mute,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Show sender avatar",
-            "Include contact avatar in notification banners.",
-            &mut app.settings.notify_show_photo,
             &mut app.dirty,
         );
         toggle_row(
@@ -790,239 +764,28 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     });
 }
 
-fn page_system_startup(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Startup & Background", |ui| {
+fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    settings_card(ui, palette, "System Tray & Background", |ui| {
         toggle_row(
             ui,
             palette,
-            "Start with system",
-            "Launch Obsidian Chat automatically when you log in.",
-            &mut app.settings.start_with_system,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Start minimized in system tray",
-            "Open silently in the background on startup.",
-            &mut app.settings.start_minimized,
+            "Show system tray icon",
+            "Display the Obsidian Messages icon and quick menu in the desktop status bar.",
+            &mut app.settings.show_tray_icon,
             &mut app.dirty,
         );
         toggle_row(
             ui,
             palette,
             "Keep running in background when closed",
-            "Closing the window hides it to the tray instead of quitting.",
+            "Closing the window minimizes it to the system tray instead of quitting.",
             &mut app.settings.keep_in_background,
             &mut app.dirty,
         );
     });
-
-    settings_card(ui, palette, "System Tray Icon", |ui| {
-        toggle_row(
-            ui,
-            palette,
-            "Show system tray icon",
-            "Display status badge and quick menu in the desktop tray.",
-            &mut app.settings.show_tray_icon,
-            &mut app.dirty,
-        );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Tray icon style").size(13.0).color(palette.secondary));
-            for style in [
-                TrayIconStyle::Default,
-                TrayIconStyle::SymbolicLight,
-                TrayIconStyle::SymbolicDark,
-            ] {
-                if ui
-                    .selectable_label(app.settings.tray_icon_style == style, style.label())
-                    .clicked()
-                {
-                    app.settings.tray_icon_style = style;
-                    app.dirty = true;
-                }
-            }
-        });
-    });
 }
 
-fn page_language_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Language & Spell Checker", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Interface language").size(13.0).color(palette.text));
-            egui::ComboBox::from_id_salt("lang-combo")
-                .selected_text(&app.settings.language)
-                .show_ui(ui, |ui| {
-                    for lang in [
-                        "English (US)",
-                        "English (UK)",
-                        "Deutsch",
-                        "Español",
-                        "Français",
-                        "Português (Brasil)",
-                        "Türkçe",
-                    ] {
-                        if ui
-                            .selectable_value(&mut app.settings.language, lang.to_owned(), lang)
-                            .changed()
-                        {
-                            app.dirty = true;
-                        }
-                    }
-                });
-        });
-
-        toggle_row(
-            ui,
-            palette,
-            "Enable spell checker",
-            "Detect typos live while composing messages and allow adding words to your dictionary.",
-            &mut app.settings.spellcheck_enabled,
-            &mut app.dirty,
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Active dictionaries:").size(12.5).color(palette.secondary));
-            for code in ["en_US", "en_GB", "de_DE", "es_ES", "fr_FR", "pt_BR", "tr_TR"] {
-                let has = app.settings.spellcheck_languages.iter().any(|l| l == code);
-                if ui.selectable_label(has, code).clicked() {
-                    if has {
-                        app.settings.spellcheck_languages.retain(|l| l != code);
-                    } else {
-                        app.settings.spellcheck_languages.push(code.to_owned());
-                    }
-                    app.dirty = true;
-                }
-            }
-        });
-
-        ui.separator();
-        ui.label(
-            RichText::new("Custom Dictionary Words")
-                .size(13.0)
-                .strong()
-                .color(palette.text),
-        );
-        ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut app.new_dict_word)
-                    .desired_width(200.0)
-                    .hint_text("Add a custom word…"),
-            );
-            if ui.button("Add Word").clicked() {
-                let w = app.new_dict_word.trim().to_lowercase();
-                if !w.is_empty() && !app.settings.custom_dictionary.contains(&w) {
-                    app.settings.custom_dictionary.push(w);
-                    app.new_dict_word.clear();
-                    app.dirty = true;
-                }
-            }
-        });
-        let mut remove_word = None;
-        ui.horizontal_wrapped(|ui| {
-            for word in &app.settings.custom_dictionary {
-                Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(word).size(12.0).color(palette.text));
-                            if ui.small_button("×").clicked() {
-                                remove_word = Some(word.clone());
-                            }
-                        });
-                    });
-            }
-        });
-        if let Some(w) = remove_word {
-            app.settings.custom_dictionary.retain(|item| item != &w);
-            app.dirty = true;
-        }
-    });
-
-    settings_card(ui, palette, "Downloads", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Download folder").size(13.0).color(palette.text));
-            if ui
-                .add(
-                    TextEdit::singleline(&mut app.settings.download_folder)
-                        .desired_width(300.0),
-                )
-                .changed()
-            {
-                app.dirty = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Download behavior").size(13.0).color(palette.secondary));
-            for behavior in [DownloadBehavior::AutoSave, DownloadBehavior::AskWhereToSave] {
-                if ui
-                    .selectable_label(app.settings.download_behavior == behavior, behavior.label())
-                    .clicked()
-                {
-                    app.settings.download_behavior = behavior;
-                    app.dirty = true;
-                }
-            }
-        });
-    });
-}
-
-fn page_network_privacy(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Proxy Configuration", |ui| {
-        ui.horizontal(|ui| {
-            for ptype in [ProxyType::None, ProxyType::Http, ProxyType::Socks5] {
-                if ui
-                    .selectable_label(app.settings.proxy_type == ptype, ptype.label())
-                    .clicked()
-                {
-                    app.settings.proxy_type = ptype;
-                    app.dirty = true;
-                }
-            }
-        });
-        if app.settings.proxy_type != ProxyType::None {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Host").size(12.5).color(palette.secondary));
-                if ui
-                    .add(TextEdit::singleline(&mut app.settings.proxy_host).desired_width(190.0))
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-                ui.label(RichText::new("Port").size(12.5).color(palette.secondary));
-                if ui
-                    .add(TextEdit::singleline(&mut app.settings.proxy_port).desired_width(72.0))
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Username").size(12.5).color(palette.secondary));
-                if ui
-                    .add(TextEdit::singleline(&mut app.settings.proxy_user).desired_width(140.0))
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-                ui.label(RichText::new("Password").size(12.5).color(palette.secondary));
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut app.settings.proxy_pass)
-                            .password(true)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-            });
-        }
-    });
-
+fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     settings_card(ui, palette, "App Lock & Messaging Privacy", |ui| {
         toggle_row(
             ui,
@@ -1053,252 +816,24 @@ fn page_network_privacy(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui,
             palette,
             "Send read receipts",
-            "Mark outgoing and incoming messages with blue double-check ticks.",
+            "Mark incoming chats as read when you open them.",
             &mut app.settings.send_read_receipts,
             &mut app.dirty,
         );
-        toggle_row(
-            ui,
-            palette,
-            "Show typing indicators",
-            "Broadcast when you are actively typing in a conversation.",
-            &mut app.settings.show_typing_indicator,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Privacy blur when unfocused",
-            "Dim conversation previews when another app is in front.",
-            &mut app.settings.blur_when_unfocused,
-            &mut app.dirty,
-        );
     });
-}
 
-fn page_permissions(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Device & Session Permissions", |ui| {
-        toggle_row(
-            ui,
-            palette,
-            "Camera access",
-            "Allow video calls and photo capture.",
-            &mut app.settings.perm_camera,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Microphone access",
-            "Allow voice messages and audio calls.",
-            &mut app.settings.perm_microphone,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Desktop notification bridge",
-            "Allow accounts to emit native desktop alerts.",
-            &mut app.settings.perm_notifications,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Geolocation",
-            "Allow sharing your current location inside chats.",
-            &mut app.settings.perm_geolocation,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Clipboard read & paste",
-            "Allow pasting images and text directly into the composer.",
-            &mut app.settings.perm_clipboard,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Inline media autoplay",
-            "Automatically play animated stickers and short clips in chats.",
-            &mut app.settings.perm_autoplay,
-            &mut app.dirty,
-        );
-    });
-}
-
-fn page_customizations(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Custom CSS & JavaScript Injection (ZapZap)", |ui| {
+    settings_card(ui, palette, "Downloads", |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Scope:").size(13.0).color(palette.secondary));
-            if ui
-                .selectable_label(app.custom_scope_account_id.is_none(), "Global (All Accounts)")
-                .clicked()
-            {
-                app.custom_scope_account_id = None;
-            }
-            let acc_list: Vec<(u64, String)> = app
-                .accounts
-                .iter()
-                .map(|a| (a.id, a.name.clone()))
-                .collect();
-            for (id, name) in acc_list {
-                if ui
-                    .selectable_label(app.custom_scope_account_id == Some(id), name)
-                    .clicked()
-                {
-                    app.custom_scope_account_id = Some(id);
-                }
-            }
-        });
-
-        toggle_row(
-            ui,
-            palette,
-            "Enable Custom CSS",
-            "Apply custom stylesheet rules globally or to the selected account profile.",
-            &mut app.settings.custom_css_enabled,
-            &mut app.dirty,
-        );
-
-        let scope = app.custom_scope_account_id;
-        if let Some(acc_id) = scope {
-            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == acc_id) {
-                if ui
-                    .add(
-                        TextEdit::multiline(&mut acc.custom_css)
-                            .code_editor()
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("/* Per-account CSS overrides */"),
-                    )
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-            }
-        } else if ui
-            .add(
-                TextEdit::multiline(&mut app.settings.global_custom_css)
-                    .code_editor()
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
-        {
-            app.dirty = true;
-        }
-
-        toggle_row(
-            ui,
-            palette,
-            "Enable Custom JavaScript",
-            "Run user scripts when an account session loads.",
-            &mut app.settings.custom_js_enabled,
-            &mut app.dirty,
-        );
-
-        if let Some(acc_id) = scope {
-            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == acc_id) {
-                if ui
-                    .add(
-                        TextEdit::multiline(&mut acc.custom_js)
-                            .code_editor()
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("// Per-account JavaScript snippet"),
-                    )
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-            }
-        } else if ui
-            .add(
-                TextEdit::multiline(&mut app.settings.global_custom_js)
-                    .code_editor()
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
-        {
-            app.dirty = true;
-        }
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Custom User-Agent").size(12.5).color(palette.secondary));
+            ui.label(RichText::new("Download folder").size(13.0).color(palette.text));
             if ui
                 .add(
-                    TextEdit::singleline(&mut app.settings.custom_user_agent)
-                        .desired_width(340.0),
+                    TextEdit::singleline(&mut app.settings.download_folder)
+                        .desired_width(300.0),
                 )
                 .changed()
             {
                 app.dirty = true;
             }
-        });
-    });
-}
-
-fn page_performance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Resource & Session Throttling", |ui| {
-        toggle_row(
-            ui,
-            palette,
-            "Hardware acceleration",
-            "Use GPU rendering for crisp scrolling, blur, and high-DPI scaling.",
-            &mut app.settings.hardware_acceleration,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Auto-suspend inactive accounts",
-            "Pause background profiles after a period of inactivity to save RAM.",
-            &mut app.settings.auto_suspend_enabled,
-            &mut app.dirty,
-        );
-        if app.settings.auto_suspend_enabled {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Suspend inactive profiles after")
-                        .size(12.5)
-                        .color(palette.secondary),
-                );
-                if ui
-                    .add(Slider::new(&mut app.settings.auto_suspend_minutes, 5..=120).suffix(" min"))
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-            });
-        }
-
-        ui.separator();
-        let active_count = app.accounts.iter().filter(|a| a.enabled && !a.suspended).count();
-        let est_ram = 48 + active_count * 14;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Native Rust footprint: ~{est_ram} MB RAM across {active_count} active profiles"
-                ))
-                .size(12.5)
-                .color(palette.accent),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Suspend Inactive Now").clicked() {
-                    let active_id = app.active_account_id;
-                    for acc in &mut app.accounts {
-                        if acc.id != active_id && acc.enabled {
-                            acc.suspended = true;
-                        }
-                    }
-                    app.log("INFO", "Suspended inactive background account profiles.");
-                    app.dirty = true;
-                }
-            });
         });
     });
 }
@@ -1313,34 +848,116 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
         );
         ui.label(
             RichText::new(
-                "A native Rust + egui desktop messaging app with an ultra-dark obsidian interface and complete multi-account, floating monitor, spellcheck, download, and customization controls.",
+                "A fast native Rust multi-account messaging client with an ultra-dark obsidian interface, live WhatsApp sync, and desktop tray integration.",
             )
             .size(12.5)
             .color(palette.secondary),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Keyboard Shortcuts (Ctrl+/)").clicked() {
                 app.shortcuts_open = true;
             }
-            if ui.button("Check for Updates").clicked() {
-                app.push_toast(
-                    "Up to Date",
-                    concat!("Obsidian Chat v", env!("CARGO_PKG_VERSION"), " is the latest build."),
-                    "System",
-                );
+            let checking = matches!(
+                app.update_state,
+                crate::desktop_services::UpdateCheckState::Checking
+            );
+            if ui
+                .add_enabled(
+                    !checking,
+                    egui::Button::new(if checking {
+                        "Checking GitHub…"
+                    } else {
+                        "Check for Updates"
+                    }),
+                )
+                .clicked()
+            {
+                app.check_for_updates(true);
             }
         });
+        ui.add_space(6.0);
+        match app.update_state.clone() {
+            crate::desktop_services::UpdateCheckState::Idle => {}
+            crate::desktop_services::UpdateCheckState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Checking GitHub Releases for newer versions…")
+                            .size(12.0)
+                            .color(palette.secondary),
+                    );
+                });
+            }
+            crate::desktop_services::UpdateCheckState::UpToDate { latest_tag } => {
+                ui.label(
+                    RichText::new(format!(
+                        "Up to date — latest GitHub release is {latest_tag}."
+                    ))
+                    .size(12.0)
+                    .color(palette.accent),
+                );
+            }
+            crate::desktop_services::UpdateCheckState::UpdateAvailable {
+                latest_tag,
+                release_url,
+                notes,
+            } => {
+                Frame::new()
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.2, palette.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Update Available: {latest_tag}"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Open Download Page")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.on_accent),
+                                            )
+                                            .fill(palette.accent)
+                                            .corner_radius(CornerRadius::same(8)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = app.teams.open_in_system_browser(&release_url);
+                                    }
+                                },
+                            );
+                        });
+                        if !notes.is_empty() {
+                            let preview: String = notes.chars().take(360).collect();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(preview)
+                                    .size(11.5)
+                                    .color(palette.secondary),
+                            );
+                        }
+                    });
+            }
+            crate::desktop_services::UpdateCheckState::Error(err) => {
+                ui.label(
+                    RichText::new(format!("Update check notice: {err}"))
+                        .size(11.5)
+                        .color(palette.warning),
+                );
+            }
+        }
     });
 
-    settings_card(ui, palette, "Diagnostics & Activity Log", |ui| {
-        toggle_row(
-            ui,
-            palette,
-            "Prepare local crash reports",
-            "Keep sanitized diagnostic logs locally for troubleshooting.",
-            &mut app.settings.crash_prompts_enabled,
-            &mut app.dirty,
-        );
+    settings_card(ui, palette, "Activity Log", |ui| {
         Frame::new()
             .fill(palette.window)
             .stroke(Stroke::new(1.0, palette.outline))

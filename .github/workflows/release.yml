@@ -35,6 +35,7 @@ jobs:
             libxi-dev \
             libgl1-mesa-dev \
             libssl-dev \
+            libdbus-1-dev \
             pkg-config \
             squashfs-tools \
             curl
@@ -229,7 +230,16 @@ jobs:
           mkdir -p dist
           APK_FILE=$(find target -path "*/apk/*.apk" | head -n 1)
           test -n "$APK_FILE"
-          cp "$APK_FILE" "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-android-arm64.apk"
+          OUT_APK="dist/obsidian-chat-${{ steps.meta.outputs.tag }}-android-arm64.apk"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" sign \
+            --ks release.keystore \
+            --ks-key-alias obsidianchat \
+            --ks-pass pass:obsidianchat-release \
+            --key-pass pass:obsidianchat-release \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" "$APK_FILE"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --verbose "$OUT_APK"
 
       - uses: actions/upload-artifact@v4
         with:
