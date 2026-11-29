@@ -777,9 +777,9 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         toggle_row(
             ui,
             palette,
-            "Keep running in background when closed",
-            "Closing the window minimizes it to the system tray instead of quitting.",
-            &mut app.settings.keep_in_background,
+            "Minimize to tray when clicking X",
+            "Keep Obsidian Chat running in the background instead of closing when you click the window close button.",
+            &mut app.settings.close_to_tray,
             &mut app.dirty,
         );
     });

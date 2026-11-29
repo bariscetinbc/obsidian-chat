@@ -136,7 +136,7 @@ pub struct AppSettings {
     pub quiet_hours_end: String,
 
     // System & Tray
-    pub keep_in_background: bool,
+    pub close_to_tray: bool,
     pub show_tray_icon: bool,
 
     // Privacy & Downloads
@@ -173,7 +173,7 @@ impl Default for AppSettings {
             quiet_hours_start: "23:00".to_owned(),
             quiet_hours_end: "07:30".to_owned(),
 
-            keep_in_background: true,
+            close_to_tray: false,
             show_tray_icon: true,
 
             download_folder: "~/Downloads/ObsidianChat".to_owned(),

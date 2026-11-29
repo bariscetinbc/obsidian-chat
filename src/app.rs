@@ -2762,16 +2762,29 @@ impl ObsidianApp {
             }
         }
 
-        // 5. Intercept window close when Keep in Background + Tray Icon are enabled
-        if self.screenshot_path.is_none()
-            && !self.force_quit
-            && self.settings.keep_in_background
-            && self.settings.show_tray_icon
-            && self.tray.is_some()
-            && ctx.input(|i| i.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // 5. Handle window close button (X): close cleanly by default, or hide/minimize to tray
+        //    only if the user explicitly enabled `close_to_tray`.
+        if self.screenshot_path.is_none() && ctx.input(|i| i.viewport().close_requested()) {
+            let should_hide_to_tray = !self.force_quit
+                && self.settings.close_to_tray
+                && self.settings.show_tray_icon
+                && self.tray.is_some();
+            if should_hide_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // Wayland compositors ignore `Visible(false)` on xdg_toplevel windows;
+                // minimize instead on Wayland so X actually hides the window.
+                let is_wayland = std::env::var_os("WAYLAND_DISPLAY")
+                    .is_some_and(|v| !v.is_empty());
+                if is_wayland {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            } else {
+                self.audio_player.stop();
+                self.tray = None;
+                self.flush_save_sync();
+            }
         }
 
         // 6. Check if real voice note playback finished

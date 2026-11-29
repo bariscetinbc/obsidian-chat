@@ -740,6 +740,12 @@ mod tray_imp {
             out
         }
     }
+
+    impl Drop for TrayManager {
+        fn drop(&mut self) {
+            self.handle.shutdown();
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
