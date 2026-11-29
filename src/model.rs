@@ -323,7 +323,7 @@ impl Default for AppSettings {
             global_custom_css: "/* Applied to message surfaces */\n.chat-canvas { background: #040709; }\n.bubble-out { background: #003b30; }".to_owned(),
             custom_js_enabled: false,
             global_custom_js: "// Executed on profile session start\nconsole.info('Obsidian session active');".to_owned(),
-            custom_user_agent: "ObsidianChat/0.1 (Linux; Native)".to_owned(),
+            custom_user_agent: concat!("ObsidianChat/", env!("CARGO_PKG_VERSION"), " (Native)").to_owned(),
 
             hardware_acceleration: true,
             auto_suspend_enabled: true,

@@ -1279,7 +1279,7 @@ fn page_performance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     settings_card(ui, palette, "About Obsidian Chat", |ui| {
         ui.label(
-            RichText::new("Obsidian Chat v0.1.0")
+            RichText::new(concat!("Obsidian Chat v", env!("CARGO_PKG_VERSION")))
                 .size(15.0)
                 .strong()
                 .color(palette.text),
@@ -1296,7 +1296,11 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 app.shortcuts_open = true;
             }
             if ui.button("Check for Updates").clicked() {
-                app.push_toast("Up to Date", "Obsidian Chat v0.1.0 is the latest build.", "System");
+                app.push_toast(
+                    "Up to Date",
+                    concat!("Obsidian Chat v", env!("CARGO_PKG_VERSION"), " is the latest build."),
+                    "System",
+                );
             }
         });
     });
