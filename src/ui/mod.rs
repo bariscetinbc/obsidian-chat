@@ -425,7 +425,7 @@ impl eframe::App for ObsidianApp {
         }
 
         // Persist user changes cleanly
-        self.save_if_dirty();
+        self.save_if_dirty_in_ui(&ctx);
 
         // Automated screenshot mode: draw ~120 frames, save PNG, and exit cleanly
         if let Some(target_path) = self.screenshot_path.clone() {
@@ -472,6 +472,10 @@ impl eframe::App for ObsidianApp {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_save_sync();
     }
 }
 

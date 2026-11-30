@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "obsidian-chat"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -3457,12 +3457,14 @@ dependencies = [
  "image",
  "jni 0.22.4",
  "ksni",
+ "libsqlite3-sys",
  "qrcode",
  "serde",
  "serde_json",
  "tokio",
  "tray-icon",
  "ureq",
+ "webkit2gtk",
  "whatsapp-rust",
  "winit",
  "wry",

@@ -9,12 +9,13 @@ use crate::desktop_services::{
     read_clipboard_image_png, send_os_notification,
 };
 use crate::live::{
-    LiveChatSync, LiveCommand, LiveEvent, LiveLinkStatus, LiveManager, LiveMessageData,
-    has_saved_session, media_cache_path, purge_account_local_files, session_db_path,
+    JournalEvent, LiveChatSync, LiveCommand, LiveEvent, LiveLinkStatus, LiveManager,
+    LiveMessageData, has_saved_session, live_journal_seq, load_live_journal, media_cache_path,
+    prune_live_journal_up_to, purge_account_local_files, session_db_path,
 };
 use crate::model::{
     Account, AccountProvider, AppSettings, Chat, ChatFilter, DeliveryStatus, DocAttachment,
-    DownloadItem, LogEntry, MainView, MediaDownloadSpec, Message, PersistedState,
+    DownloadItem, LogEntry, MainView, MediaDownloadSpec, MediaKind, Message, PersistedState,
     QuotedReply, SettingsSection, ToastNotification, default_teams_url, initial_state, now_hhmm,
 };
 use crate::teams::{TeamsManager, TeamsStatus, normalize_teams_url};
@@ -74,6 +75,70 @@ struct DecodedImageResult {
     image: Option<egui::ColorImage>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LightboxState {
+    pub account_id: u64,
+    pub chat_id: u64,
+    pub msg_id: u64,
+    pub centered_msg_id: Option<u64>,
+    pub last_scroll_at: f64,
+    pub requested_wa_ids: HashSet<String>,
+}
+
+pub fn is_video_path(path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" | "3gp"
+    )
+}
+
+pub fn is_message_video(m: &Message) -> bool {
+    matches!(
+        m.media_spec.as_ref().map(|s| s.kind),
+        Some(MediaKind::Video)
+    ) || m.media_path.as_deref().is_some_and(is_video_path)
+        || m.media_caption
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("video"))
+}
+
+pub fn is_gallery_media(m: &Message) -> bool {
+    m.voice_note.is_none()
+        && m.attachment.is_none()
+        && (m.media_path.is_some()
+            || m.media_caption.is_some()
+            || matches!(
+                m.media_spec.as_ref().map(|s| s.kind),
+                Some(MediaKind::Image | MediaKind::Video | MediaKind::Sticker)
+            ))
+}
+
+/// Resolves a renderable image path for a photo, sticker, or video.
+/// For downloaded `.mp4` videos, looks up the sibling `_thumb_*.jpg` preview so
+/// video thumbnails keep rendering in both chat bubbles and the media gallery.
+pub fn preview_image_path_for_media(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    if is_video_path(path) {
+        let p = std::path::Path::new(path);
+        let fname = p.file_name()?.to_str()?;
+        let thumb_name = fname.replacen("_full_", "_thumb_", 1);
+        let thumb_path = p.with_file_name(thumb_name).with_extension("jpg");
+        if thumb_path.is_file() {
+            return Some(thumb_path.to_string_lossy().into_owned());
+        }
+        return None;
+    }
+    Some(path.to_owned())
+}
+
 pub type PendingReceipt = (Option<String>, Option<String>, DeliveryStatus);
 
 pub struct ObsidianApp {
@@ -96,7 +161,8 @@ pub struct ObsidianApp {
     pub attach_menu_open: bool,
     pub pending_attachment: Option<PendingAttachment>,
     pub file_picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
-    pub lightbox_image: Option<(String, String)>,
+    pub lightbox_image: Option<LightboxState>,
+    pub pending_open_video_wa_id: Option<String>,
     pub playing_voice_id: Option<u64>,
     pub voice_progress: f32,
     pub voice_speed: f32,
@@ -124,6 +190,7 @@ pub struct ObsidianApp {
     pub pending_receipts: HashMap<(u64, String), Vec<PendingReceipt>>,
     pub history_repaired_chats: HashSet<(u64, String)>,
     pub history_repair_inflight: HashSet<(u64, String)>,
+    pub missed_recovery_done: HashSet<u64>,
     pub message_info_target: Option<(u64, u64)>,
     pub link_modal_account_id: Option<u64>,
     pub pair_phone_input: String,
@@ -168,7 +235,7 @@ pub struct ObsidianApp {
     pub last_applied_zoom: f32,
 
     // Background async state saver (debounced, atomic write, zero UI stalls)
-    save_tx: Option<std::sync::mpsc::Sender<(PathBuf, PersistedState)>>,
+    save_tx: Option<std::sync::mpsc::Sender<(PathBuf, PersistedState, u64)>>,
     last_save_at: std::time::Instant,
 
     // Toasts & Diagnostics
@@ -315,7 +382,7 @@ impl ObsidianApp {
         let save_tx = if is_screenshot {
             None
         } else {
-            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, PersistedState)>();
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, PersistedState, u64)>();
             let _ = std::thread::Builder::new()
                 .name("obsidian-state-saver".to_owned())
                 .spawn(move || {
@@ -324,8 +391,10 @@ impl ObsidianApp {
                         while let Ok(newer) = rx.try_recv() {
                             latest = newer;
                         }
-                        let (path, state) = latest;
-                        write_state_atomic(&path, &state);
+                        let (path, state, journal_seq) = latest;
+                        if write_state_atomic(&path, &state) && journal_seq > 0 {
+                            prune_live_journal_up_to(journal_seq);
+                        }
                     }
                 });
             Some(tx)
@@ -351,6 +420,7 @@ impl ObsidianApp {
             pending_attachment: None,
             file_picker_rx: None,
             lightbox_image: None,
+            pending_open_video_wa_id: None,
             playing_voice_id: None,
             voice_progress: 0.0,
             voice_speed: 1.0,
@@ -387,6 +457,7 @@ impl ObsidianApp {
             pending_receipts: HashMap::new(),
             history_repaired_chats: HashSet::new(),
             history_repair_inflight: HashSet::new(),
+            missed_recovery_done: HashSet::new(),
             message_info_target: None,
             link_modal_account_id: None,
             pair_phone_input: String::new(),
@@ -465,6 +536,84 @@ impl ObsidianApp {
             let fallback = initial_state();
             app.accounts = fallback.accounts;
             app.active_account_id = fallback.active_account_id;
+        }
+
+        // Replay any inbound WhatsApp messages/edits/revokes written to the durable
+        // background journal before the last state.json save completed.
+        if !is_screenshot {
+            let replayed = load_live_journal();
+            if !replayed.is_empty() {
+                for ev in replayed {
+                    match ev {
+                        JournalEvent::InboundMessage {
+                            account_id,
+                            chat_jid,
+                            alt_jid,
+                            chat_name,
+                            is_group,
+                            msg,
+                        } => {
+                            app.ingest_inbound_message(
+                                account_id,
+                                chat_jid,
+                                alt_jid,
+                                chat_name,
+                                is_group,
+                                msg,
+                            );
+                        }
+                        JournalEvent::MessageEdited {
+                            account_id,
+                            chat_jid,
+                            alt_jid,
+                            target_wa_id,
+                            new_body,
+                        } => {
+                            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == account_id) {
+                                if let Some(chat) = acc.chats.iter_mut().find(|c| {
+                                    chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
+                                }) {
+                                    if let Some(m) = chat
+                                        .messages
+                                        .iter_mut()
+                                        .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
+                                    {
+                                        m.body = new_body;
+                                        m.edited = true;
+                                        app.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        JournalEvent::MessageRevoked {
+                            account_id,
+                            chat_jid,
+                            alt_jid,
+                            target_wa_id,
+                        } => {
+                            if let Some(acc) = app.accounts.iter_mut().find(|a| a.id == account_id) {
+                                if let Some(chat) = acc.chats.iter_mut().find(|c| {
+                                    chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
+                                }) {
+                                    if let Some(m) = chat
+                                        .messages
+                                        .iter_mut()
+                                        .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
+                                    {
+                                        m.body = "This message was deleted".to_owned();
+                                        m.media_path = None;
+                                        m.media_caption = None;
+                                        m.media_spec = None;
+                                        m.attachment = None;
+                                        m.voice_note = None;
+                                        app.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Auto-go-live on normal launch (skipped during automated `--screenshot`):
@@ -584,13 +733,14 @@ impl ObsidianApp {
             .retain(|(aid, _)| *aid != account_id);
         self.history_repair_inflight
             .retain(|(aid, _)| *aid != account_id);
+        self.missed_recovery_done.remove(&account_id);
         let avatar_prefix = format!("acc_{account_id}_");
         self.avatar_textures.retain(|k, _| !k.contains(&avatar_prefix));
         self.media_textures.retain(|k, _| !k.contains(&avatar_prefix));
         if self
             .lightbox_image
             .as_ref()
-            .is_some_and(|(p, _)| p.contains(&avatar_prefix))
+            .is_some_and(|lb| lb.account_id == account_id)
         {
             self.lightbox_image = None;
         }
@@ -818,6 +968,10 @@ impl ObsidianApp {
                     if is_logged_out {
                         self.clear_account_session_data(account_id);
                     } else if just_connected {
+                        // Automatically recover any messages decrypted into the SQLite session
+                        // store during the last 72h that didn't finish flushing to state.json.
+                        self.request_missed_message_recovery(account_id, None, false);
+
                         // Automatically repair legacy group chats that have old messages with
                         // missing sender_jid or stale group-title sender names.
                         let group_ids_to_check: Vec<u64> = self
@@ -1396,6 +1550,10 @@ impl ObsidianApp {
                     if let Some(dl_path) = saved_download_path {
                         self.record_download_at(&filename, size_bytes, &dl_path.to_string_lossy());
                     }
+                    if self.pending_open_video_wa_id.as_deref() == Some(wa_id.as_str()) {
+                        self.pending_open_video_wa_id = None;
+                        crate::desktop_services::open_local_file(&local_path);
+                    }
                     if let Some(mid) = voice_msg_id {
                         if self.audio_player.play(&local_path) {
                             self.playing_voice_id = Some(mid);
@@ -1491,7 +1649,9 @@ impl ObsidianApp {
                     existing.name = resolved_name.clone();
                     existing.initials = make_initials(&resolved_name);
                 }
-                if existing.alt_jid.is_none() {
+                if existing.alt_jid.is_none()
+                    && item.alt_jid.as_deref() != existing.wa_jid.as_deref()
+                {
                     existing.alt_jid = item.alt_jid.clone();
                 }
                 if let Some(pn) = best_phone_from_jids(
@@ -1912,9 +2072,10 @@ impl ObsidianApp {
             } else {
                 "New message".to_owned()
             };
+            let is_recent_msg = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 300;
             if !lm.outgoing && !is_open_chat {
                 chat.unread_count += 1;
-                if !acc_muted && !chat.muted {
+                if is_recent_msg && !acc_muted && !chat.muted {
                     notify_info = Some((chat.name.clone(), preview_text, acc_name));
                 }
             }
@@ -1970,11 +2131,12 @@ impl ObsidianApp {
             }
             rebuild_date_headers(&mut chat.messages);
 
-            // Bubble conversation to top of list
-            if idx > 0 {
-                let moved = acc.chats.remove(idx);
-                acc.chats.insert(0, moved);
-            }
+            // Keep conversation list cleanly ordered by pinned first, then newest activity
+            acc.chats.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_timestamp_secs.cmp(&a.last_timestamp_secs))
+            });
             if acc.active_chat_id.is_none() {
                 acc.active_chat_id = acc.chats.first().map(|c| c.id);
             }
@@ -2035,9 +2197,23 @@ impl ObsidianApp {
         if !self.dirty {
             return;
         }
-        // Debounce regular background saves to at most once every 1.25s so bursty
-        // history syncs / receipts / typing never churn serialization.
         if self.last_save_at.elapsed() < std::time::Duration::from_millis(1250) {
+            return;
+        }
+        self.flush_save_async();
+    }
+
+    pub fn save_if_dirty_in_ui(&mut self, ctx: &egui::Context) {
+        if !self.dirty {
+            return;
+        }
+        // Debounce regular background saves to at most once every 1.25s so bursty
+        // history syncs / receipts / typing never churn serialization — and ALWAYS
+        // schedule a wakeup repaint so deferred saves never stall when idle!
+        let min_interval = std::time::Duration::from_millis(1250);
+        let elapsed = self.last_save_at.elapsed();
+        if elapsed < min_interval {
+            ctx.request_repaint_after(min_interval - elapsed);
             return;
         }
         self.flush_save_async();
@@ -2052,6 +2228,7 @@ impl ObsidianApp {
         let Some(path) = self.state_path.clone() else {
             return;
         };
+        let journal_seq = live_journal_seq();
         let state = PersistedState {
             settings: self.settings.clone(),
             accounts: self.accounts.clone(),
@@ -2059,9 +2236,9 @@ impl ObsidianApp {
             downloads: self.downloads.clone(),
         };
         if let Some(tx) = &self.save_tx {
-            let _ = tx.send((path, state));
-        } else {
-            write_state_atomic(&path, &state);
+            let _ = tx.send((path, state, journal_seq));
+        } else if write_state_atomic(&path, &state) && journal_seq > 0 {
+            prune_live_journal_up_to(journal_seq);
         }
     }
 
@@ -2074,13 +2251,16 @@ impl ObsidianApp {
         let Some(path) = self.state_path.clone() else {
             return;
         };
+        let journal_seq = live_journal_seq();
         let state = PersistedState {
             settings: self.settings.clone(),
             accounts: self.accounts.clone(),
             active_account_id: self.active_account_id,
             downloads: self.downloads.clone(),
         };
-        write_state_atomic(&path, &state);
+        if write_state_atomic(&path, &state) && journal_seq > 0 {
+            prune_live_journal_up_to(journal_seq);
+        }
     }
 
     pub fn active_account(&self) -> Option<&Account> {
@@ -2257,28 +2437,67 @@ impl ObsidianApp {
         loaded
     }
 
+    pub fn open_media_lightbox(&mut self, chat_id: u64, msg_id: u64) {
+        let account_id = self.active_account_id;
+        let mut lb = LightboxState {
+            account_id,
+            chat_id,
+            msg_id,
+            centered_msg_id: None,
+            last_scroll_at: 0.0,
+            requested_wa_ids: HashSet::new(),
+        };
+        let download_req = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .and_then(|c| {
+                let chat_jid = c.wa_jid.clone().unwrap_or_default();
+                let m = c.messages.iter().find(|m| m.id == msg_id)?;
+                let is_video = is_message_video(m);
+                let path = m.media_path.as_deref().unwrap_or("");
+                if !is_video && (path.is_empty() || path.contains("_thumb_")) {
+                    if let (Some(wid), Some(spec)) = (m.wa_id.clone(), m.media_spec.clone()) {
+                        return Some((chat_jid, wid, spec));
+                    }
+                }
+                None
+            });
+        if let Some((chat_jid, wid, spec)) = download_req {
+            lb.requested_wa_ids.insert(wid.clone());
+            self.request_media_download(account_id, chat_jid, wid, spec, false, false);
+        }
+        self.lightbox_image = Some(lb);
+    }
+
     pub fn media_texture(
         &mut self,
         ctx: &egui::Context,
         path: &str,
     ) -> Option<egui::TextureHandle> {
-        if let Some(entry) = self.media_textures.get(path) {
+        let resolved = preview_image_path_for_media(path)?;
+        if let Some(entry) = self.media_textures.get(&resolved) {
             return entry.clone();
         }
         if let Some(tx) = &self.img_req_tx {
-            let key = (false, path.to_owned());
+            let key = (false, resolved.clone());
             if self.img_inflight.insert(key) {
                 let _ = tx.send(ImageDecodeJob {
                     is_avatar: false,
-                    path: path.to_owned(),
+                    path: resolved,
                 });
             }
             return None;
         }
-        let loaded = decode_media_image(path).map(|img| {
-            ctx.load_texture(format!("media:{path}"), img, egui::TextureOptions::LINEAR)
+        let loaded = decode_media_image(&resolved).map(|img| {
+            ctx.load_texture(
+                format!("media:{resolved}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            )
         });
-        self.media_textures.insert(path.to_owned(), loaded.clone());
+        self.media_textures.insert(resolved, loaded.clone());
         loaded
     }
 
@@ -3009,11 +3228,82 @@ impl ObsidianApp {
             .collect()
     }
 
-    /// Requests on-demand history sync from the user's primary phone for a group chat
-    /// so older messages recover real participant JIDs, contact names, and receipt states.
+    /// Compares recent messages decrypted in `whatsapp-rust`'s SQLite store against our saved
+    /// chats and automatically asks the user's primary phone via WhatsApp PDO to resend any
+    /// missing messages (e.g. messages received while minimized or before state.json flushed).
+    pub fn request_missed_message_recovery(
+        &mut self,
+        account_id: u64,
+        chat_id: Option<u64>,
+        force: bool,
+    ) {
+        if !self.link_status(account_id).is_connected() {
+            return;
+        }
+        if !force && chat_id.is_none() && !self.missed_recovery_done.insert(account_id) {
+            return;
+        }
+        let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
+            return;
+        };
+        if acc.provider != AccountProvider::WhatsApp {
+            return;
+        }
+        let mut known_wa_ids = HashSet::new();
+        let mut filter_chat_jids: Option<HashSet<String>> = None;
+        if let Some(cid) = chat_id {
+            if let Some(chat) = acc.chats.iter().find(|c| c.id == cid) {
+                let mut set = HashSet::new();
+                if let Some(wj) = &chat.wa_jid {
+                    set.insert(wj.clone());
+                    if let Some(mapped) = acc.lid_pn_map.get(wj) {
+                        set.insert(mapped.clone());
+                    }
+                }
+                if let Some(aj) = &chat.alt_jid {
+                    set.insert(aj.clone());
+                    if let Some(mapped) = acc.lid_pn_map.get(aj) {
+                        set.insert(mapped.clone());
+                    }
+                }
+                for m in &chat.messages {
+                    if let Some(wid) = m.wa_id.as_ref().filter(|s| !s.is_empty()) {
+                        known_wa_ids.insert(wid.clone());
+                    }
+                }
+                if !set.is_empty() {
+                    filter_chat_jids = Some(set);
+                }
+            } else {
+                return;
+            }
+        } else {
+            for chat in &acc.chats {
+                for m in &chat.messages {
+                    if let Some(wid) = m.wa_id.as_ref().filter(|s| !s.is_empty()) {
+                        known_wa_ids.insert(wid.clone());
+                    }
+                }
+            }
+        }
+        if let Some(live) = &self.live {
+            live.send(LiveCommand::RecoverMissedMessages {
+                account_id,
+                db_path: session_db_path(account_id),
+                known_wa_ids,
+                filter_chat_jids,
+            });
+        }
+    }
+
+    /// Requests on-demand history sync from the user's primary phone for a chat (automatic for
+    /// groups with missing sender metadata, or manual for any 1-on-1 or group conversation).
     pub fn request_group_history_repair(&mut self, account_id: u64, chat_id: u64, force: bool) {
         if !self.link_status(account_id).is_connected() {
             return;
+        }
+        if force {
+            self.request_missed_message_recovery(account_id, Some(chat_id), true);
         }
         let req = self
             .accounts
@@ -3021,16 +3311,17 @@ impl ObsidianApp {
             .find(|a| a.id == account_id)
             .and_then(|acc| acc.chats.iter().find(|c| c.id == chat_id))
             .and_then(|chat| {
-                if !chat.is_group {
+                if !force && !chat.is_group {
                     return None;
                 }
                 let chat_jid = chat.wa_jid.clone()?;
-                let needs_repair = chat.messages.iter().any(|m| {
-                    !m.outgoing
-                        && (m.sender_jid.is_none()
-                            || m.sender == chat.name
-                            || looks_like_raw_number(&m.sender))
-                });
+                let needs_repair = chat.is_group
+                    && chat.messages.iter().any(|m| {
+                        !m.outgoing
+                            && (m.sender_jid.is_none()
+                                || m.sender == chat.name
+                                || looks_like_raw_number(&m.sender))
+                    });
                 if !force && !needs_repair {
                     return None;
                 }
@@ -4299,16 +4590,20 @@ impl Drop for ObsidianApp {
     }
 }
 
-fn write_state_atomic(path: &PathBuf, state: &PersistedState) {
+static STATE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn write_state_atomic(path: &PathBuf, state: &PersistedState) -> bool {
+    let _guard = STATE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(state) {
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            return true;
         }
     }
+    false
 }
 
 fn decode_circular_avatar_image(path: &str) -> Option<egui::ColorImage> {

@@ -2,6 +2,20 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.2.0
+
+### What's New
+- **Scrollable WhatsApp Photo & Video Gallery**: Clicking any photo or video in a WhatsApp chat now opens a full gallery viewer where you can browse all media in that conversation using the mouse wheel, left/right arrow keys, side navigation buttons, or the bottom thumbnail strip. Videos display a play badge in chats and the gallery and download/open cleanly on click.
+- **Microsoft Teams Calling & Media Permissions**: Enabled WebRTC, MediaStream, MediaCapabilities, WebAudio/WebGL, autoplay, and microphone/camera/notification permissions inside the built-in web view before page load so Microsoft Teams calls initialize without "You can't receive or make calls right now" errors.
+- **Zero-Loss WhatsApp Sync & Automatic Missed-Message Recovery**: Added an instant durable background message journal so incoming messages are never lost when the app is minimized, idle, or closing, plus automatic missed-message recovery from your primary phone on connect and a manual **Sync Missed & Older Messages** action in every chat menu.
+
+### Bug Fixes & Reliability
+- **Fixed Delayed & Shutdown State Saving**: Scheduled automatic wakeup repaints for debounced saves, serialized atomic state writes, and flushed pending updates cleanly on app exit.
+- **Expanded WhatsApp Message Decoding**: Added handling for additional WhatsApp message types (polls v2/v3, events, media albums, group invites, interactive/button/list/template messages, orders, and products) and undecryptable-message diagnostics.
+- **Video Thumbnail Persistence**: Keeps video preview thumbnails visible in chats and the gallery even after the full `.mp4` video has been downloaded.
+
+---
+
 ## v1.1.0
 
 ### What's New

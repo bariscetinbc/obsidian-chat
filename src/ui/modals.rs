@@ -1791,15 +1791,149 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     }
 }
 
-/// Full-window Click-to-Zoom Photo Lightbox with Open Externally and Save Copy actions.
+#[derive(Clone)]
+struct GalleryEntry {
+    msg_id: u64,
+    path: String,
+    caption: String,
+    sender: String,
+    timestamp: String,
+    is_video: bool,
+    wa_id: Option<String>,
+    spec: Option<crate::model::MediaDownloadSpec>,
+}
+
+/// Full-window Scrollable Photo & Video Media Gallery Lightbox
+/// Supports Left/Right arrows, mouse-wheel scrolling, clickable thumbnail filmstrip,
+/// Play Video (with auto-download), Save to Downloads, and Open Externally.
 fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
-    let Some((path, caption)) = app.lightbox_image.clone() else {
+    let Some(lb_snapshot) = app.lightbox_image.clone() else {
         return;
     };
-    let tex = app.media_texture(ctx, &path);
+
+    let (chat_jid, items): (String, Vec<GalleryEntry>) = app
+        .accounts
+        .iter()
+        .find(|a| a.id == lb_snapshot.account_id)
+        .and_then(|a| a.chats.iter().find(|c| c.id == lb_snapshot.chat_id))
+        .map(|chat| {
+            let jid = chat.wa_jid.clone().unwrap_or_default();
+            let list = chat
+                .messages
+                .iter()
+                .filter(|m| crate::app::is_gallery_media(m))
+                .map(|m| {
+                    let is_video = crate::app::is_message_video(m);
+                    let caption = m
+                        .media_caption
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| if is_video { "Video" } else { "Photo" }.to_owned());
+                    let sender = if m.outgoing {
+                        "You".to_owned()
+                    } else if !m.sender.trim().is_empty() {
+                        m.sender.clone()
+                    } else {
+                        chat.name.clone()
+                    };
+                    GalleryEntry {
+                        msg_id: m.id,
+                        path: m.media_path.clone().unwrap_or_default(),
+                        caption,
+                        sender,
+                        timestamp: m.timestamp.clone(),
+                        is_video,
+                        wa_id: m.wa_id.clone(),
+                        spec: m.media_spec.clone(),
+                    }
+                })
+                .collect();
+            (jid, list)
+        })
+        .unwrap_or_default();
+
+    if items.is_empty() {
+        app.lightbox_image = None;
+        return;
+    }
+
+    let current_idx = items
+        .iter()
+        .position(|it| it.msg_id == lb_snapshot.msg_id)
+        .unwrap_or(items.len() - 1);
+    let total = items.len();
+    let current = items[current_idx].clone();
+
+    // Auto-request full-res photo when viewing a thumbnail or uncached image
+    if !current.is_video && (current.path.is_empty() || current.path.contains("_thumb_")) {
+        if let (Some(wid), Some(spec)) = (current.wa_id.clone(), current.spec.clone()) {
+            let need_req = app
+                .lightbox_image
+                .as_mut()
+                .is_some_and(|lb| lb.requested_wa_ids.insert(wid.clone()));
+            if need_req {
+                app.request_media_download(
+                    lb_snapshot.account_id,
+                    chat_jid.clone(),
+                    wid,
+                    spec,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    let main_tex = if current.path.is_empty() {
+        None
+    } else {
+        app.media_texture(ctx, &current.path)
+    };
+
+    // Preload textures for thumbnail filmstrip (cap near window to stay fast on huge chats)
+    let strip_textures: Vec<Option<egui::TextureHandle>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            if !it.path.is_empty() && i.abs_diff(current_idx) <= 40 {
+                app.media_texture(ctx, &it.path)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let is_video_ready = current.is_video
+        && !current.path.is_empty()
+        && crate::app::is_video_path(&current.path)
+        && std::path::Path::new(&current.path).is_file();
+    let is_video_downloading = current.is_video
+        && current.wa_id.is_some()
+        && app.pending_open_video_wa_id.as_deref() == current.wa_id.as_deref();
+
     let screen = ctx.content_rect();
     let mut close_now = false;
     let mut save_copy = false;
+    let mut play_video = false;
+    let mut open_externally = false;
+    let mut next_idx: Option<usize> = None;
+    let need_center_strip = lb_snapshot.centered_msg_id != Some(current.msg_id);
+    let mut did_center_strip = false;
+
+    // Keyboard navigation (Left/Right arrows, PageUp/PageDown)
+    if total > 1 && !ctx.egui_wants_keyboard_input() {
+        let (prev_key, next_key) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown),
+            )
+        });
+        if prev_key && current_idx > 0 {
+            next_idx = Some(current_idx - 1);
+        } else if next_key && current_idx + 1 < total {
+            next_idx = Some(current_idx + 1);
+        }
+    }
 
     egui::Area::new(egui::Id::unique("obsidian-image-lightbox"))
         .order(egui::Order::Foreground)
@@ -1809,10 +1943,10 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(3, 5, 8, 228),
+                Color32::from_rgba_unmultiplied(3, 5, 8, 232),
             );
-            let card_w = (screen.width() - 80.0).clamp(320.0, 960.0);
-            let card_h = (screen.height() - 80.0).clamp(260.0, 760.0);
+            let card_w = (screen.width() - 64.0).clamp(360.0, 1080.0);
+            let card_h = (screen.height() - 64.0).clamp(320.0, 820.0);
             let card_r = egui::Rect::from_center_size(screen.center(), vec2(card_w, card_h));
             if bg_resp.clicked() {
                 if let Some(pos) = bg_resp.interact_pointer_pos() {
@@ -1829,13 +1963,58 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
+                        // Top bar: counter pill, media kind badge, sender/time/caption, action buttons
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&caption)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(palette.text),
-                            );
+                            if total > 1 {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(0, 168, 132, 34))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(0, 168, 132, 110),
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} / {}", current_idx + 1, total))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette.accent),
+                                        );
+                                    });
+                            }
+                            if current.is_video {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(98, 100, 167, 45))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("VIDEO")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                    });
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(&current.caption)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(palette.text),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  ·  {}",
+                                        current.sender, current.timestamp
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.secondary),
+                                );
+                            });
+
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1851,47 +2030,453 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                     {
                                         close_now = true;
                                     }
-                                    if ui.button("Open Externally").clicked() {
-                                        crate::desktop_services::open_local_file(
-                                            std::path::Path::new(&path),
-                                        );
+                                    if current.is_video {
+                                        let play_lbl = if is_video_downloading {
+                                            "Downloading…"
+                                        } else if is_video_ready {
+                                            "Play Video"
+                                        } else {
+                                            "Download & Play"
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                !is_video_downloading,
+                                                egui::Button::new(
+                                                    RichText::new(play_lbl)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                        {
+                                            play_video = true;
+                                        }
+                                    } else if !current.path.is_empty()
+                                        && ui.button("Open Externally").clicked()
+                                    {
+                                        open_externally = true;
                                     }
-                                    if ui.button("Save to Downloads").clicked() {
+                                    if (!current.path.is_empty() || current.spec.is_some())
+                                        && ui.button("Save to Downloads").clicked()
+                                    {
                                         save_copy = true;
                                     }
                                 },
                             );
                         });
-                        ui.add_space(10.0);
-                        ui.centered_and_justified(|ui| {
-                            if let Some(t) = tex {
-                                let avail = ui.available_size();
-                                let ts = t.size_vec2();
-                                let scale = (avail.x / ts.x.max(1.0))
-                                    .min(avail.y / ts.y.max(1.0))
-                                    .min(1.0);
-                                ui.add(
-                                    egui::Image::new((t.id(), ts * scale))
-                                        .corner_radius(CornerRadius::same(10)),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("Loading full-resolution image…")
-                                        .size(13.5)
-                                        .color(palette.secondary),
-                                );
+
+                        ui.add_space(8.0);
+
+                        let filmstrip_h = if total > 1 { 74.0 } else { 0.0 };
+                        let stage_h = (ui.available_height() - filmstrip_h - 8.0).max(150.0);
+                        let stage_w = ui.available_width();
+                        let (stage_r, _) =
+                            ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
+
+                        // Mouse-wheel / trackpad scroll over the media stage flips prev/next
+                        if total > 1 {
+                            let pointer_over_stage = ctx
+                                .input(|i| i.pointer.hover_pos())
+                                .is_some_and(|p| stage_r.contains(p));
+                            if pointer_over_stage {
+                                let (delta, now) =
+                                    ctx.input(|i| (i.smooth_scroll_delta, i.time));
+                                let primary = if delta.x.abs() > delta.y.abs() {
+                                    delta.x
+                                } else {
+                                    delta.y
+                                };
+                                if primary.abs() > 4.0 && now - lb_snapshot.last_scroll_at > 0.16 {
+                                    if primary < 0.0 && current_idx + 1 < total {
+                                        next_idx = Some(current_idx + 1);
+                                    } else if primary > 0.0 && current_idx > 0 {
+                                        next_idx = Some(current_idx - 1);
+                                    }
+                                    if let Some(lb) = app.lightbox_image.as_mut() {
+                                        lb.last_scroll_at = now;
+                                    }
+                                }
                             }
-                        });
+                        }
+
+                        // Dark recessed stage canvas
+                        ui.painter().rect_filled(
+                            stage_r,
+                            CornerRadius::same(12),
+                            Color32::from_rgb(0x07, 0x0c, 0x10),
+                        );
+
+                        // Inner media rect (leaves breathing room for floating Prev/Next arrows)
+                        let arrow_pad = if total > 1 { 54.0 } else { 12.0 };
+                        let media_box = stage_r.shrink2(vec2(arrow_pad, 12.0));
+
+                        if let Some(t) = main_tex {
+                            let ts = t.size_vec2();
+                            let scale = (media_box.width() / ts.x.max(1.0))
+                                .min(media_box.height() / ts.y.max(1.0))
+                                .min(1.0);
+                            let disp_size = ts * scale;
+                            let img_r = egui::Rect::from_center_size(media_box.center(), disp_size);
+                            ui.painter().image(
+                                t.id(),
+                                img_r,
+                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else if !current.is_video {
+                            ui.painter().text(
+                                media_box.center(),
+                                Align2::CENTER_CENTER,
+                                "Loading full-resolution image…",
+                                FontId::proportional(13.5),
+                                palette.secondary,
+                            );
+                        }
+
+                        // Center Play button overlay for Videos
+                        if current.is_video {
+                            let play_btn_r = egui::Rect::from_center_size(
+                                media_box.center(),
+                                vec2(68.0, 68.0),
+                            );
+                            let play_resp = ui.interact(
+                                play_btn_r,
+                                ui.scope_id().with(("lb-play-vid", current.msg_id)),
+                                Sense::click(),
+                            );
+                            let hovered = play_resp.hovered();
+                            if hovered {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().circle_filled(
+                                play_btn_r.center(),
+                                32.0,
+                                if hovered {
+                                    palette.accent
+                                } else {
+                                    Color32::from_rgba_unmultiplied(6, 11, 14, 210)
+                                },
+                            );
+                            ui.painter().circle_stroke(
+                                play_btn_r.center(),
+                                32.0,
+                                Stroke::new(2.0, palette.accent),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    play_btn_r.center() + vec2(2.0, 0.0),
+                                    vec2(28.0, 28.0),
+                                ),
+                                Icon::Play,
+                                Color32::WHITE,
+                            );
+                            let sub_txt = if is_video_downloading {
+                                "Downloading video…"
+                            } else if is_video_ready {
+                                "Click to play video"
+                            } else {
+                                "Click to download & play video"
+                            };
+                            let pill_g = ui.painter().layout_no_wrap(
+                                sub_txt.to_owned(),
+                                FontId::proportional(11.5),
+                                palette.text,
+                            );
+                            let pill_r = egui::Rect::from_center_size(
+                                play_btn_r.center() + vec2(0.0, 50.0),
+                                vec2(pill_g.size().x + 20.0, 24.0),
+                            );
+                            ui.painter().rect_filled(
+                                pill_r,
+                                CornerRadius::same(12),
+                                Color32::from_rgba_unmultiplied(6, 11, 14, 205),
+                            );
+                            ui.painter().galley(
+                                pos2(
+                                    pill_r.center().x - pill_g.size().x * 0.5,
+                                    pill_r.center().y - pill_g.size().y * 0.5,
+                                ),
+                                pill_g,
+                                palette.text,
+                            );
+                            if play_resp.clicked() && !is_video_downloading {
+                                play_video = true;
+                            }
+                        }
+
+                        // Floating Left / Right navigation buttons
+                        if total > 1 {
+                            let prev_enabled = current_idx > 0;
+                            let next_enabled = current_idx + 1 < total;
+
+                            let left_r = egui::Rect::from_center_size(
+                                pos2(stage_r.left() + 28.0, stage_r.center().y),
+                                vec2(38.0, 38.0),
+                            );
+                            let left_resp = ui.interact(
+                                left_r,
+                                ui.scope_id().with("lb-nav-prev"),
+                                Sense::click(),
+                            );
+                            if prev_enabled && left_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().circle_filled(
+                                left_r.center(),
+                                19.0,
+                                if !prev_enabled {
+                                    Color32::from_rgba_unmultiplied(15, 22, 27, 110)
+                                } else if left_resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    Color32::from_rgba_unmultiplied(18, 28, 35, 220)
+                                },
+                            );
+                            ui.painter().circle_stroke(
+                                left_r.center(),
+                                19.0,
+                                Stroke::new(
+                                    1.0,
+                                    if prev_enabled {
+                                        palette.outline_strong
+                                    } else {
+                                        palette.outline
+                                    },
+                                ),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(left_r.center(), vec2(18.0, 18.0)),
+                                Icon::ArrowLeft,
+                                if !prev_enabled {
+                                    palette.secondary.gamma_multiply(0.45)
+                                } else if left_resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            if prev_enabled
+                                && left_resp.on_hover_text("Previous (Left arrow or scroll up)").clicked()
+                            {
+                                next_idx = Some(current_idx - 1);
+                            }
+
+                            let right_r = egui::Rect::from_center_size(
+                                pos2(stage_r.right() - 28.0, stage_r.center().y),
+                                vec2(38.0, 38.0),
+                            );
+                            let right_resp = ui.interact(
+                                right_r,
+                                ui.scope_id().with("lb-nav-next"),
+                                Sense::click(),
+                            );
+                            if next_enabled && right_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().circle_filled(
+                                right_r.center(),
+                                19.0,
+                                if !next_enabled {
+                                    Color32::from_rgba_unmultiplied(15, 22, 27, 110)
+                                } else if right_resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    Color32::from_rgba_unmultiplied(18, 28, 35, 220)
+                                },
+                            );
+                            ui.painter().circle_stroke(
+                                right_r.center(),
+                                19.0,
+                                Stroke::new(
+                                    1.0,
+                                    if next_enabled {
+                                        palette.outline_strong
+                                    } else {
+                                        palette.outline
+                                    },
+                                ),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(right_r.center(), vec2(18.0, 18.0)),
+                                Icon::ArrowRight,
+                                if !next_enabled {
+                                    palette.secondary.gamma_multiply(0.45)
+                                } else if right_resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            if next_enabled
+                                && right_resp.on_hover_text("Next (Right arrow or scroll down)").clicked()
+                            {
+                                next_idx = Some(current_idx + 1);
+                            }
+                        }
+
+                        // Bottom horizontal scrollable thumbnail filmstrip
+                        if total > 1 {
+                            ui.add_space(8.0);
+                            ScrollArea::horizontal()
+                                .id_salt(("lb-filmstrip", lb_snapshot.chat_id))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (i, it) in items.iter().enumerate() {
+                                            let is_active = i == current_idx;
+                                            let (tr, resp) = ui.allocate_exact_size(
+                                                vec2(58.0, 58.0),
+                                                Sense::click(),
+                                            );
+                                            if resp.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            ui.painter().rect_filled(
+                                                tr,
+                                                CornerRadius::same(8),
+                                                Color32::from_rgb(0x13, 0x1e, 0x24),
+                                            );
+                                            if let Some(tex) = strip_textures[i].as_ref() {
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    tr.shrink(2.0),
+                                                    egui::Rect::from_min_max(
+                                                        pos2(0.0, 0.0),
+                                                        pos2(1.0, 1.0),
+                                                    ),
+                                                    if is_active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 190,
+                                                        )
+                                                    },
+                                                );
+                                            }
+                                            if it.is_video {
+                                                ui.painter().circle_filled(
+                                                    tr.center(),
+                                                    11.0,
+                                                    Color32::from_rgba_unmultiplied(6, 11, 14, 195),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    egui::Rect::from_center_size(
+                                                        tr.center() + vec2(1.0, 0.0),
+                                                        vec2(11.0, 11.0),
+                                                    ),
+                                                    Icon::Play,
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            let border_stroke = if is_active {
+                                                Stroke::new(2.0, palette.accent)
+                                            } else if resp.hovered() {
+                                                Stroke::new(1.2, palette.outline_strong)
+                                            } else {
+                                                Stroke::new(1.0, palette.outline)
+                                            };
+                                            ui.painter().rect_stroke(
+                                                tr,
+                                                CornerRadius::same(8),
+                                                border_stroke,
+                                                StrokeKind::Inside,
+                                            );
+                                            if is_active && need_center_strip {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
+                                                did_center_strip = true;
+                                            }
+                                            if resp.on_hover_text(&it.caption).clicked() {
+                                                next_idx = Some(i);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
                     });
             });
         });
 
+    if did_center_strip {
+        if let Some(lb) = app.lightbox_image.as_mut() {
+            lb.centered_msg_id = Some(current.msg_id);
+        }
+    }
+
+    if let Some(target_i) = next_idx {
+        if let Some(target) = items.get(target_i) {
+            if let Some(lb) = app.lightbox_image.as_mut() {
+                lb.msg_id = target.msg_id;
+            }
+        }
+    }
+
+    if play_video {
+        if is_video_ready {
+            crate::desktop_services::open_local_file(std::path::Path::new(&current.path));
+        } else if let (Some(wid), Some(spec)) = (current.wa_id.clone(), current.spec.clone()) {
+            app.pending_open_video_wa_id = Some(wid.clone());
+            app.push_toast(
+                "Downloading Video",
+                "Fetching video from WhatsApp…".to_owned(),
+                "Media",
+            );
+            app.request_media_download(
+                lb_snapshot.account_id,
+                chat_jid.clone(),
+                wid,
+                spec,
+                false,
+                false,
+            );
+        } else if !current.path.is_empty() {
+            crate::desktop_services::open_local_file(std::path::Path::new(&current.path));
+        }
+    }
+
+    if open_externally && !current.path.is_empty() {
+        crate::desktop_services::open_local_file(std::path::Path::new(&current.path));
+    }
+
     if save_copy {
-        if let Ok(bytes) = std::fs::read(&path) {
-            let fname = std::path::Path::new(&path)
+        let needs_remote_download = (current.path.is_empty()
+            || current.path.contains("_thumb_")
+            || (current.is_video && !is_video_ready))
+            && current.wa_id.is_some()
+            && current.spec.is_some();
+        if needs_remote_download {
+            if let (Some(wid), Some(spec)) = (current.wa_id.clone(), current.spec.clone()) {
+                app.push_toast(
+                    "Saving Media",
+                    "Downloading full media to Downloads…".to_owned(),
+                    "Downloads",
+                );
+                app.request_media_download(
+                    lb_snapshot.account_id,
+                    chat_jid,
+                    wid,
+                    spec,
+                    true,
+                    false,
+                );
+            }
+        } else if let Ok(bytes) = std::fs::read(&current.path) {
+            let default_name = if current.is_video {
+                "obsidian_video.mp4"
+            } else {
+                "obsidian_photo.jpg"
+            };
+            let fname = std::path::Path::new(&current.path)
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("obsidian_photo.jpg")
+                .unwrap_or(default_name)
                 .to_owned();
             let raw_dir = app.settings.download_folder.trim();
             let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
@@ -1909,6 +2494,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
             }
         }
     }
+
     if close_now {
         app.lightbox_image = None;
     }

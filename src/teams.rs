@@ -371,9 +371,9 @@ impl TeamsManager {
             let mut web_ctx = wry::WebContext::new(Some(profile_dir));
             let nav_tx = self.pending_nav_tx.clone();
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
-                .with_url(&url)
                 .with_bounds(wry_rect)
                 .with_visible(true)
+                .with_autoplay(true)
                 .with_clipboard(true)
                 .with_background_color((6, 11, 14, 255))
                 .with_initialization_script(DARK_INIT_JS)
@@ -383,6 +383,11 @@ impl TeamsManager {
                     }
                     wry::NewWindowResponse::Deny
                 });
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                builder = builder.with_url(&url);
+            }
 
             #[cfg(target_os = "linux")]
             {
@@ -396,6 +401,34 @@ impl TeamsManager {
 
             match builder.build_as_child(frame) {
                 Ok(webview) => {
+                    // Enable WebRTC, MediaStream, MediaCapabilities, WebAudio/WebGL, and
+                    // mic/camera/device-info/notification permissions on Linux WebKitGTK BEFORE
+                    // navigating so Microsoft Teams calling initializes cleanly.
+                    #[cfg(target_os = "linux")]
+                    {
+                        use webkit2gtk::{PermissionRequestExt, SettingsExt, WebViewExt};
+                        use wry::WebViewExtUnix;
+
+                        let wk = webview.webview();
+                        if let Some(settings) = wk.settings() {
+                            settings.set_enable_webrtc(true);
+                            settings.set_enable_media_stream(true);
+                            settings.set_enable_media_capabilities(true);
+                            settings.set_enable_media(true);
+                            settings.set_enable_mediasource(true);
+                            settings.set_enable_encrypted_media(true);
+                            settings.set_enable_webaudio(true);
+                            settings.set_enable_webgl(true);
+                            settings.set_media_playback_allows_inline(true);
+                            settings.set_media_playback_requires_user_gesture(false);
+                        }
+                        wk.connect_permission_request(|_, req| {
+                            req.allow();
+                            true
+                        });
+                        let _ = webview.load_url(&url);
+                    }
+
                     self.last_error.remove(&account_id);
                     self.saved_cache.borrow_mut().remove(&account_id);
                     self.embedded.insert(

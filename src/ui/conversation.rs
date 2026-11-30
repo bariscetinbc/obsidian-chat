@@ -228,14 +228,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             app.fetch_active_contact_details();
                             ui.close();
                         }
-                        if chat_meta.is_group
-                            && ui.button("Sync Older Messages & Names").clicked()
-                        {
+                        if ui.button("Sync Missed & Older Messages").clicked() {
                             app.fetch_active_contact_details();
                             app.request_group_history_repair(app.active_account_id, chat_id, true);
                             app.push_toast(
-                                "Syncing Group History",
-                                "Requesting older messages & sender names from your phone…",
+                                "Syncing Chat History",
+                                "Requesting missed and older messages from your phone…",
                                 "WhatsApp",
                             );
                             ui.close();
@@ -757,7 +755,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             let search_q = app.conv_search_query.trim().to_lowercase();
             let mut action_download: Option<(Option<String>, Option<crate::model::MediaDownloadSpec>, Option<String>, String, u64)> = None;
-            let mut action_open_lightbox: Option<(String, String, Option<String>, Option<crate::model::MediaDownloadSpec>)> = None;
+            let mut action_open_lightbox: Option<u64> = None;
             let mut action_reply: Option<QuotedReply> = None;
             let mut action_react: Option<(u64, String)> = None;
             let mut action_star: Option<u64> = None;
@@ -945,24 +943,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.record_download(&fname, bytes);
                 }
             }
-            if let Some((path, caption, wa_id_opt, spec_opt)) = action_open_lightbox {
-                if !path.is_empty() {
-                    app.lightbox_image = Some((path.clone(), caption));
-                }
-                if (path.is_empty() || path.contains("_thumb_"))
-                    && wa_id_opt.is_some()
-                    && spec_opt.is_some()
-                {
-                    let chat_jid = chat_meta.wa_jid.clone().unwrap_or_default();
-                    app.request_media_download(
-                        app.active_account_id,
-                        chat_jid,
-                        wa_id_opt.unwrap(),
-                        spec_opt.unwrap(),
-                        false,
-                        false,
-                    );
-                }
+            if let Some(mid) = action_open_lightbox {
+                app.open_media_lightbox(chat_id, mid);
             }
             if let Some(rep) = action_reply {
                 app.replying_to = Some(rep);
@@ -1030,7 +1012,7 @@ fn render_message_row(
     voice_progress: f32,
     voice_speed: f32,
     action_download: &mut Option<(Option<String>, Option<crate::model::MediaDownloadSpec>, Option<String>, String, u64)>,
-    action_open_lightbox: &mut Option<(String, String, Option<String>, Option<crate::model::MediaDownloadSpec>)>,
+    action_open_lightbox: &mut Option<u64>,
     action_reply: &mut Option<QuotedReply>,
     action_react: &mut Option<(u64, String)>,
     action_star: &mut Option<u64>,
@@ -1085,12 +1067,13 @@ fn render_message_row(
         && !(is_group && !msg.outgoing);
 
     ui.with_layout(egui::Layout::top_down(outer_align), |ui| {
-        // Optional Inline Photo / Sticker / Video Preview Card (click to zoom in Lightbox!)
-        if msg.media_caption.is_some() || media_tex.is_some() {
+        // Optional Inline Photo / Sticker / Video Preview Card (click to open scrollable gallery!)
+        if crate::app::is_gallery_media(msg) || media_tex.is_some() {
+            let is_video = crate::app::is_message_video(msg);
             let cap_label = msg
                 .media_caption
                 .clone()
-                .unwrap_or_else(|| "Photo".to_owned());
+                .unwrap_or_else(|| if is_video { "Video" } else { "Photo" }.to_owned());
             Frame::new()
                 .fill(Color32::from_rgb(0x18, 0x24, 0x2b))
                 .stroke(Stroke::new(1.0, palette.bubble_in_border))
@@ -1113,6 +1096,28 @@ fn render_message_row(
                             egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                        if is_video {
+                            let badge_r = 22.0;
+                            ui.painter().circle_filled(
+                                mr.center(),
+                                badge_r,
+                                Color32::from_rgba_unmultiplied(6, 11, 14, 190),
+                            );
+                            ui.painter().circle_stroke(
+                                mr.center(),
+                                badge_r,
+                                Stroke::new(1.5, palette.accent),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    mr.center() + vec2(1.5, 0.0),
+                                    vec2(20.0, 20.0),
+                                ),
+                                Icon::Play,
+                                palette.text,
+                            );
+                        }
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_stroke(
@@ -1139,13 +1144,13 @@ fn render_message_row(
                             FontId::proportional(9.5),
                             palette.text,
                         );
-                        if resp.on_hover_text("Click to zoom photo").clicked() {
-                            *action_open_lightbox = Some((
-                                msg.media_path.clone().unwrap_or_default(),
-                                cap_label,
-                                msg.wa_id.clone(),
-                                msg.media_spec.clone(),
-                            ));
+                        let tip = if is_video {
+                            "Click to view video in gallery"
+                        } else {
+                            "Click to view photo in gallery"
+                        };
+                        if resp.on_hover_text(tip).clicked() {
+                            *action_open_lightbox = Some(msg.id);
                         }
                     } else {
                         let (mr, resp) = ui.allocate_exact_size(vec2(236.0, 96.0), Sense::click());
@@ -1154,31 +1159,67 @@ fn render_message_row(
                             CornerRadius::same(6),
                             Color32::from_rgb(0x1c, 0x2a, 0x33),
                         );
-                        ui.painter().text(
-                            mr.center() - vec2(0.0, 8.0),
-                            egui::Align2::CENTER_CENTER,
-                            &cap_label,
-                            FontId::proportional(12.5),
-                            palette.text,
-                        );
-                        ui.painter().text(
-                            mr.center() + vec2(0.0, 12.0),
-                            egui::Align2::CENTER_CENTER,
-                            if msg.media_spec.is_some() {
-                                "Click to download preview"
-                            } else {
-                                "Media"
-                            },
-                            FontId::proportional(10.5),
-                            palette.accent,
-                        );
-                        if resp.clicked() && msg.media_spec.is_some() {
-                            *action_open_lightbox = Some((
-                                msg.media_path.clone().unwrap_or_default(),
-                                cap_label,
-                                msg.wa_id.clone(),
-                                msg.media_spec.clone(),
-                            ));
+                        if is_video {
+                            let icon_center = mr.center() - vec2(0.0, 14.0);
+                            ui.painter().circle_filled(
+                                icon_center,
+                                16.0,
+                                Color32::from_rgba_unmultiplied(0, 168, 132, 48),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    icon_center + vec2(1.0, 0.0),
+                                    vec2(16.0, 16.0),
+                                ),
+                                Icon::Play,
+                                palette.accent,
+                            );
+                            ui.painter().text(
+                                mr.center() + vec2(0.0, 12.0),
+                                egui::Align2::CENTER_CENTER,
+                                &cap_label,
+                                FontId::proportional(12.0),
+                                palette.text,
+                            );
+                            ui.painter().text(
+                                mr.center() + vec2(0.0, 28.0),
+                                egui::Align2::CENTER_CENTER,
+                                "Click to open video in gallery",
+                                FontId::proportional(10.0),
+                                palette.accent,
+                            );
+                        } else {
+                            ui.painter().text(
+                                mr.center() - vec2(0.0, 8.0),
+                                egui::Align2::CENTER_CENTER,
+                                &cap_label,
+                                FontId::proportional(12.5),
+                                palette.text,
+                            );
+                            ui.painter().text(
+                                mr.center() + vec2(0.0, 12.0),
+                                egui::Align2::CENTER_CENTER,
+                                if msg.media_spec.is_some() {
+                                    "Click to download preview"
+                                } else {
+                                    "Click to view in gallery"
+                                },
+                                FontId::proportional(10.5),
+                                palette.accent,
+                            );
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_stroke(
+                                mr,
+                                CornerRadius::same(6),
+                                Stroke::new(1.5, palette.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() {
+                            *action_open_lightbox = Some(msg.id);
                         }
                     }
                 });

@@ -1,8 +1,11 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use chrono::{Local, TimeZone};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
@@ -13,6 +16,8 @@ use whatsapp_rust::prelude::{
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::wacore::net::HttpRequest;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::time::from_secs_or_now;
+use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::{
     AppStateResyncMode, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
@@ -68,7 +73,7 @@ impl LiveLinkStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveMessageData {
     pub wa_id: String,
     pub sender: String,
@@ -84,8 +89,129 @@ pub struct LiveMessageData {
     pub media_spec: Option<MediaDownloadSpec>,
     pub attachment: Option<DocAttachment>,
     pub voice_note: Option<VoiceNote>,
+    #[serde(default)]
     pub delivered_by: Vec<String>,
+    #[serde(default)]
     pub read_by: Vec<String>,
+}
+
+/// Durable background journal entry written immediately when `whatsapp-rust`
+/// decrypts an inbound message/edit/revoke so no message is ever lost if the UI
+/// is minimized, idle, or exits before `state.json` finishes flushing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum JournalEvent {
+    InboundMessage {
+        account_id: u64,
+        chat_jid: String,
+        alt_jid: Option<String>,
+        chat_name: String,
+        is_group: bool,
+        msg: LiveMessageData,
+    },
+    MessageEdited {
+        account_id: u64,
+        chat_jid: String,
+        alt_jid: Option<String>,
+        target_wa_id: String,
+        new_body: String,
+    },
+    MessageRevoked {
+        account_id: u64,
+        chat_jid: String,
+        alt_jid: Option<String>,
+        target_wa_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JournalRecord {
+    seq: u64,
+    event: JournalEvent,
+}
+
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn live_journal_path() -> PathBuf {
+    crate::model::app_data_dir().join("live_journal.jsonl")
+}
+
+pub fn live_journal_seq() -> u64 {
+    JOURNAL_SEQ.load(Ordering::SeqCst)
+}
+
+fn append_live_journal(event: JournalEvent) {
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let rec = JournalRecord { seq, event };
+    let Ok(line) = serde_json::to_string(&rec) else {
+        return;
+    };
+    let path = live_journal_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
+pub fn load_live_journal() -> Vec<JournalEvent> {
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = live_journal_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut max_seq = JOURNAL_SEQ.load(Ordering::SeqCst);
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<JournalRecord>(trimmed) {
+            if rec.seq > max_seq {
+                max_seq = rec.seq;
+            }
+            out.push(rec.event);
+        }
+    }
+    JOURNAL_SEQ.store(max_seq, Ordering::SeqCst);
+    out
+}
+
+pub fn prune_live_journal_up_to(saved_seq: u64) {
+    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = live_journal_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<JournalRecord>(trimmed) {
+            if rec.seq > saved_seq {
+                kept.push(trimmed.to_owned());
+            }
+        }
+    }
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let tmp = path.with_extension("jsonl.tmp");
+        let body = format!("{}\n", kept.join("\n"));
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +433,12 @@ pub enum LiveCommand {
         anchor_from_me: bool,
         anchor_timestamp_ms: i64,
         count: i32,
+    },
+    RecoverMissedMessages {
+        account_id: u64,
+        db_path: PathBuf,
+        known_wa_ids: HashSet<String>,
+        filter_chat_jids: Option<HashSet<String>>,
     },
     Disconnect {
         account_id: u64,
@@ -1420,6 +1552,113 @@ impl LiveManager {
                                     });
                                 }
                             }
+                            LiveCommand::RecoverMissedMessages {
+                                account_id,
+                                db_path,
+                                known_wa_ids,
+                                filter_chat_jids,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let now_secs = chrono::Utc::now().timestamp();
+                                        let min_ts = now_secs.saturating_sub(72 * 3600);
+                                        let db_copy = db_path.clone();
+                                        let Ok((own_users, rows)) =
+                                            tokio::task::spawn_blocking(move || {
+                                                query_recent_msg_secrets(&db_copy, min_ts)
+                                            })
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        let mut candidates = Vec::new();
+                                        let mut seen_ids = HashSet::new();
+                                        for (chat_s, sender_s, msg_id, msg_ts) in rows {
+                                            if msg_id.is_empty()
+                                                || known_wa_ids.contains(&msg_id)
+                                                || !seen_ids.insert(msg_id.clone())
+                                            {
+                                                continue;
+                                            }
+                                            if chat_s == "status@broadcast"
+                                                || chat_s.ends_with("@newsletter")
+                                            {
+                                                continue;
+                                            }
+                                            if let Some(filter) = filter_chat_jids.as_ref() {
+                                                let norm_chat = chat_s
+                                                    .parse::<Jid>()
+                                                    .map(|j| j.to_non_ad().to_string())
+                                                    .unwrap_or_else(|_| chat_s.clone());
+                                                if !filter.contains(&norm_chat)
+                                                    && !filter.contains(&chat_s)
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            candidates.push((chat_s, sender_s, msg_id, msg_ts));
+                                            if candidates.len() >= 30 {
+                                                break;
+                                            }
+                                        }
+                                        if candidates.is_empty() {
+                                            return;
+                                        }
+                                        let mut requested = 0usize;
+                                        for (chat_s, sender_s, msg_id, msg_ts) in candidates {
+                                            let Ok(chat_jid) = chat_s.parse::<Jid>() else {
+                                                continue;
+                                            };
+                                            let Ok(sender_jid) = sender_s.parse::<Jid>() else {
+                                                continue;
+                                            };
+                                            let chat_non_ad = chat_jid.to_non_ad();
+                                            let sender_non_ad = sender_jid.to_non_ad();
+                                            let is_group = chat_s.ends_with("@g.us");
+                                            let is_from_me = own_users
+                                                .iter()
+                                                .any(|u| !u.is_empty() && u == &sender_non_ad.user);
+                                            let mut info = MessageInfo::default();
+                                            info.id = msg_id.into();
+                                            info.timestamp = from_secs_or_now(msg_ts);
+                                            info.source = MessageSource {
+                                                chat: chat_non_ad,
+                                                sender: sender_non_ad,
+                                                is_from_me,
+                                                is_group,
+                                                ..Default::default()
+                                            };
+                                            let info_arc = Arc::new(info);
+                                            if client
+                                                .send_pdo_placeholder_resend_request(&info_arc)
+                                                .await
+                                                .is_ok()
+                                            {
+                                                requested += 1;
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                120,
+                                            ))
+                                            .await;
+                                        }
+                                        if requested > 0 {
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "INFO",
+                                                    message: format!(
+                                                        "Requested recovery of {requested} missed message(s) from primary phone."
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                             LiveCommand::Disconnect { account_id } => {
                                 sessions.remove(&account_id);
                                 emit(
@@ -2007,6 +2246,13 @@ impl EventHandler for BridgeEventHandler {
                                 Some(wa::message::protocol_message::Type::MESSAGE_EDIT) => {
                                     if let Some(edited) = proto.edited_message.as_option() {
                                         if let Some(new_body) = describe_wa_message(edited) {
+                                            append_live_journal(JournalEvent::MessageEdited {
+                                                account_id: self.account_id,
+                                                chat_jid: chat_jid.clone(),
+                                                alt_jid: alt_jid.clone(),
+                                                target_wa_id: target_id.clone(),
+                                                new_body: new_body.clone(),
+                                            });
                                             emit(
                                                 &self.evt_tx,
                                                 &self.waker,
@@ -2023,6 +2269,12 @@ impl EventHandler for BridgeEventHandler {
                                     }
                                 }
                                 Some(wa::message::protocol_message::Type::REVOKE) => {
+                                    append_live_journal(JournalEvent::MessageRevoked {
+                                        account_id: self.account_id,
+                                        chat_jid: chat_jid.clone(),
+                                        alt_jid: alt_jid.clone(),
+                                        target_wa_id: target_id.clone(),
+                                    });
                                     emit(
                                         &self.evt_tx,
                                         &self.waker,
@@ -2080,6 +2332,36 @@ impl EventHandler for BridgeEventHandler {
                         .as_ref()
                         .map(|j| j.to_non_ad().to_string())
                         .filter(|s| s != &sender_jid_str);
+                    let live_msg = LiveMessageData {
+                        wa_id,
+                        sender,
+                        sender_jid: (!outgoing).then_some(sender_jid_str),
+                        sender_alt_jid: (!outgoing).then_some(sender_alt_str).flatten(),
+                        outgoing,
+                        timestamp_secs: ts,
+                        time_label,
+                        body: extracted.body_override.unwrap_or(body),
+                        status: if outgoing {
+                            DeliveryStatus::Sent
+                        } else {
+                            DeliveryStatus::Delivered
+                        },
+                        media_caption: extracted.media_caption,
+                        media_path: extracted.media_path,
+                        media_spec: extracted.media_spec,
+                        attachment: extracted.attachment,
+                        voice_note: extracted.voice_note,
+                        delivered_by: Vec::new(),
+                        read_by: Vec::new(),
+                    };
+                    append_live_journal(JournalEvent::InboundMessage {
+                        account_id: self.account_id,
+                        chat_jid: chat_jid.clone(),
+                        alt_jid: alt_jid.clone(),
+                        chat_name: chat_name.clone(),
+                        is_group,
+                        msg: live_msg.clone(),
+                    });
                     emit(
                         &self.evt_tx,
                         &self.waker,
@@ -2089,31 +2371,24 @@ impl EventHandler for BridgeEventHandler {
                             alt_jid,
                             chat_name,
                             is_group,
-                            msg: LiveMessageData {
-                                wa_id,
-                                sender,
-                                sender_jid: (!outgoing).then_some(sender_jid_str),
-                                sender_alt_jid: (!outgoing).then_some(sender_alt_str).flatten(),
-                                outgoing,
-                                timestamp_secs: ts,
-                                time_label,
-                                body: extracted.body_override.unwrap_or(body),
-                                status: if outgoing {
-                                    DeliveryStatus::Sent
-                                } else {
-                                    DeliveryStatus::Delivered
-                                },
-                                media_caption: extracted.media_caption,
-                                media_path: extracted.media_path,
-                                media_spec: extracted.media_spec,
-                                attachment: extracted.attachment,
-                                voice_note: extracted.voice_note,
-                                delivered_by: Vec::new(),
-                                read_by: Vec::new(),
-                            },
+                            msg: live_msg,
                         },
                     );
                 }
+            }
+            Event::UndecryptableMessage(u) => {
+                emit(
+                    &self.evt_tx,
+                    &self.waker,
+                    LiveEvent::Log {
+                        level: "WARN",
+                        message: format!(
+                            "Waiting for primary phone to resend undecryptable message {} in {}.",
+                            u.info.id,
+                            u.info.source.chat.to_non_ad()
+                        ),
+                    },
+                );
             }
             Event::ChatPresence(cp) => {
                 let chat_jid = cp.source.chat.to_non_ad().to_string();
@@ -2354,11 +2629,177 @@ fn describe_wa_message(msg: &wa::Message) -> Option<String> {
     if base.ptv_message.as_option().is_some() {
         return Some("Video note".to_owned());
     }
-    if let Some(poll) = base.poll_creation_message.as_option() {
+    if let Some(poll) = base
+        .poll_creation_message
+        .as_option()
+        .or_else(|| base.poll_creation_message_v2.as_option())
+        .or_else(|| base.poll_creation_message_v3.as_option())
+    {
         let q = poll.name.as_deref().unwrap_or("Poll");
         return Some(format!("Poll: {q}"));
     }
+    if let Some(ev) = base.event_message.as_option() {
+        let name = ev.name.as_deref().unwrap_or("Event");
+        return Some(format!("Event: {name}"));
+    }
+    if base.album_message.as_option().is_some() {
+        return Some("Media album".to_owned());
+    }
+    if let Some(inv) = base.group_invite_message.as_option() {
+        let gname = inv.group_name.as_deref().unwrap_or("Group");
+        return Some(format!("Group invite: {gname}"));
+    }
+    if let Some(inter) = base.interactive_message.as_option() {
+        let txt = inter
+            .body
+            .as_option()
+            .and_then(|b| b.text.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Interactive message");
+        return Some(txt.to_owned());
+    }
+    if let Some(btn) = base.buttons_message.as_option() {
+        let txt = btn
+            .content_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Message");
+        return Some(txt.to_owned());
+    }
+    if let Some(lst) = base.list_message.as_option() {
+        let txt = lst
+            .description
+            .as_deref()
+            .or(lst.title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("List message");
+        return Some(txt.to_owned());
+    }
+    if base.template_message.as_option().is_some() {
+        return Some("Template message".to_owned());
+    }
+    if base.order_message.as_option().is_some() {
+        return Some("Order".to_owned());
+    }
+    if base.product_message.as_option().is_some() {
+        return Some("Product shared".to_owned());
+    }
     None
+}
+
+/// Read-only query of `whatsapp-rust`'s SQLite session store to retrieve our own PN/LID
+/// user identifiers and recent decrypted `(chat, sender, msg_id, message_ts)` rows so
+/// Obsidian Chat can automatically recover any missed messages via WhatsApp PDO.
+fn query_recent_msg_secrets(
+    db_path: &Path,
+    min_ts: i64,
+) -> (Vec<String>, Vec<(String, String, String, i64)>) {
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+
+    let mut own_users = Vec::new();
+    let mut rows = Vec::new();
+    let Some(path_str) = db_path.to_str() else {
+        return (own_users, rows);
+    };
+    let Ok(c_path) = CString::new(path_str) else {
+        return (own_users, rows);
+    };
+
+    unsafe {
+        let mut db: *mut libsqlite3_sys::sqlite3 = ptr::null_mut();
+        let rc = libsqlite3_sys::sqlite3_open_v2(
+            c_path.as_ptr(),
+            &mut db,
+            libsqlite3_sys::SQLITE_OPEN_READONLY,
+            ptr::null(),
+        );
+        if rc != libsqlite3_sys::SQLITE_OK || db.is_null() {
+            if !db.is_null() {
+                libsqlite3_sys::sqlite3_close(db);
+            }
+            return (own_users, rows);
+        }
+        libsqlite3_sys::sqlite3_busy_timeout(db, 1500);
+
+        let read_text = |stmt: *mut libsqlite3_sys::sqlite3_stmt, col: i32| -> Option<String> {
+            let p = libsqlite3_sys::sqlite3_column_text(stmt, col);
+            if p.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(p.cast()).to_string_lossy().into_owned())
+            }
+        };
+
+        // 1) Own PN & LID user strings
+        if let Ok(q_dev) = CString::new("SELECT pn, lid FROM device LIMIT 1") {
+            let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = ptr::null_mut();
+            if libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                q_dev.as_ptr(),
+                -1,
+                &mut stmt,
+                ptr::null_mut(),
+            ) == libsqlite3_sys::SQLITE_OK
+                && !stmt.is_null()
+            {
+                if libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW {
+                    for col in [0, 1] {
+                        if let Some(raw) = read_text(stmt, col) {
+                            let user = raw
+                                .parse::<Jid>()
+                                .map(|j| j.to_non_ad().user.to_string())
+                                .unwrap_or_else(|_| {
+                                    raw.split('@')
+                                        .next()
+                                        .unwrap_or(&raw)
+                                        .split(':')
+                                        .next()
+                                        .unwrap_or(&raw)
+                                        .to_owned()
+                                });
+                            if !user.is_empty() {
+                                own_users.push(user);
+                            }
+                        }
+                    }
+                }
+                libsqlite3_sys::sqlite3_finalize(stmt);
+            }
+        }
+
+        // 2) Recent msg_secrets rows (newest first)
+        if let Ok(q_sec) = CString::new(
+            "SELECT chat, sender, msg_id, message_ts FROM msg_secrets WHERE message_ts >= ?1 ORDER BY message_ts DESC LIMIT 250",
+        ) {
+            let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = ptr::null_mut();
+            if libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                q_sec.as_ptr(),
+                -1,
+                &mut stmt,
+                ptr::null_mut(),
+            ) == libsqlite3_sys::SQLITE_OK
+                && !stmt.is_null()
+            {
+                libsqlite3_sys::sqlite3_bind_int64(stmt, 1, min_ts);
+                while libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW {
+                    let chat = read_text(stmt, 0).unwrap_or_default();
+                    let sender = read_text(stmt, 1).unwrap_or_default();
+                    let msg_id = read_text(stmt, 2).unwrap_or_default();
+                    let ts = libsqlite3_sys::sqlite3_column_int64(stmt, 3);
+                    if !chat.is_empty() && !sender.is_empty() && !msg_id.is_empty() {
+                        rows.push((chat, sender, msg_id, ts));
+                    }
+                }
+                libsqlite3_sys::sqlite3_finalize(stmt);
+            }
+        }
+
+        libsqlite3_sys::sqlite3_close(db);
+    }
+
+    (own_users, rows)
 }
 
 pub fn friendly_jid_name(jid: &str) -> String {
