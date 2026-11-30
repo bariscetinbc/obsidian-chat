@@ -822,7 +822,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
         );
     });
 
-    settings_card(ui, palette, "Downloads", |ui| {
+    settings_card(ui, palette, "Downloads & Embedded Web Apps Proxy", |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Download folder").size(13.0).color(palette.text));
             if ui
@@ -835,6 +835,34 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 app.dirty = true;
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Web apps proxy").size(13.0).color(palette.text));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut app.settings.webview_proxy_url)
+                        .desired_width(250.0)
+                        .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
+            if ui.button("Apply & Reload").clicked() {
+                app.teams.close_all();
+                app.dirty = true;
+                app.push_toast(
+                    "Proxy Updated",
+                    "Embedded web apps will reconnect with the updated proxy setting.",
+                    "Network",
+                );
+            }
+        });
+        ui.label(
+            RichText::new("Leave blank for direct connection. Useful if your ISP resets TLS connections to sites like Discord.")
+                .size(11.0)
+                .color(palette.dim),
+        );
     });
 }
 

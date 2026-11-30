@@ -2,6 +2,21 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.1.0
+
+### What's New
+- **True In-App Embedded Web Apps (No Separate Popups)**: Microsoft Teams, Telegram, Discord, Slack, Messenger, Instagram, Google Messages, Apple Messages, and custom web apps now open directly inside the Obsidian Chat window with isolated per-account profiles, dark theme styling, and crisp vector Back, Forward, Reload, and Home controls.
+- **Real WhatsApp Edit, Delete & Reactions**: Hover over any message bubble (click the `⋯` menu button) or right-click anywhere on a bubble to **Edit**, **Delete for everyone**, **Delete for me**, **React**, **Reply**, **Copy text**, **Star**, or view **Message Info** — all synced live over the WhatsApp protocol.
+- **Expanded Linux Packaging**: Added native **`.deb`** (Debian/Ubuntu), **`.rpm`** (Fedora/openSUSE/RHEL), and **`.flatpak`** single-file bundles alongside Linux `.tar.gz`, AppImage, Windows, macOS (Apple Silicon & Intel), and Android APK.
+- **Optional Embedded Web Apps Proxy**: Added HTTP/SOCKS5 proxy support in **Settings → Privacy & Downloads** (plus automatic system proxy detection) for embedded web apps when networks reset TLS connections.
+
+### Bug Fixes & Polish
+- **Fixed Slack Browser Compatibility**: Updated the embedded web engine's browser string dynamically to match modern Chrome so Slack and Teams load cleanly without "update your browser" blocks.
+- **Fixed Account ID Collisions**: Self-heals duplicate account IDs on startup and persists ID counters past all existing accounts/chats/messages so clicking Telegram never opens another web app.
+- **Fixed Missing Toolbar & Emoji Glyphs**: Replaced missing Unicode symbols in the web app toolbar and composer quick-emoji picker with crisp vector icons and readable buttons.
+
+---
+
 ## v1.0.0
 
 ### Highlights

@@ -36,18 +36,18 @@ fn main() -> eframe::Result {
 
     let screenshot_path = parse_screenshot_arg();
 
-    // On Linux with Wayland, occluded/unfocused windows stop receiving
-    // `wl_surface::frame` callbacks and eframe 0.37 falls back to logic-only
-    // passes without painting. When X11/XWayland (`DISPLAY`) is available in
-    // `--screenshot` mode, use X11 so unfocused/covered windows keep painting
-    // all 120 frames reliably without stealing focus.
+    // On Linux, when X11 / XWayland (`DISPLAY`) is available, run via X11 + GDK_BACKEND=x11:
+    // 1. Enables native embedded in-window child WebViews (`wry::build_as_child`) for Teams,
+    //    Telegram, Discord, Slack, Messenger, Instagram, Google Messages, and custom web apps
+    //    directly inside Obsidian Chat (no external popup windows!).
+    // 2. Ensures `--screenshot` renders reliably without stealing focus.
+    // 3. Enables native window/taskbar icons and true minimize-to-tray hiding.
     #[cfg(target_os = "linux")]
-    if screenshot_path.is_some()
-        && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-    {
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
         // SAFETY: Called at startup in `main` before any other threads exist.
         unsafe {
             std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::set_var("GDK_BACKEND", "x11");
         }
     }
 

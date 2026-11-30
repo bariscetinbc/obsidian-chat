@@ -241,6 +241,29 @@ pub enum LiveCommand {
         jid: String,
         text: String,
     },
+    EditMessage {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        new_text: String,
+    },
+    RevokeMessage {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        from_me: bool,
+        sender_jid: Option<String>,
+        for_everyone: bool,
+        timestamp_secs: i64,
+    },
+    SendReaction {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        from_me: bool,
+        sender_jid: Option<String>,
+        emoji: String,
+    },
     SendMedia {
         account_id: u64,
         local_msg_id: u64,
@@ -1227,6 +1250,171 @@ impl LiveManager {
                                                         ),
                                                     },
                                                 ),
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::EditMessage {
+                                account_id,
+                                chat_jid,
+                                wa_id,
+                                new_text,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(jid) = chat_jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let mut msg = wa::Message::default();
+                                        msg.conversation = Some(new_text);
+                                        match client
+                                            .edit_message_raw(
+                                                jid,
+                                                wa_id,
+                                                msg,
+                                                whatsapp_rust::EditOptions::default(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "INFO",
+                                                    message: "Edited message synced to WhatsApp."
+                                                        .to_owned(),
+                                                },
+                                            ),
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!(
+                                                        "WhatsApp message edit failed: {err}"
+                                                    ),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::RevokeMessage {
+                                account_id,
+                                chat_jid,
+                                wa_id,
+                                from_me,
+                                sender_jid,
+                                for_everyone,
+                                timestamp_secs,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(jid) = chat_jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        if for_everyone && from_me {
+                                            match client
+                                                .revoke_message_raw(
+                                                    &jid,
+                                                    &wa_id,
+                                                    whatsapp_rust::send::RevokeType::Sender,
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "INFO",
+                                                        message:
+                                                            "Deleted message for everyone on WhatsApp."
+                                                                .to_owned(),
+                                                    },
+                                                ),
+                                                Err(err) => emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "WARN",
+                                                        message: format!(
+                                                            "WhatsApp delete-for-everyone failed: {err}"
+                                                        ),
+                                                    },
+                                                ),
+                                            }
+                                        } else if let Ok(mid) = whatsapp_rust::MessageId::new(wa_id) {
+                                            let sender_parsed = sender_jid
+                                                .as_deref()
+                                                .and_then(|s| s.parse::<Jid>().ok());
+                                            if let Ok(mref) = whatsapp_rust::MessageRef::new(
+                                                &jid,
+                                                mid,
+                                                sender_parsed.as_ref(),
+                                                from_me,
+                                            ) {
+                                                let _ = client
+                                                    .chat_actions()
+                                                    .delete_message_for_me(
+                                                        &mref,
+                                                        true,
+                                                        (timestamp_secs > 0)
+                                                            .then_some(timestamp_secs),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SendReaction {
+                                account_id,
+                                chat_jid,
+                                wa_id,
+                                from_me,
+                                sender_jid,
+                                emoji,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(jid) = chat_jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let Ok(mid) = whatsapp_rust::MessageId::new(wa_id) else {
+                                            return;
+                                        };
+                                        let sender_parsed = sender_jid
+                                            .as_deref()
+                                            .and_then(|s| s.parse::<Jid>().ok());
+                                        if let Ok(mref) = whatsapp_rust::MessageRef::new(
+                                            &jid,
+                                            mid,
+                                            sender_parsed.as_ref(),
+                                            from_me,
+                                        ) {
+                                            if let Err(err) =
+                                                client.send_reaction(&mref, &emoji).await
+                                            {
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::Log {
+                                                        level: "WARN",
+                                                        message: format!(
+                                                            "WhatsApp reaction failed: {err}"
+                                                        ),
+                                                    },
+                                                );
                                             }
                                         }
                                     });

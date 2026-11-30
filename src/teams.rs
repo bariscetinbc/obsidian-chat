@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::model::default_teams_url;
@@ -17,9 +16,9 @@ pub enum TeamsStatus {
 impl TeamsStatus {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::NotSignedIn => "Not signed in",
+            Self::NotSignedIn => "Ready",
             Self::SignedInSaved => "Session saved",
-            Self::Running { .. } => "Running",
+            Self::Running { .. } => "In-App",
             Self::Error(_) => "Error",
         }
     }
@@ -35,7 +34,7 @@ impl TeamsStatus {
 
 pub fn teams_profile_dir(account_id: u64) -> PathBuf {
     crate::model::app_data_dir()
-        .join("teams_profiles")
+        .join("webview_profiles")
         .join(format!("account_{account_id}"))
 }
 
@@ -44,14 +43,9 @@ pub fn has_saved_teams_session(account_id: u64) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let candidates = [
-        dir.join("Default").join("Cookies"),
-        dir.join("Default").join("Network").join("Cookies"),
-        dir.join("Default").join("Local Storage"),
-        dir.join("Default").join("IndexedDB"),
-        dir.join("Local State"),
-    ];
-    candidates.iter().any(|p| p.exists())
+    std::fs::read_dir(&dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some())
 }
 
 pub fn normalize_teams_url(raw: &str) -> String {
@@ -66,121 +60,177 @@ pub fn normalize_teams_url(raw: &str) -> String {
     }
 }
 
-pub fn detect_webapp_browser() -> Option<(&'static str, PathBuf)> {
+#[cfg(target_os = "linux")]
+fn linux_modern_user_agent() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        // Match the PC's installed Chrome major version when available (fallback 158)
+        // so strict sites like Slack and Teams never show an outdated-browser block.
+        let mut major = 158u32;
+        for bin in [
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "microsoft-edge-stable",
+            "brave-browser",
+        ] {
+            if let Ok(out) = std::process::Command::new(bin).arg("--version").output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    for tok in s.split_whitespace() {
+                        if let Some(first) = tok.split('.').next() {
+                            if let Ok(v) = first.parse::<u32>() {
+                                if v >= 140 {
+                                    major = v;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+const DARK_INIT_JS: &str = r#"
+(function() {
+  try {
+    document.documentElement.style.colorScheme = 'dark';
+    var style = document.createElement('style');
+    style.textContent = '::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-track { background: #060b0e; } ::-webkit-scrollbar-thumb { background: #1e2d37; border-radius: 4px; }';
+    (document.head || document.documentElement).appendChild(style);
+  } catch (_) {}
+})();
+"#;
+
+#[cfg(not(any(target_os = "android", target_os = "macos")))]
+fn parse_proxy_config(raw_setting: &str) -> Option<wry::ProxyConfig> {
+    let raw = raw_setting.trim();
+    let candidate = if !raw.is_empty() {
+        raw.to_owned()
+    } else {
+        std::env::var("ALL_PROXY")
+            .or_else(|_| std::env::var("HTTPS_PROXY"))
+            .or_else(|_| std::env::var("https_proxy"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())?
+    };
+    let lower = candidate.to_ascii_lowercase();
+    let (is_socks5, rest) = if let Some(r) = lower.strip_prefix("socks5://") {
+        (true, &candidate[candidate.len() - r.len()..])
+    } else if let Some(r) = lower.strip_prefix("socks5h://") {
+        (true, &candidate[candidate.len() - r.len()..])
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (false, &candidate[candidate.len() - r.len()..])
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        (false, &candidate[candidate.len() - r.len()..])
+    } else {
+        (false, candidate.as_str())
+    };
+    let host_port = rest.split('/').next()?.trim();
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    let (host, port) = host_port.rsplit_once(':')?;
+    if host.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let endpoint = wry::ProxyEndpoint {
+        host: host.trim_matches(['[', ']']).to_owned(),
+        port: port.to_owned(),
+    };
+    Some(if is_socks5 {
+        wry::ProxyConfig::Socks5(endpoint)
+    } else {
+        wry::ProxyConfig::Http(endpoint)
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+struct EmbeddedSlot {
+    webview: wry::WebView,
+    _context: wry::WebContext,
+    last_bounds: Option<(i32, i32, u32, u32)>,
+    visible: bool,
+    current_url: String,
+}
+
+#[cfg(not(target_os = "android"))]
+fn embedded_engine_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "In-App"
+    }
     #[cfg(target_os = "windows")]
     {
-        let roots: Vec<PathBuf> = [
-            std::env::var_os("PROGRAMFILES"),
-            std::env::var_os("PROGRAMFILES(X86)"),
-            std::env::var_os("LOCALAPPDATA"),
-        ]
-        .into_iter()
-        .flatten()
-        .map(PathBuf::from)
-        .collect();
-        let rels: &[(&str, &str)] = &[
-            ("Google Chrome", r"Google\Chrome\Application\chrome.exe"),
-            ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe"),
-            ("Brave", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-            ("Vivaldi", r"Vivaldi\Application\vivaldi.exe"),
-        ];
-        for (label, rel) in rels {
-            for root in &roots {
-                let full = root.join(rel);
-                if full.is_file() {
-                    return Some((label, full));
-                }
-            }
-        }
-        return None;
+        "WebView2"
     }
-
     #[cfg(target_os = "macos")]
     {
-        let apps: &[(&str, &str)] = &[
-            ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-            ("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-            ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
-            ("Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
-        ];
-        for (label, path) in apps {
-            let p = PathBuf::from(path);
-            if p.is_file() {
-                return Some((label, p));
-            }
-        }
-        return None;
-    }
-
-    #[cfg(target_os = "android")]
-    {
-        return None;
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
-    {
-        let candidates: &[(&str, &str)] = &[
-            ("Google Chrome", "google-chrome-stable"),
-            ("Google Chrome", "google-chrome"),
-            ("Chromium", "chromium"),
-            ("Chromium", "chromium-browser"),
-            ("Microsoft Edge", "microsoft-edge-stable"),
-            ("Microsoft Edge", "microsoft-edge"),
-            ("Brave", "brave-browser"),
-            ("Vivaldi", "vivaldi-stable"),
-            ("Vivaldi", "vivaldi"),
-        ];
-
-        let path_var = std::env::var_os("PATH").unwrap_or_default();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
-
-        for (label, bin) in candidates {
-            for dir in &dirs {
-                let full = dir.join(bin);
-                if full.is_file() {
-                    return Some((label, full));
-                }
-            }
-            let usr_bin = PathBuf::from("/usr/bin").join(bin);
-            if usr_bin.is_file() {
-                return Some((label, usr_bin));
-            }
-        }
-        None
+        "WKWebView"
     }
 }
 
-#[derive(Default)]
 pub struct TeamsManager {
-    children: HashMap<u64, (Child, String)>,
+    #[cfg(not(target_os = "android"))]
+    embedded: HashMap<u64, EmbeddedSlot>,
+    #[cfg(not(target_os = "android"))]
+    pending_nav_tx: std::sync::mpsc::Sender<(u64, String)>,
+    #[cfg(not(target_os = "android"))]
+    pending_nav_rx: std::sync::mpsc::Receiver<(u64, String)>,
     last_error: HashMap<u64, String>,
     saved_cache: RefCell<HashMap<u64, (bool, Instant)>>,
+    active_visible_id: Option<u64>,
+}
+
+impl Default for TeamsManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TeamsManager {
     pub fn new() -> Self {
-        Self::default()
+        #[cfg(not(target_os = "android"))]
+        let (pending_nav_tx, pending_nav_rx) = std::sync::mpsc::channel();
+        Self {
+            #[cfg(not(target_os = "android"))]
+            embedded: HashMap::new(),
+            #[cfg(not(target_os = "android"))]
+            pending_nav_tx,
+            #[cfg(not(target_os = "android"))]
+            pending_nav_rx,
+            last_error: HashMap::new(),
+            saved_cache: RefCell::new(HashMap::new()),
+            active_visible_id: None,
+        }
     }
 
     pub fn poll(&mut self) {
-        let mut exited = Vec::new();
-        for (&account_id, (child, _)) in &mut self.children {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => exited.push(account_id),
-                Ok(None) => {}
+        #[cfg(target_os = "linux")]
+        {
+            if gtk::is_initialized() {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
             }
-        }
-        for id in exited {
-            self.children.remove(&id);
-            self.saved_cache.borrow_mut().remove(&id);
         }
     }
 
+    pub fn is_any_visible(&self) -> bool {
+        self.active_visible_id.is_some()
+    }
+
     pub fn status(&self, account_id: u64) -> TeamsStatus {
-        if let Some((_, engine)) = self.children.get(&account_id) {
+        #[cfg(not(target_os = "android"))]
+        if self.embedded.contains_key(&account_id) {
             return TeamsStatus::Running {
-                engine: engine.clone(),
+                engine: embedded_engine_name().to_owned(),
             };
         }
         if let Some(err) = self.last_error.get(&account_id) {
@@ -208,120 +258,256 @@ impl TeamsManager {
         }
     }
 
-    pub fn launch(
+    pub fn current_url(&self, account_id: u64) -> Option<String> {
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get(&account_id) {
+            return slot
+                .webview
+                .url()
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| Some(slot.current_url.clone()));
+        }
+        let _ = account_id;
+        None
+    }
+
+    /// Synchronizes pure built-in in-window WebViews with the active egui canvas rect.
+    /// Every web app opens directly inside Obsidian Chat — zero separate popup windows!
+    pub fn sync_embedded(
         &mut self,
-        account_id: u64,
-        raw_url: &str,
-        dark_mode: bool,
-    ) -> Result<String, String> {
-        let url = normalize_teams_url(raw_url);
-        let profile_dir = teams_profile_dir(account_id);
-        if let Err(e) = std::fs::create_dir_all(&profile_dir) {
-            let msg = format!("Could not prepare Teams profile folder: {e}");
-            self.last_error.insert(account_id, msg.clone());
-            return Err(msg);
-        }
-
-        if let Some((engine_label, bin_path)) = detect_webapp_browser() {
-            let mut cmd = Command::new(&bin_path);
-            cmd.arg(format!("--app={url}"))
-                .arg(format!("--user-data-dir={}", profile_dir.display()))
-                .arg(format!("--class=obsidian-teams-{account_id}"))
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-features=Translate")
-                .arg("--window-size=1180,760");
-
-            // On Linux Wayland desktops (e.g., KDE Plasma 6) where XWayland (`DISPLAY`) is active,
-            // Chromium's native Wayland Ozone backend can break Ctrl+V / clipboard paste into
-            // isolated `--app` password fields. Using X11/XWayland ensures KDE Klipper and
-            // password managers paste cleanly with Ctrl+V and right-click Paste.
-            #[cfg(target_os = "linux")]
-            if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
-                cmd.arg("--ozone-platform=x11");
-            }
-
-            if dark_mode {
-                cmd.arg("--force-dark-mode")
-                    .arg("--enable-features=WebUIDarkMode");
-            }
-
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-
-            match cmd.spawn() {
-                Ok(child) => {
-                    self.last_error.remove(&account_id);
-                    let engine = format!("{engine_label} App Mode");
-                    self.children.insert(account_id, (child, engine.clone()));
-                    return Ok(engine);
-                }
-                Err(e) => {
-                    let msg = format!("Could not launch {engine_label}: {e}");
-                    self.last_error.insert(account_id, msg.clone());
-                    return Err(msg);
-                }
-            }
-        }
-
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        target: Option<(u64, String, egui::Rect)>,
+        proxy_url: &str,
+    ) {
         #[cfg(target_os = "android")]
         {
-            if crate::android_bridge::open_url(&url) {
-                self.last_error.remove(&account_id);
-                return Ok("Android Browser".to_owned());
-            }
-            let msg = format!("Could not open {url} on Android");
-            self.last_error.insert(account_id, msg.clone());
-            return Err(msg);
+            let _ = (frame, ctx, target, proxy_url);
+            return;
         }
 
         #[cfg(not(target_os = "android"))]
-        let spawn_res = {
-            #[cfg(target_os = "windows")]
-            {
-                Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }
+        {
             #[cfg(target_os = "macos")]
+            let _ = proxy_url;
+
+            while let Ok((acc_id, nav_url)) = self.pending_nav_rx.try_recv() {
+                if let Some(slot) = self.embedded.get_mut(&acc_id) {
+                    if slot.webview.load_url(&nav_url).is_ok() {
+                        slot.current_url = nav_url;
+                    }
+                }
+            }
+
+            let Some((account_id, raw_url, egui_rect)) = target else {
+                self.hide_all();
+                self.poll();
+                return;
+            };
+
+            if egui_rect.width() < 24.0 || egui_rect.height() < 24.0 {
+                self.hide_all();
+                self.poll();
+                return;
+            }
+
+            // Hide any other account's embedded WebView (keeps its live session warm in memory!)
+            for (&other_id, slot) in &mut self.embedded {
+                if other_id != account_id && slot.visible {
+                    let _ = slot.webview.set_visible(false);
+                    slot.visible = false;
+                }
+            }
+
+            let ppp = ctx.pixels_per_point();
+            let x = (egui_rect.left() * ppp).round() as i32;
+            let y = (egui_rect.top() * ppp).round() as i32;
+            let w = (egui_rect.width() * ppp).round().max(1.0) as u32;
+            let h = (egui_rect.height() * ppp).round().max(1.0) as u32;
+            let wry_rect = wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                size: wry::dpi::PhysicalSize::new(w, h).into(),
+            };
+
+            if let Some(slot) = self.embedded.get_mut(&account_id) {
+                if slot.last_bounds != Some((x, y, w, h)) {
+                    let _ = slot.webview.set_bounds(wry_rect);
+                    slot.last_bounds = Some((x, y, w, h));
+                }
+                if !slot.visible {
+                    let _ = slot.webview.set_visible(true);
+                    slot.visible = true;
+                }
+                self.active_visible_id = Some(account_id);
+                self.poll();
+                return;
+            }
+
+            if self.last_error.contains_key(&account_id) {
+                self.active_visible_id = None;
+                return;
+            }
+
+            let url = normalize_teams_url(&raw_url);
+            let profile_dir = teams_profile_dir(account_id);
+            if let Err(e) = std::fs::create_dir_all(&profile_dir) {
+                self.last_error.insert(
+                    account_id,
+                    format!("Could not prepare isolated app profile folder: {e}"),
+                );
+                return;
+            }
+
+            #[cfg(target_os = "linux")]
+            if !gtk::is_initialized() && gtk::init().is_err() {
+                self.last_error.insert(
+                    account_id,
+                    "Could not initialize GTK for embedded web apps.".to_owned(),
+                );
+                return;
+            }
+
+            let mut web_ctx = wry::WebContext::new(Some(profile_dir));
+            let nav_tx = self.pending_nav_tx.clone();
+            let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
+                .with_url(&url)
+                .with_bounds(wry_rect)
+                .with_visible(true)
+                .with_clipboard(true)
+                .with_background_color((6, 11, 14, 255))
+                .with_initialization_script(DARK_INIT_JS)
+                .with_new_window_req_handler(move |popup_url, _features| {
+                    if popup_url.starts_with("http://") || popup_url.starts_with("https://") {
+                        let _ = nav_tx.send((account_id, popup_url));
+                    }
+                    wry::NewWindowResponse::Deny
+                });
+
+            #[cfg(target_os = "linux")]
             {
-                Command::new("open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+                builder = builder.with_user_agent(linux_modern_user_agent());
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            {
-                Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+
+            #[cfg(not(target_os = "macos"))]
+            if let Some(proxy_cfg) = parse_proxy_config(proxy_url) {
+                builder = builder.with_proxy_config(proxy_cfg);
             }
-        };
-        #[cfg(not(target_os = "android"))]
-        match spawn_res {
-            Ok(child) => {
-                self.last_error.remove(&account_id);
-                let engine = "System Browser".to_owned();
-                self.children.insert(account_id, (child, engine.clone()));
-                Ok(engine)
-            }
-            Err(e) => {
-                let msg = format!("Could not open {url}: {e}");
-                self.last_error.insert(account_id, msg.clone());
-                Err(msg)
+
+            match builder.build_as_child(frame) {
+                Ok(webview) => {
+                    self.last_error.remove(&account_id);
+                    self.saved_cache.borrow_mut().remove(&account_id);
+                    self.embedded.insert(
+                        account_id,
+                        EmbeddedSlot {
+                            webview,
+                            _context: web_ctx,
+                            last_bounds: Some((x, y, w, h)),
+                            visible: true,
+                            current_url: url,
+                        },
+                    );
+                    self.active_visible_id = Some(account_id);
+                    self.poll();
+                }
+                Err(err) => {
+                    self.last_error.insert(
+                        account_id,
+                        format!("Could not embed web view inside Obsidian Chat: {err}"),
+                    );
+                    self.active_visible_id = None;
+                }
             }
         }
     }
 
+    pub fn navigate(&mut self, account_id: u64, raw_url: &str) {
+        let url = normalize_teams_url(raw_url);
+        self.last_error.remove(&account_id);
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get_mut(&account_id) {
+            if slot.webview.load_url(&url).is_ok() {
+                slot.current_url = url;
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = url;
+        }
+    }
+
+    pub fn go_back(&mut self, account_id: u64) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get(&account_id) {
+            let _ = slot.webview.evaluate_script("window.history.back();");
+        }
+        #[cfg(target_os = "android")]
+        let _ = account_id;
+    }
+
+    pub fn go_forward(&mut self, account_id: u64) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get(&account_id) {
+            let _ = slot.webview.evaluate_script("window.history.forward();");
+        }
+        #[cfg(target_os = "android")]
+        let _ = account_id;
+    }
+
+    pub fn reload_embedded(&mut self, account_id: u64) {
+        self.last_error.remove(&account_id);
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get(&account_id) {
+            let _ = slot.webview.reload();
+        }
+    }
+
+    pub fn hide_all(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        for slot in self.embedded.values_mut() {
+            if slot.visible {
+                let _ = slot.webview.set_visible(false);
+                slot.visible = false;
+            }
+        }
+        self.active_visible_id = None;
+    }
+
+    pub fn close_all(&mut self) {
+        self.hide_all();
+        #[cfg(not(target_os = "android"))]
+        self.embedded.clear();
+    }
+
+    pub fn stop(&mut self, account_id: u64) {
+        self.saved_cache.borrow_mut().remove(&account_id);
+        self.last_error.remove(&account_id);
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.remove(&account_id) {
+            let _ = slot.webview.set_visible(false);
+        }
+        if self.active_visible_id == Some(account_id) {
+            self.active_visible_id = None;
+        }
+    }
+
+    pub fn logout_and_wipe(&mut self, account_id: u64) {
+        self.stop(account_id);
+        for folder in ["webview_profiles", "chrome_profiles", "teams_profiles"] {
+            let dir = crate::model::app_data_dir()
+                .join(folder)
+                .join(format!("account_{account_id}"));
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        self.saved_cache
+            .borrow_mut()
+            .insert(account_id, (false, Instant::now()));
+    }
+
+    /// Opens an explicit external web link (such as the GitHub release page) in the OS browser.
     pub fn open_in_system_browser(&self, raw_url: &str) -> Result<(), String> {
         let url = normalize_teams_url(raw_url);
         #[cfg(target_os = "android")]
@@ -334,6 +520,7 @@ impl TeamsManager {
         }
         #[cfg(not(target_os = "android"))]
         {
+            use std::process::{Command, Stdio};
             let res = {
                 #[cfg(target_os = "windows")]
                 {
@@ -366,45 +553,10 @@ impl TeamsManager {
             res.map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
         }
     }
+}
 
-    pub fn stop(&mut self, account_id: u64) {
-        self.saved_cache.borrow_mut().remove(&account_id);
-        if let Some((mut child, _)) = self.children.remove(&account_id) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let marker = format!("teams_profiles/account_{account_id}");
-            let _ = Command::new("pkill")
-                .arg("-f")
-                .arg(&marker)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-
-    pub fn reload(
-        &mut self,
-        account_id: u64,
-        raw_url: &str,
-        dark_mode: bool,
-    ) -> Result<String, String> {
-        self.stop(account_id);
-        self.launch(account_id, raw_url, dark_mode)
-    }
-
-    pub fn logout_and_wipe(&mut self, account_id: u64) {
-        self.stop(account_id);
-        self.last_error.remove(&account_id);
-        let dir = teams_profile_dir(account_id);
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        self.saved_cache
-            .borrow_mut()
-            .insert(account_id, (false, Instant::now()));
+impl Drop for TeamsManager {
+    fn drop(&mut self) {
+        self.close_all();
     }
 }

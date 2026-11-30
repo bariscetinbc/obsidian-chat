@@ -438,10 +438,16 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if icon_button(ui, palette, Icon::Close, 22.0, false, "Cancel")
+                                    if icon_button(ui, palette, Icon::Close, 22.0, false, "Cancel (Esc)")
                                         .clicked()
                                     {
                                         app.editing_message_id = None;
+                                        if let Some(c) = app
+                                            .active_account_mut()
+                                            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+                                        {
+                                            c.draft.clear();
+                                        }
                                     }
                                 },
                             );
@@ -458,12 +464,29 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            for emoji in ["👍", "❤️", "😂", "🔥", "✨", "🎉", "🙏", "😎", "🚀", "💡", "✅", "⚡"] {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (label, emoji) in [
+                                ("Like", "👍"),
+                                ("Love", "❤️"),
+                                ("Haha", "😂"),
+                                ("Fire", "🔥"),
+                                ("Sparkle", "✨"),
+                                ("Party", "🎉"),
+                                ("Thanks", "🙏"),
+                                ("Cool", "😎"),
+                                ("Rocket", "🚀"),
+                                ("Idea", "💡"),
+                                ("Done", "✅"),
+                                ("Zap", "⚡"),
+                            ] {
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new(emoji).size(15.0))
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
+                                        egui::Button::new(
+                                            RichText::new(label).size(11.5).color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline))
+                                        .corner_radius(CornerRadius::same(7)),
                                     )
                                     .clicked()
                                 {
@@ -738,8 +761,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut action_reply: Option<QuotedReply> = None;
             let mut action_react: Option<(u64, String)> = None;
             let mut action_star: Option<u64> = None;
-            let mut action_delete: Option<u64> = None;
+            let mut action_delete: Option<(u64, bool)> = None;
             let mut action_edit: Option<(u64, String)> = None;
+            let mut action_copy: Option<String> = None;
             let mut action_toggle_voice: Option<u64> = None;
             let mut action_cycle_speed = false;
             let mut action_msg_info: Option<u64> = None;
@@ -892,6 +916,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         &mut action_star,
                                         &mut action_delete,
                                         &mut action_edit,
+                                        &mut action_copy,
                                         &mut action_toggle_voice,
                                         &mut action_cycle_speed,
                                         &mut action_msg_info,
@@ -943,18 +968,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 app.replying_to = Some(rep);
             }
             if let Some((mid, emoji)) = action_react {
-                if let Some(m) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
-                    .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                {
-                    if let Some(pos) = m.reactions.iter().position(|r| r == &emoji) {
-                        m.reactions.remove(pos);
-                    } else {
-                        m.reactions.push(emoji);
-                    }
-                    app.dirty = true;
-                }
+                app.react_to_message(chat_id, mid, &emoji);
             }
             if let Some(mid) = action_star {
                 if let Some(m) = app
@@ -966,23 +980,22 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             }
-            if let Some(mid) = action_delete {
-                if let Some(c) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
-                {
-                    c.messages.retain(|m| m.id != mid);
-                    app.dirty = true;
-                }
+            if let Some((mid, for_everyone)) = action_delete {
+                app.delete_message(chat_id, mid, for_everyone);
             }
             if let Some((mid, body)) = action_edit {
                 app.editing_message_id = Some(mid);
+                app.replying_to = None;
                 if let Some(c) = app
                     .active_account_mut()
                     .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
                 {
                     c.draft = body;
                 }
+            }
+            if let Some(text) = action_copy {
+                ui.ctx().copy_text(text);
+                app.push_toast("Copied", "Message text copied to clipboard.", "Chat");
             }
             if let Some(vid) = action_toggle_voice {
                 app.play_or_toggle_voice_note(vid);
@@ -1021,8 +1034,9 @@ fn render_message_row(
     action_reply: &mut Option<QuotedReply>,
     action_react: &mut Option<(u64, String)>,
     action_star: &mut Option<u64>,
-    action_delete: &mut Option<u64>,
+    action_delete: &mut Option<(u64, bool)>,
     action_edit: &mut Option<(u64, String)>,
+    action_copy: &mut Option<String>,
     action_toggle_voice: &mut Option<u64>,
     action_cycle_speed: &mut bool,
     action_msg_info: &mut Option<u64>,
@@ -1431,23 +1445,82 @@ fn render_message_row(
                 }
             });
 
-        // Message Context Menu
-        frame_resp.response.context_menu(|ui| {
+        // Reliable right-click context menu across the entire bubble + floating hover `⋯` button!
+        let bubble_rect = frame_resp.response.rect;
+        let bubble_interact = ui.interact(
+            bubble_rect,
+            ui.scope_id().with(("msg-ctx", msg.id)),
+            Sense::click(),
+        );
+
+        let btn_rect = if msg.outgoing {
+            egui::Rect::from_min_size(
+                pos2(bubble_rect.left() - 28.0, bubble_rect.top() + 3.0),
+                vec2(24.0, 24.0),
+            )
+        } else {
+            egui::Rect::from_min_size(
+                pos2(bubble_rect.right() + 4.0, bubble_rect.top() + 3.0),
+                vec2(24.0, 24.0),
+            )
+        };
+        let hover_zone = bubble_rect.union(btn_rect).expand(6.0);
+        let pointer_near = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| hover_zone.contains(p));
+        let menu_btn_resp = ui.interact(
+            btn_rect,
+            ui.scope_id().with(("msg-more-btn", msg.id)),
+            Sense::click(),
+        );
+        let menu_is_open = egui::Popup::is_id_open(ui.ctx(), menu_btn_resp.id.with("popup"));
+        if pointer_near || menu_is_open {
+            let bg = if menu_btn_resp.hovered() || menu_is_open {
+                palette.surface_active
+            } else {
+                palette.surface
+            };
+            ui.painter()
+                .circle_filled(btn_rect.center(), 11.5, bg);
+            ui.painter().circle_stroke(
+                btn_rect.center(),
+                11.5,
+                Stroke::new(1.0, palette.outline_strong),
+            );
+            paint_icon(
+                ui.painter(),
+                btn_rect.shrink(4.0),
+                Icon::MoreDots,
+                if menu_btn_resp.hovered() || menu_is_open {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+            );
+        }
+
+        let mut render_msg_menu = |ui: &mut Ui| {
+            ui.set_min_width(190.0);
             ui.horizontal(|ui| {
-                for em in ["👍 1", "❤️ 1", "😂 1", "🔥 1", "✨ 1"] {
-                    if ui.button(em).clicked() {
-                        *action_react = Some((msg.id, em.to_owned()));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (label, emoji) in [
+                    ("Like", "👍"),
+                    ("Love", "❤️"),
+                    ("Haha", "😂"),
+                    ("Fire", "🔥"),
+                    ("Thanks", "🙏"),
+                ] {
+                    if ui
+                        .small_button(RichText::new(label).size(11.0).color(palette.text))
+                        .clicked()
+                    {
+                        *action_react = Some((msg.id, emoji.to_owned()));
                         ui.close();
                     }
                 }
             });
             ui.separator();
-            if msg.outgoing && is_group {
-                if ui.button("Message Info (Read / Delivered)").clicked() {
-                    *action_msg_info = Some(msg.id);
-                    ui.close();
-                }
-            }
             if ui.button("Reply").clicked() {
                 let preview = if !msg.body.is_empty() {
                     msg.body.chars().take(60).collect()
@@ -1469,6 +1542,18 @@ fn render_message_row(
                 });
                 ui.close();
             }
+            if !msg.body.trim().is_empty() && ui.button("Copy text").clicked() {
+                *action_copy = Some(msg.body.clone());
+                ui.close();
+            }
+            if msg.outgoing
+                && !msg.body.trim().is_empty()
+                && msg.body != "You deleted this message"
+                && ui.button("Edit message").clicked()
+            {
+                *action_edit = Some((msg.id, msg.body.clone()));
+                ui.close();
+            }
             if ui
                 .button(if msg.starred {
                     "Unstar message"
@@ -1480,15 +1565,33 @@ fn render_message_row(
                 *action_star = Some(msg.id);
                 ui.close();
             }
-            if msg.outgoing && !msg.body.is_empty() && ui.button("Edit message").clicked() {
-                *action_edit = Some((msg.id, msg.body.clone()));
+            if msg.outgoing && is_group && ui.button("Message Info").clicked() {
+                *action_msg_info = Some(msg.id);
                 ui.close();
             }
-            if ui.button("Delete message").clicked() {
-                *action_delete = Some(msg.id);
+            ui.separator();
+            if msg.outgoing
+                && msg.body != "You deleted this message"
+                && ui
+                    .button(RichText::new("Delete for everyone").color(palette.danger))
+                    .clicked()
+            {
+                *action_delete = Some((msg.id, true));
                 ui.close();
             }
-        });
+            if ui
+                .button(RichText::new("Delete for me").color(palette.warning))
+                .clicked()
+            {
+                *action_delete = Some((msg.id, false));
+                ui.close();
+            }
+        };
+
+        bubble_interact.context_menu(&mut render_msg_menu);
+        egui::Popup::menu(&menu_btn_resp)
+            .id(menu_btn_resp.id.with("popup"))
+            .show(&mut render_msg_menu);
 
         // Compact Floating Reaction Pill tucked right below the bubble's corner (picture-2.png)
         if !msg.reactions.is_empty() {

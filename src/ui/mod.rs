@@ -41,9 +41,11 @@ impl eframe::App for ObsidianApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.last_time_sec = ctx.input(|i| i.time);
+        self.frames_drawn = self.frames_drawn.saturating_add(1);
+        self.desired_webview = None;
 
         // Drain live WhatsApp events (QR codes, history sync, incoming messages, typing, receipts)
         self.poll_live_events(&ctx);
@@ -391,12 +393,42 @@ impl eframe::App for ObsidianApp {
             );
         }
 
+        // Synchronize embedded in-app WebViews with the active workspace rect.
+        // Automatically hide any child WebView whenever an egui modal, overlay, or popup menu
+        // is open so native child windows never obscure menus or dialogs.
+        let overlay_blocking = self.locked
+            || self.quick_switcher_open
+            || self.shortcuts_open
+            || self.downloads_open
+            || self.phone_dialog.open
+            || self.account_form.open
+            || self.link_modal_account_id.is_some()
+            || self.message_info_target.is_some()
+            || self.lightbox_image.is_some()
+            || self.floating_monitor_open
+            || self.screenshot_path.is_some()
+            || egui::Popup::is_any_open(&ctx);
+        let desired = if overlay_blocking || self.frames_drawn < 4 {
+            None
+        } else {
+            self.desired_webview.take()
+        };
+        if self.frames_drawn >= 4 {
+            self.teams
+                .sync_embedded(frame, &ctx, desired, &self.settings.webview_proxy_url);
+        }
+
+        // Keep GTK event loop responsive on Linux whenever an embedded WebView is visible
+        #[cfg(target_os = "linux")]
+        if self.screenshot_path.is_none() && self.teams.is_any_visible() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
         // Persist user changes cleanly
         self.save_if_dirty();
 
         // Automated screenshot mode: draw ~120 frames, save PNG, and exit cleanly
         if let Some(target_path) = self.screenshot_path.clone() {
-            self.frames_drawn += 1;
             self.logic_ticks = 0;
             if self.screenshot_saved.load(Ordering::SeqCst) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -464,6 +496,16 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.downloads_open = false;
         } else if app.view != MainView::Chats {
             app.set_view(MainView::Chats);
+        } else if app.editing_message_id.is_some() {
+            app.editing_message_id = None;
+            if let Some(c) = app
+                .active_account_mut()
+                .and_then(|a| a.active_chat_id.and_then(|cid| a.chats.iter_mut().find(|c| c.id == cid)))
+            {
+                c.draft.clear();
+            }
+        } else if app.replying_to.is_some() {
+            app.replying_to = None;
         } else if app.conv_search_open {
             app.conv_search_open = false;
             app.conv_search_query.clear();

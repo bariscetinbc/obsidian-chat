@@ -133,8 +133,10 @@ pub struct ObsidianApp {
     pub dragging_account_id: Option<u64>,
     pub dragging_account_start_y: f32,
 
-    // Microsoft Teams isolated web-app engine (https://teams.cloud.microsoft/)
+    // Built-in embedded WebView manager (Teams, Telegram, Discord, Slack, Messenger, Instagram, etc.)
     pub teams: TeamsManager,
+    pub desired_webview: Option<(u64, String, egui::Rect)>,
+    pub webview_url_inputs: HashMap<u64, String>,
 
     // ZapZap panels & modals
     pub phone_dialog: PhoneDialogState,
@@ -200,6 +202,42 @@ impl ObsidianApp {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
             .unwrap_or_else(initial_state);
+
+        // Compute the highest existing ID across all persisted entities so `alloc_id()`
+        // NEVER collides after a restart, and self-heal any duplicate account IDs already
+        // saved in state.json (which previously caused clicking one web app to open another).
+        let mut max_id: u64 = 10_000;
+        for acc in &persisted.accounts {
+            max_id = max_id.max(acc.id);
+            for chat in &acc.chats {
+                max_id = max_id.max(chat.id);
+                for msg in &chat.messages {
+                    max_id = max_id.max(msg.id);
+                }
+            }
+        }
+        for dl in &persisted.downloads {
+            max_id = max_id.max(dl.id);
+        }
+        let mut healed_ids = false;
+        let mut seen_acc_ids: HashSet<u64> = HashSet::new();
+        for acc in &mut persisted.accounts {
+            if !seen_acc_ids.insert(acc.id) {
+                max_id += 1;
+                acc.id = max_id;
+                seen_acc_ids.insert(acc.id);
+                healed_ids = true;
+            }
+            let mut seen_chat_ids: HashSet<u64> = HashSet::new();
+            for chat in &mut acc.chats {
+                if !seen_chat_ids.insert(chat.id) {
+                    max_id += 1;
+                    chat.id = max_id;
+                    seen_chat_ids.insert(chat.id);
+                    healed_ids = true;
+                }
+            }
+        }
 
         // Ensure logged-out or unlinked WhatsApp accounts never keep stale chats on disk/screen
         for acc in &mut persisted.accounts {
@@ -359,6 +397,8 @@ impl ObsidianApp {
             dragging_account_start_y: 0.0,
 
             teams: TeamsManager::new(),
+            desired_webview: None,
+            webview_url_inputs: HashMap::new(),
 
             phone_dialog: PhoneDialogState {
                 open: false,
@@ -406,7 +446,7 @@ impl ObsidianApp {
                     message: "Isolated multi-account SQLite sessions ready.".to_owned(),
                 },
             ],
-            next_id: 10_000,
+            next_id: max_id,
             last_time_sec: 0.0,
 
             state_path,
@@ -416,7 +456,7 @@ impl ObsidianApp {
             logic_ticks: 0,
             screenshot_requested: false,
             screenshot_saved: Arc::new(AtomicBool::new(false)),
-            dirty: false,
+            dirty: healed_ids,
         };
 
         // Only seed default accounts on brand-new launch (no saved state.json yet).
@@ -611,69 +651,47 @@ impl ObsidianApp {
     }
 
     pub fn launch_teams(&mut self, account_id: u64, url_override: Option<&str>) {
-        let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
+        let Some((acc_name, provider, default_url)) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| {
+                let raw = if a.teams_url.trim().is_empty() {
+                    a.provider.default_url()
+                } else {
+                    a.teams_url.as_str()
+                };
+                (a.name.clone(), a.provider, normalize_teams_url(raw))
+            })
+        else {
             return;
         };
-        let acc_name = acc.name.clone();
-        let provider = acc.provider;
-        let prov_label = provider.label();
-        let default_for_prov = if acc.teams_url.trim().is_empty() {
-            provider.default_url()
-        } else {
-            acc.teams_url.as_str()
-        };
         let target_url = url_override
-            .map(|u| u.to_owned())
-            .unwrap_or_else(|| normalize_teams_url(default_for_prov));
-        let dark = !matches!(self.settings.theme, crate::theme::ThemeMode::Light);
-        match self.teams.launch(account_id, &target_url, dark) {
-            Ok(engine) => {
-                if let Some(a) = self.accounts.iter_mut().find(|a| a.id == account_id) {
-                    a.phone = provider.default_host().to_owned();
-                }
-                self.dirty = true;
-                self.log("INFO", format!("Opened {prov_label} '{acc_name}' ({engine})."));
-                self.push_toast(
-                    format!("{prov_label} Opened"),
-                    format!("Isolated dark web app running via {engine}."),
-                    acc_name,
-                );
-            }
-            Err(err) => {
-                self.log(
-                    "ERROR",
-                    format!("{prov_label} launch failed for '{acc_name}': {err}"),
-                );
-                self.push_toast(format!("{prov_label} Launch Error"), err, acc_name);
-            }
+            .map(normalize_teams_url)
+            .unwrap_or(default_url);
+        self.active_account_id = account_id;
+        self.set_view(MainView::Chats);
+        self.webview_url_inputs
+            .insert(account_id, target_url.clone());
+        self.teams.navigate(account_id, &target_url);
+        if let Some(a) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            a.phone = provider.default_host().to_owned();
         }
+        self.dirty = true;
+        self.log(
+            "INFO",
+            format!("Opened {} '{}' embedded inside Obsidian Chat.", provider.label(), acc_name),
+        );
     }
 
     pub fn reload_teams(&mut self, account_id: u64) {
-        let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
-            return;
-        };
-        let acc_name = acc.name.clone();
-        let prov_label = acc.provider.label();
-        let url = normalize_teams_url(if acc.teams_url.trim().is_empty() {
-            acc.provider.default_url()
-        } else {
-            acc.teams_url.as_str()
-        });
-        let dark = !matches!(self.settings.theme, crate::theme::ThemeMode::Light);
-        match self.teams.reload(account_id, &url, dark) {
-            Ok(engine) => {
-                self.log("INFO", format!("Reloaded {prov_label} '{acc_name}' ({engine})."));
-            }
-            Err(err) => {
-                self.push_toast(format!("{prov_label} Reload Error"), err, acc_name);
-            }
-        }
+        self.teams.reload_embedded(account_id);
+        self.log("INFO", format!("Reloaded embedded web app for account #{account_id}."));
     }
 
     pub fn stop_teams(&mut self, account_id: u64) {
         self.teams.stop(account_id);
-        self.log("INFO", format!("Closed web app window for account #{account_id}."));
+        self.log("INFO", format!("Closed embedded web app session for account #{account_id}."));
     }
 
     pub fn logout_teams(&mut self, account_id: u64) {
@@ -684,6 +702,7 @@ impl ObsidianApp {
             .map(|a| (a.name.clone(), a.provider.label()))
             .unwrap_or_else(|| (format!("Account #{account_id}"), "Web App"));
         self.teams.logout_and_wipe(account_id);
+        self.webview_url_inputs.remove(&account_id);
         self.clear_account_session_data(account_id);
         self.log(
             "INFO",
@@ -2197,12 +2216,12 @@ impl ObsidianApp {
             self.log("INFO", format!("Switched active profile to '{name}'."));
             self.dirty = true;
         }
-        let (provider, teams_auto) = self
+        let provider = self
             .accounts
             .iter()
             .find(|a| a.id == id)
-            .map(|a| (a.provider, a.teams_auto_launch))
-            .unwrap_or((AccountProvider::WhatsApp, false));
+            .map(|a| a.provider)
+            .unwrap_or(AccountProvider::WhatsApp);
 
         if provider == AccountProvider::WhatsApp {
             // Only auto-connect Offline WhatsApp accounts; if the user explicitly logged out,
@@ -2210,11 +2229,6 @@ impl ObsidianApp {
             if self.live.is_some() && matches!(self.link_status(id), LiveLinkStatus::Offline) {
                 self.start_live_connect(id, false);
             }
-        } else if self.screenshot_path.is_none()
-            && teams_auto
-            && !self.teams_status(id).is_running()
-        {
-            self.launch_teams(id, None);
         }
     }
 
@@ -2770,6 +2784,7 @@ impl ObsidianApp {
                 && self.settings.show_tray_icon
                 && self.tray.is_some();
             if should_hide_to_tray {
+                self.teams.hide_all();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 // Wayland compositors ignore `Visible(false)` on xdg_toplevel windows;
                 // minimize instead on Wayland so X actually hides the window.
@@ -2781,6 +2796,7 @@ impl ObsidianApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             } else {
+                self.teams.close_all();
                 self.audio_player.stop();
                 self.tray = None;
                 self.flush_save_sync();
@@ -3219,6 +3235,7 @@ impl ObsidianApp {
         let status = DeliveryStatus::Sent;
 
         let mut live_send_target: Option<(String, String)> = None;
+        let mut live_edit_target: Option<(String, String, String)> = None;
 
         {
             let Some(acc) = self.active_account_mut() else {
@@ -3239,54 +3256,72 @@ impl ObsidianApp {
 
             if let Some(edit_id) = editing_id {
                 if let Some(existing) = chat.messages.iter_mut().find(|m| m.id == edit_id) {
-                    existing.body = text;
+                    existing.body = text.clone();
                     existing.edited = true;
+                    if is_live {
+                        if let (Some(cjid), Some(wid)) =
+                            (chat.wa_jid.clone(), existing.wa_id.clone())
+                        {
+                            live_edit_target = Some((cjid, wid, text));
+                        }
+                    }
                     self.dirty = true;
-                    return;
+                }
+            } else {
+                if is_live {
+                    if let Some(jid) = chat.wa_jid.clone() {
+                        live_send_target = Some((jid, text.clone()));
+                    }
+                }
+
+                let now_secs = chrono::Utc::now().timestamp();
+                chat.messages.push(Message {
+                    id: msg_id,
+                    wa_id: None,
+                    sender: "You".to_owned(),
+                    sender_jid: None,
+                    outgoing: true,
+                    timestamp_secs: now_secs,
+                    timestamp: time.clone(),
+                    date_header: None,
+                    body: text,
+                    status,
+                    edited: false,
+                    starred: false,
+                    reply_to: reply,
+                    attachment: None,
+                    voice_note: None,
+                    media_caption: None,
+                    media_path: None,
+                    media_spec: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    reactions: vec![],
+                });
+                chat.last_timestamp_secs = now_secs;
+                chat.last_time = time;
+                rebuild_date_headers(&mut chat.messages);
+
+                // Bubble active chat to top after sending
+                if let Some(pos) = acc.chats.iter().position(|c| c.id == chat_id) {
+                    if pos > 0 {
+                        let moved = acc.chats.remove(pos);
+                        acc.chats.insert(0, moved);
+                    }
                 }
             }
+        }
 
-            if is_live {
-                if let Some(jid) = chat.wa_jid.clone() {
-                    live_send_target = Some((jid, text.clone()));
-                }
+        if let Some((chat_jid, wa_id, new_text)) = live_edit_target {
+            if let Some(live) = &self.live {
+                live.send(LiveCommand::EditMessage {
+                    account_id,
+                    chat_jid,
+                    wa_id,
+                    new_text,
+                });
             }
-
-            let now_secs = chrono::Utc::now().timestamp();
-            chat.messages.push(Message {
-                id: msg_id,
-                wa_id: None,
-                sender: "You".to_owned(),
-                sender_jid: None,
-                outgoing: true,
-                timestamp_secs: now_secs,
-                timestamp: time.clone(),
-                date_header: None,
-                body: text,
-                status,
-                edited: false,
-                starred: false,
-                reply_to: reply,
-                attachment: None,
-                voice_note: None,
-                media_caption: None,
-                media_path: None,
-                media_spec: None,
-                delivered_by: Vec::new(),
-                read_by: Vec::new(),
-                reactions: vec![],
-            });
-            chat.last_timestamp_secs = now_secs;
-            chat.last_time = time;
-            rebuild_date_headers(&mut chat.messages);
-
-            // Bubble active chat to top after sending
-            if let Some(pos) = acc.chats.iter().position(|c| c.id == chat_id) {
-                if pos > 0 {
-                    let moved = acc.chats.remove(pos);
-                    acc.chats.insert(0, moved);
-                }
-            }
+            return;
         }
 
         if let Some((jid, text)) = live_send_target {
@@ -3300,6 +3335,103 @@ impl ObsidianApp {
             }
         }
         self.dirty = true;
+    }
+
+    pub fn delete_message(&mut self, chat_id: u64, msg_id: u64, for_everyone: bool) {
+        let account_id = self.active_account_id;
+        let is_live = self.link_status(account_id).is_connected();
+        let mut live_req: Option<(String, String, bool, Option<String>, i64)> = None;
+
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            if let Some(pos) = chat.messages.iter().position(|m| m.id == msg_id) {
+                let m = &chat.messages[pos];
+                if is_live {
+                    if let (Some(cjid), Some(wid)) = (chat.wa_jid.clone(), m.wa_id.clone()) {
+                        live_req =
+                            Some((cjid, wid, m.outgoing, m.sender_jid.clone(), m.timestamp_secs));
+                    }
+                }
+                if for_everyone && m.outgoing {
+                    let m = &mut chat.messages[pos];
+                    m.body = "You deleted this message".to_owned();
+                    m.attachment = None;
+                    m.voice_note = None;
+                    m.media_caption = None;
+                    m.media_path = None;
+                    m.media_spec = None;
+                    m.reactions.clear();
+                } else {
+                    chat.messages.remove(pos);
+                    rebuild_date_headers(&mut chat.messages);
+                }
+                self.dirty = true;
+            }
+        }
+
+        if let Some((chat_jid, wa_id, from_me, sender_jid, timestamp_secs)) = live_req {
+            if let Some(live) = &self.live {
+                live.send(LiveCommand::RevokeMessage {
+                    account_id,
+                    chat_jid,
+                    wa_id,
+                    from_me,
+                    sender_jid,
+                    for_everyone,
+                    timestamp_secs,
+                });
+            }
+        }
+    }
+
+    pub fn react_to_message(&mut self, chat_id: u64, msg_id: u64, emoji: &str) {
+        let account_id = self.active_account_id;
+        let is_live = self.link_status(account_id).is_connected();
+        let mut live_req: Option<(String, String, bool, Option<String>, String)> = None;
+
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            let chat_jid = chat.wa_jid.clone();
+            if let Some(m) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
+                let tag = format!("{emoji} 1");
+                let removed = if let Some(pos) = m.reactions.iter().position(|r| r == &tag) {
+                    m.reactions.remove(pos);
+                    true
+                } else {
+                    m.reactions.push(tag);
+                    false
+                };
+                if is_live {
+                    if let (Some(cjid), Some(wid)) = (chat_jid, m.wa_id.clone()) {
+                        let send_emoji = if removed {
+                            String::new()
+                        } else {
+                            emoji.to_owned()
+                        };
+                        live_req =
+                            Some((cjid, wid, m.outgoing, m.sender_jid.clone(), send_emoji));
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+
+        if let Some((chat_jid, wa_id, from_me, sender_jid, send_emoji)) = live_req {
+            if let Some(live) = &self.live {
+                live.send(LiveCommand::SendReaction {
+                    account_id,
+                    chat_jid,
+                    wa_id,
+                    from_me,
+                    sender_jid,
+                    emoji: send_emoji,
+                });
+            }
+        }
     }
 
     pub fn record_download(&mut self, filename: &str, size_bytes: u64) {
@@ -3576,7 +3708,11 @@ impl ObsidianApp {
         };
 
         if let Some(edit_id) = self.account_form.editing_id {
+            let mut url_changed_to: Option<String> = None;
             if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == edit_id) {
+                if acc.provider.is_web_app() && acc.teams_url != teams_url {
+                    url_changed_to = Some(teams_url.clone());
+                }
                 acc.name = name.clone();
                 acc.initials = initials;
                 acc.phone = phone;
@@ -3584,6 +3720,10 @@ impl ObsidianApp {
                 acc.color_rgb = color_rgb;
                 acc.enabled = self.account_form.enabled;
                 acc.muted = self.account_form.muted;
+            }
+            if let Some(new_url) = url_changed_to {
+                self.webview_url_inputs.insert(edit_id, new_url.clone());
+                self.teams.navigate(edit_id, &new_url);
             }
             self.log("INFO", format!("Updated profile '{name}'."));
         } else {

@@ -342,6 +342,9 @@ pub enum Icon {
     PhoneCall,
     VideoCall,
     Refresh,
+    ArrowLeft,
+    ArrowRight,
+    Home,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -683,6 +686,31 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(egui::Shape::line(pts, stroke));
             painter.line_segment([pos2(c.x + r * 0.9, c.y - r * 0.55), pos2(c.x + r * 0.9, c.y - r * 0.05)], stroke);
             painter.line_segment([pos2(c.x + r * 0.9, c.y - r * 0.05), pos2(c.x + r * 0.42, c.y - r * 0.05)], stroke);
+        }
+        Icon::ArrowLeft => {
+            painter.line_segment([pos2(c.x + s * 0.24, c.y), pos2(c.x - s * 0.22, c.y)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.02, c.y - s * 0.22), pos2(c.x - s * 0.24, c.y)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.02, c.y + s * 0.22), pos2(c.x - s * 0.24, c.y)], stroke);
+        }
+        Icon::ArrowRight => {
+            painter.line_segment([pos2(c.x - s * 0.24, c.y), pos2(c.x + s * 0.22, c.y)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.02, c.y - s * 0.22), pos2(c.x + s * 0.24, c.y)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.02, c.y + s * 0.22), pos2(c.x + s * 0.24, c.y)], stroke);
+        }
+        Icon::Home => {
+            let roof = vec![
+                pos2(c.x - s * 0.30, c.y - s * 0.02),
+                pos2(c.x, c.y - s * 0.30),
+                pos2(c.x + s * 0.30, c.y - s * 0.02),
+            ];
+            painter.add(egui::Shape::line(roof, stroke));
+            let walls = vec![
+                pos2(c.x - s * 0.22, c.y - s * 0.04),
+                pos2(c.x - s * 0.22, c.y + s * 0.26),
+                pos2(c.x + s * 0.22, c.y + s * 0.26),
+                pos2(c.x + s * 0.22, c.y - s * 0.04),
+            ];
+            painter.add(egui::Shape::line(walls, stroke));
         }
     }
 }

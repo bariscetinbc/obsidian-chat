@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -19,16 +19,17 @@ env:
 
 jobs:
   build-linux:
-    name: Linux & AppImage (x86_64)
+    name: Linux (tar.gz, AppImage, deb, rpm, flatpak)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build and packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libx11-dev \
@@ -38,6 +39,9 @@ jobs:
             libdbus-1-dev \
             pkg-config \
             squashfs-tools \
+            librsvg2-bin \
+            rpm \
+            flatpak \
             curl
 
       - name: Install Rust stable
@@ -47,10 +51,17 @@ jobs:
         id: meta
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build Linux release binary
         run: cargo build --release --locked
+
+      - name: Render 256x256 PNG app icon
+        run: |
+          mkdir -p dist
+          rsvg-convert -w 256 -h 256 packaging/obsidian-chat.svg -o dist/obsidian-chat-256.png
 
       - name: Package Linux tar.gz
         run: |
@@ -59,16 +70,18 @@ jobs:
           cp LICENSE README.md CHANGELOG.md dist/obsidian-chat-linux-x86_64/
           tar -C dist -czf "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" obsidian-chat-linux-x86_64
 
-      - name: Build Linux AppImage
+      - name: Package Linux AppImage
         run: |
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps AppDir/usr/share/icons/hicolor/256x256/apps
           cp target/release/obsidian-chat AppDir/usr/bin/obsidian-chat
           chmod +x AppDir/usr/bin/obsidian-chat
           cp packaging/obsidian-chat.desktop AppDir/obsidian-chat.desktop
           cp packaging/obsidian-chat.desktop AppDir/usr/share/applications/obsidian-chat.desktop
           cp packaging/obsidian-chat.svg AppDir/obsidian-chat.svg
-          cp packaging/obsidian-chat.svg AppDir/.DirIcon
+          cp dist/obsidian-chat-256.png AppDir/.DirIcon
+          cp dist/obsidian-chat-256.png AppDir/obsidian-chat.png
           cp packaging/obsidian-chat.svg AppDir/usr/share/icons/hicolor/scalable/apps/obsidian-chat.svg
+          cp dist/obsidian-chat-256.png AppDir/usr/share/icons/hicolor/256x256/apps/obsidian-chat.png
           cat > AppDir/AppRun << 'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
@@ -81,12 +94,130 @@ jobs:
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir \
             "dist/obsidian-chat-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage"
 
+      - name: Package Linux .deb (Debian / Ubuntu)
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          DEB_DIR="deb-pkg"
+          mkdir -p \
+            "$DEB_DIR/DEBIAN" \
+            "$DEB_DIR/usr/bin" \
+            "$DEB_DIR/usr/share/applications" \
+            "$DEB_DIR/usr/share/icons/hicolor/scalable/apps" \
+            "$DEB_DIR/usr/share/icons/hicolor/256x256/apps" \
+            "$DEB_DIR/usr/share/doc/obsidian-chat"
+          install -m 755 target/release/obsidian-chat "$DEB_DIR/usr/bin/obsidian-chat"
+          install -m 644 packaging/obsidian-chat.desktop "$DEB_DIR/usr/share/applications/obsidian-chat.desktop"
+          install -m 644 packaging/obsidian-chat.svg "$DEB_DIR/usr/share/icons/hicolor/scalable/apps/obsidian-chat.svg"
+          install -m 644 dist/obsidian-chat-256.png "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/obsidian-chat.png"
+          install -m 644 LICENSE README.md CHANGELOG.md "$DEB_DIR/usr/share/doc/obsidian-chat/"
+          cat > "$DEB_DIR/DEBIAN/control" << EOF
+          Package: obsidian-chat
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libdbus-1-3, libxkbcommon0
+          Maintainer: Obsidian Chat <noreply@github.com>
+          Homepage: https://github.com/bariscetinbc/obsidian-chat
+          Description: Obsidian Chat — darker native multi-account messaging client
+           Fast native Rust multi-account messaging app with live WhatsApp sync,
+           in-app embedded Teams/Telegram/Discord/Slack/Messenger/Instagram, and
+           system tray integration.
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_DIR" \
+            "dist/obsidian-chat-${TAG}-linux-amd64.deb"
+
+      - name: Package Linux .rpm (Fedora / openSUSE / RHEL)
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          TOPDIR="$(pwd)/rpmbuild"
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "$TOPDIR/SPECS/obsidian-chat.spec" << EOF
+          %define debug_package %{nil}
+          %global _build_id_links none
+
+          Name:           obsidian-chat
+          Version:        ${VERSION}
+          Release:        1
+          Summary:        Obsidian Chat — darker native multi-account messaging client
+          License:        GPL-2.0-or-later
+          URL:            https://github.com/bariscetinbc/obsidian-chat
+
+          %description
+          Fast native Rust multi-account messaging client with live WhatsApp sync,
+          in-app embedded Teams, Telegram, Discord, Slack, Messenger, Instagram,
+          and desktop tray integration.
+
+          %install
+          install -Dm755 $(pwd)/target/release/obsidian-chat %{buildroot}/usr/bin/obsidian-chat
+          install -Dm644 $(pwd)/packaging/obsidian-chat.desktop %{buildroot}/usr/share/applications/obsidian-chat.desktop
+          install -Dm644 $(pwd)/packaging/obsidian-chat.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/obsidian-chat.svg
+          install -Dm644 $(pwd)/dist/obsidian-chat-256.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/obsidian-chat.png
+          install -Dm644 $(pwd)/LICENSE %{buildroot}/usr/share/licenses/obsidian-chat/LICENSE
+          install -Dm644 $(pwd)/README.md %{buildroot}/usr/share/doc/obsidian-chat/README.md
+          install -Dm644 $(pwd)/CHANGELOG.md %{buildroot}/usr/share/doc/obsidian-chat/CHANGELOG.md
+
+          %files
+          /usr/bin/obsidian-chat
+          /usr/share/applications/obsidian-chat.desktop
+          /usr/share/icons/hicolor/scalable/apps/obsidian-chat.svg
+          /usr/share/icons/hicolor/256x256/apps/obsidian-chat.png
+          /usr/share/licenses/obsidian-chat/LICENSE
+          /usr/share/doc/obsidian-chat/README.md
+          /usr/share/doc/obsidian-chat/CHANGELOG.md
+          EOF
+          rpmbuild -bb --define "_topdir $TOPDIR" "$TOPDIR/SPECS/obsidian-chat.spec"
+          RPM_FILE=$(find "$TOPDIR/RPMS" -name "*.rpm" | head -n 1)
+          test -n "$RPM_FILE"
+          cp "$RPM_FILE" "dist/obsidian-chat-${TAG}-linux-x86_64.rpm"
+
+      - name: Package Linux .flatpak bundle
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.gnome.Platform//47
+          rm -rf flatpak-build flatpak-repo
+          flatpak build-init flatpak-build com.obsidianchat.app org.gnome.Platform//47 org.gnome.Platform//47
+          install -Dm755 target/release/obsidian-chat flatpak-build/files/bin/obsidian-chat
+          sed 's/^Icon=.*/Icon=com.obsidianchat.app/' packaging/obsidian-chat.desktop \
+            > flatpak-build/com.obsidianchat.app.desktop
+          install -Dm644 flatpak-build/com.obsidianchat.app.desktop \
+            flatpak-build/files/share/applications/com.obsidianchat.app.desktop
+          rm -f flatpak-build/com.obsidianchat.app.desktop
+          install -Dm644 packaging/obsidian-chat.svg \
+            flatpak-build/files/share/icons/hicolor/scalable/apps/com.obsidianchat.app.svg
+          install -Dm644 dist/obsidian-chat-256.png \
+            flatpak-build/files/share/icons/hicolor/256x256/apps/com.obsidianchat.app.png
+          install -Dm644 LICENSE flatpak-build/files/share/licenses/com.obsidianchat.app/LICENSE
+          flatpak build-finish flatpak-build \
+            --command=obsidian-chat \
+            --share=network \
+            --share=ipc \
+            --socket=x11 \
+            --socket=fallback-x11 \
+            --socket=wayland \
+            --socket=pulseaudio \
+            --device=dri \
+            --talk-name=org.freedesktop.Notifications \
+            --talk-name=org.kde.StatusNotifierWatcher \
+            --filesystem=xdg-download
+          flatpak build-export flatpak-repo flatpak-build
+          flatpak build-bundle flatpak-repo \
+            "dist/obsidian-chat-${TAG}-linux-x86_64.flatpak" \
+            com.obsidianchat.app \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
           path: |
             dist/obsidian-chat-*-linux-x86_64.tar.gz
             dist/obsidian-chat-*-linux-x86_64.AppImage
+            dist/obsidian-chat-*-linux-amd64.deb
+            dist/obsidian-chat-*-linux-x86_64.rpm
+            dist/obsidian-chat-*-linux-x86_64.flatpak
 
   build-windows:
     name: Windows (x86_64)
@@ -280,12 +411,15 @@ jobs:
             fi
             cat << 'EOF'
           ### Downloads
-          - **Linux (x86_64 archive)**: `obsidian-chat-*-linux-x86_64.tar.gz`
+          - **Linux Debian / Ubuntu (`.deb`)**: `obsidian-chat-*-linux-amd64.deb` (`sudo apt install ./obsidian-chat-*.deb`)
+          - **Linux Fedora / openSUSE / RHEL (`.rpm`)**: `obsidian-chat-*-linux-x86_64.rpm` (`sudo dnf install ./obsidian-chat-*.rpm`)
+          - **Linux Flatpak (`.flatpak`)**: `obsidian-chat-*-linux-x86_64.flatpak` (`flatpak install obsidian-chat-*.flatpak`)
           - **Linux AppImage (x86_64)**: `obsidian-chat-*-linux-x86_64.AppImage` (`chmod +x` and run directly)
+          - **Linux Archive (`.tar.gz`)**: `obsidian-chat-*-linux-x86_64.tar.gz`
           - **Windows (x86_64)**: `obsidian-chat-*-windows-x86_64.zip`
           - **macOS Apple Silicon (M1/M2/M3/M4)**: `obsidian-chat-*-macos-arm64.tar.gz`
           - **macOS Intel**: `obsidian-chat-*-macos-x86_64.tar.gz`
-          - **Android (arm64 APK)**: `obsidian-chat-*-android-arm64.apk` — includes 1-Device Phone Number Pairing (8-character code with one-tap Copy Code, no QR camera needed)
+          - **Android (arm64 APK)**: `obsidian-chat-*-android-arm64.apk` — signed v2+v3 APK with 1-Device Phone Number Pairing
 
           Licensed under **GNU General Public License v2.0 or later (GPL-2.0-or-later)**.
           EOF

@@ -141,6 +141,7 @@ pub struct AppSettings {
 
     // Privacy & Downloads
     pub download_folder: String,
+    pub webview_proxy_url: String,
     pub app_lock_enabled: bool,
     pub app_lock_pin: String,
     pub send_read_receipts: bool,
@@ -177,6 +178,7 @@ impl Default for AppSettings {
             show_tray_icon: true,
 
             download_folder: "~/Downloads/ObsidianChat".to_owned(),
+            webview_proxy_url: String::new(),
             app_lock_enabled: false,
             app_lock_pin: "1234".to_owned(),
             send_read_receipts: true,
