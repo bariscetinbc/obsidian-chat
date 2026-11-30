@@ -25,7 +25,8 @@ use whatsapp_rust::{
 };
 
 use crate::model::{
-    DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, VoiceNote,
+    DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, QuotedReply,
+    VoiceNote,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,13 +91,15 @@ pub struct LiveMessageData {
     pub attachment: Option<DocAttachment>,
     pub voice_note: Option<VoiceNote>,
     #[serde(default)]
+    pub reply_to: Option<QuotedReply>,
+    #[serde(default)]
     pub delivered_by: Vec<String>,
     #[serde(default)]
     pub read_by: Vec<String>,
 }
 
 /// Durable background journal entry written immediately when `whatsapp-rust`
-/// decrypts an inbound message/edit/revoke so no message is ever lost if the UI
+/// decrypts an inbound message/edit/revoke/reaction so no update is ever lost if the UI
 /// is minimized, idle, or exits before `state.json` finishes flushing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JournalEvent {
@@ -120,6 +123,13 @@ pub enum JournalEvent {
         chat_jid: String,
         alt_jid: Option<String>,
         target_wa_id: String,
+    },
+    ReactionReceived {
+        account_id: u64,
+        chat_jid: String,
+        alt_jid: Option<String>,
+        target_wa_id: String,
+        emoji: String,
     },
 }
 
@@ -295,6 +305,13 @@ pub enum LiveEvent {
         alt_jid: Option<String>,
         target_wa_id: String,
     },
+    ReactionReceived {
+        account_id: u64,
+        chat_jid: String,
+        alt_jid: Option<String>,
+        target_wa_id: String,
+        emoji: String,
+    },
     ChatStateSync {
         account_id: u64,
         jid: String,
@@ -366,6 +383,7 @@ pub enum LiveCommand {
         local_msg_id: u64,
         jid: String,
         text: String,
+        reply_to: Option<QuotedReply>,
     },
     EditMessage {
         account_id: u64,
@@ -723,6 +741,7 @@ impl LiveManager {
                                 local_msg_id,
                                 jid,
                                 text,
+                                reply_to,
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
@@ -732,7 +751,35 @@ impl LiveManager {
                                         let parsed: Result<Jid, _> = jid.parse();
                                         match parsed {
                                             Ok(target) => {
-                                                match client.send_text(target, text).await {
+                                                let send_res = if let Some(ref qr) = reply_to
+                                                    && let Some(ref stanza_id) = qr.wa_id
+                                                    && !stanza_id.is_empty()
+                                                {
+                                                    let mut quoted = wa::Message::default();
+                                                    quoted.conversation = Some(qr.preview.clone());
+                                                    let mut ctx_info = wa::ContextInfo::default();
+                                                    ctx_info.stanza_id = Some(stanza_id.clone());
+                                                    if let Some(ref part) = qr.participant {
+                                                        if !part.is_empty() {
+                                                            ctx_info.participant =
+                                                                Some(part.clone());
+                                                        }
+                                                    }
+                                                    ctx_info.quoted_message =
+                                                        MessageField::some(quoted);
+                                                    let mut ext =
+                                                        wa::message::ExtendedTextMessage::default();
+                                                    ext.text = Some(text);
+                                                    ext.context_info =
+                                                        MessageField::some(ctx_info);
+                                                    let mut wa_msg = wa::Message::default();
+                                                    wa_msg.extended_text_message =
+                                                        MessageField::some(ext);
+                                                    client.send_message(target, wa_msg).await
+                                                } else {
+                                                    client.send_text(target, text).await
+                                                };
+                                                match send_res {
                                                     Ok(res) => {
                                                         emit(
                                                             &tx,
@@ -2087,6 +2134,8 @@ impl EventHandler for BridgeEventHandler {
                             };
                             let (time_label, _) = format_unix_ts(ts);
                             let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
+                            let reply_to =
+                                extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
                             msgs.push(LiveMessageData {
                                 wa_id,
                                 sender,
@@ -2102,6 +2151,7 @@ impl EventHandler for BridgeEventHandler {
                                 media_spec: extracted.media_spec,
                                 attachment: extracted.attachment,
                                 voice_note: extracted.voice_note,
+                                reply_to,
                                 delivered_by,
                                 read_by,
                             });
@@ -2292,6 +2342,34 @@ impl EventHandler for BridgeEventHandler {
                         }
                     }
 
+                    // Handle live message reactions before regular body decoding
+                    if let Some(react) = base_msg.reaction_message.as_option() {
+                        if let Some(target_id) =
+                            react.key.as_option().and_then(|k| k.id.clone())
+                        {
+                            let emoji = react.text.clone().unwrap_or_default();
+                            append_live_journal(JournalEvent::ReactionReceived {
+                                account_id: self.account_id,
+                                chat_jid: chat_jid.clone(),
+                                alt_jid: alt_jid.clone(),
+                                target_wa_id: target_id.clone(),
+                                emoji: emoji.clone(),
+                            });
+                            emit(
+                                &self.evt_tx,
+                                &self.waker,
+                                LiveEvent::ReactionReceived {
+                                    account_id: self.account_id,
+                                    chat_jid: chat_jid.clone(),
+                                    alt_jid: alt_jid.clone(),
+                                    target_wa_id: target_id,
+                                    emoji,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+
                     let Some(body) = describe_wa_message(&inbound.message) else {
                         continue;
                     };
@@ -2332,6 +2410,7 @@ impl EventHandler for BridgeEventHandler {
                         .as_ref()
                         .map(|j| j.to_non_ad().to_string())
                         .filter(|s| s != &sender_jid_str);
+                    let reply_to = extract_wa_quoted_reply(&inbound.message, &chat_name, None);
                     let live_msg = LiveMessageData {
                         wa_id,
                         sender,
@@ -2351,6 +2430,7 @@ impl EventHandler for BridgeEventHandler {
                         media_spec: extracted.media_spec,
                         attachment: extracted.attachment,
                         voice_note: extracted.voice_note,
+                        reply_to,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
                     };
@@ -2578,6 +2658,70 @@ impl EventHandler for BridgeEventHandler {
 fn emit(tx: &mpsc::Sender<LiveEvent>, waker: &UiWaker, ev: LiveEvent) {
     let _ = tx.send(ev);
     waker.wake();
+}
+
+fn extract_wa_quoted_reply(
+    msg: &wa::Message,
+    chat_name: &str,
+    pushnames: Option<&HashMap<&str, &str>>,
+) -> Option<QuotedReply> {
+    let base = msg.get_base_message();
+    let ctx_info = base
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.context_info.as_option())
+        .or_else(|| {
+            base.image_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.video_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.audio_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.document_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.sticker_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })?;
+    let quoted = ctx_info.quoted_message.as_option()?;
+    let preview = describe_wa_message(quoted)?
+        .chars()
+        .take(90)
+        .collect::<String>();
+    let participant = ctx_info
+        .participant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<Jid>()
+                .map(|j| j.to_non_ad().to_string())
+                .unwrap_or_else(|_| s.to_owned())
+        });
+    let author = participant
+        .as_deref()
+        .and_then(|pj| pushnames.and_then(|m| m.get(pj).copied()).map(ToOwned::to_owned))
+        .or_else(|| participant.as_deref().map(friendly_jid_name))
+        .unwrap_or_else(|| chat_name.to_owned());
+    Some(QuotedReply {
+        author,
+        preview,
+        accent_seed: 0,
+        wa_id: ctx_info.stanza_id.clone(),
+        participant,
+    })
 }
 
 fn describe_wa_message(msg: &wa::Message) -> Option<String> {

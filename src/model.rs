@@ -239,6 +239,10 @@ pub struct QuotedReply {
     pub author: String,
     pub preview: String,
     pub accent_seed: u32,
+    #[serde(default)]
+    pub wa_id: Option<String>,
+    #[serde(default)]
+    pub participant: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

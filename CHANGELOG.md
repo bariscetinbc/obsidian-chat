@@ -2,6 +2,21 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.2.1
+
+### What's New
+- **Real WhatsApp Quoted Replies**: Incoming and historical quoted replies now display the original quoted message bar, and replying to a message sends a real linked WhatsApp reply to the recipient.
+- **Live Incoming Reactions**: Reactions sent by contacts and group members now appear live as reaction pills on the target message and persist through the background journal.
+- **Forward Messages**: Added a **Forward** option to every message's hover and right-click menu with a searchable chat picker to forward text or media to any contact or group.
+- **One-Click Chat Export (`.txt`)**: Added **Export Chat (.txt)** to every chat menu to save a clean timestamped transcript directly to your Downloads folder.
+- **Smooth Media Zoom & Pan**: Zoom in and out of photos in the media gallery using `Ctrl + Scroll`, trackpad pinch, double-click, header `+/-` buttons, or `Ctrl +` / `-` / `0`, and drag to pan while zoomed in.
+
+### Bug Fixes
+- **Removed Empty Row Under Caption-less Media**: Photos and videos without captions no longer render an extra empty bubble underneath; timestamps and delivery ticks sit cleanly over the media card.
+- **Fixed Click-to-Open on Media**: Removed an overlapping click handler on media bubbles so clicking any photo or video opens it immediately in the gallery while preserving right-click and hover menus.
+
+---
+
 ## v1.2.0
 
 ### What's New

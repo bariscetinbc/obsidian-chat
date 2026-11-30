@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use chrono::TimeZone;
+
 use crate::desktop_services::{
     AudioPlayer, TrayAction, TrayManager, UpdateCheckState, check_github_updates_async,
     classify_file, format_window_title, pick_file_async, play_notification_sound,
@@ -81,6 +83,8 @@ pub struct LightboxState {
     pub chat_id: u64,
     pub msg_id: u64,
     pub centered_msg_id: Option<u64>,
+    pub zoom: f32,
+    pub pan: [f32; 2],
     pub last_scroll_at: f64,
     pub requested_wa_ids: HashSet<String>,
 }
@@ -192,6 +196,8 @@ pub struct ObsidianApp {
     pub history_repair_inflight: HashSet<(u64, String)>,
     pub missed_recovery_done: HashSet<u64>,
     pub message_info_target: Option<(u64, u64)>,
+    pub forward_target: Option<(u64, u64)>,
+    pub forward_query: String,
     pub link_modal_account_id: Option<u64>,
     pub pair_phone_input: String,
     pub pair_use_phone_mode: bool,
@@ -459,6 +465,8 @@ impl ObsidianApp {
             history_repair_inflight: HashSet::new(),
             missed_recovery_done: HashSet::new(),
             message_info_target: None,
+            forward_target: None,
+            forward_query: String::new(),
             link_modal_account_id: None,
             pair_phone_input: String::new(),
             pair_use_phone_mode: cfg!(target_os = "android"),
@@ -610,6 +618,21 @@ impl ObsidianApp {
                                     }
                                 }
                             }
+                        }
+                        JournalEvent::ReactionReceived {
+                            account_id,
+                            chat_jid,
+                            alt_jid,
+                            target_wa_id,
+                            emoji,
+                        } => {
+                            app.apply_incoming_reaction(
+                                account_id,
+                                &chat_jid,
+                                alt_jid.as_deref(),
+                                &target_wa_id,
+                                &emoji,
+                            );
                         }
                     }
                 }
@@ -1283,10 +1306,30 @@ impl ObsidianApp {
                                 .find(|m| m.wa_id.as_deref() == Some(target_wa_id.as_str()))
                             {
                                 m.body = "This message was deleted".to_owned();
+                                m.media_path = None;
+                                m.media_caption = None;
+                                m.media_spec = None;
+                                m.attachment = None;
+                                m.voice_note = None;
                                 self.dirty = true;
                             }
                         }
                     }
+                }
+                LiveEvent::ReactionReceived {
+                    account_id,
+                    chat_jid,
+                    alt_jid,
+                    target_wa_id,
+                    emoji,
+                } => {
+                    self.apply_incoming_reaction(
+                        account_id,
+                        &chat_jid,
+                        alt_jid.as_deref(),
+                        &target_wa_id,
+                        &emoji,
+                    );
                 }
                 LiveEvent::ChatStateSync {
                     account_id,
@@ -1732,6 +1775,17 @@ impl ObsidianApp {
                         }
                     }
                     added_any = true;
+                    let mut reply_to = lm.reply_to;
+                    if let Some(qr) = reply_to.as_mut() {
+                        if let Some(resolved) = resolve_saved_name(
+                            &acc.contact_names,
+                            &acc.lid_pn_map,
+                            qr.participant.as_deref(),
+                            None,
+                        ) {
+                            qr.author = resolved;
+                        }
+                    }
                     existing.messages.push(Message {
                         id: ids.next().unwrap_or(0),
                         wa_id: Some(lm.wa_id),
@@ -1745,7 +1799,7 @@ impl ObsidianApp {
                         status: lm.status,
                         edited: false,
                         starred: false,
-                        reply_to: None,
+                        reply_to,
                         attachment: lm.attachment,
                         voice_note: lm.voice_note,
                         media_caption: lm.media_caption,
@@ -1804,6 +1858,17 @@ impl ObsidianApp {
                     } else {
                         lm.sender.clone()
                     };
+                    let mut reply_to = lm.reply_to;
+                    if let Some(qr) = reply_to.as_mut() {
+                        if let Some(resolved) = resolve_saved_name(
+                            &acc.contact_names,
+                            &acc.lid_pn_map,
+                            qr.participant.as_deref(),
+                            None,
+                        ) {
+                            qr.author = resolved;
+                        }
+                    }
                     messages.push(Message {
                         id: ids.next().unwrap_or(0),
                         wa_id: Some(lm.wa_id),
@@ -1817,7 +1882,7 @@ impl ObsidianApp {
                         status: lm.status,
                         edited: false,
                         starred: false,
-                        reply_to: None,
+                        reply_to,
                         attachment: lm.attachment,
                         voice_note: lm.voice_note,
                         media_caption: lm.media_caption,
@@ -2088,6 +2153,17 @@ impl ObsidianApp {
                 .messages
                 .last()
                 .is_some_and(|prev| prev.timestamp_secs > lm.timestamp_secs);
+            let mut reply_to = lm.reply_to;
+            if let Some(qr) = reply_to.as_mut() {
+                if let Some(resolved) = resolve_saved_name(
+                    &acc.contact_names,
+                    &acc.lid_pn_map,
+                    qr.participant.as_deref(),
+                    None,
+                ) {
+                    qr.author = resolved;
+                }
+            }
             let mut new_msg = Message {
                 id: new_msg_id,
                 wa_id: Some(lm.wa_id),
@@ -2101,7 +2177,7 @@ impl ObsidianApp {
                 status: lm.status,
                 edited: false,
                 starred: false,
-                reply_to: None,
+                reply_to,
                 attachment: lm.attachment,
                 voice_note: lm.voice_note,
                 media_caption: lm.media_caption,
@@ -2444,6 +2520,8 @@ impl ObsidianApp {
             chat_id,
             msg_id,
             centered_msg_id: None,
+            zoom: 1.0,
+            pan: [0.0, 0.0],
             last_scroll_at: 0.0,
             requested_wa_ids: HashSet::new(),
         };
@@ -3525,7 +3603,7 @@ impl ObsidianApp {
         let is_live = self.link_status(account_id).is_connected();
         let status = DeliveryStatus::Sent;
 
-        let mut live_send_target: Option<(String, String)> = None;
+        let mut live_send_target: Option<(String, String, Option<QuotedReply>)> = None;
         let mut live_edit_target: Option<(String, String, String)> = None;
 
         {
@@ -3559,9 +3637,15 @@ impl ObsidianApp {
                     self.dirty = true;
                 }
             } else {
+                let mut reply_for_live = reply.clone();
+                if let Some(ref mut qr) = reply_for_live {
+                    if qr.participant.as_deref().is_none_or(str::is_empty) {
+                        qr.participant = chat.wa_jid.clone();
+                    }
+                }
                 if is_live {
                     if let Some(jid) = chat.wa_jid.clone() {
-                        live_send_target = Some((jid, text.clone()));
+                        live_send_target = Some((jid, text.clone(), reply_for_live));
                     }
                 }
 
@@ -3615,16 +3699,320 @@ impl ObsidianApp {
             return;
         }
 
-        if let Some((jid, text)) = live_send_target {
+        if let Some((jid, text, reply_to)) = live_send_target {
             if let Some(live) = &self.live {
                 live.send(LiveCommand::SendText {
                     account_id,
                     local_msg_id: msg_id,
                     jid,
                     text,
+                    reply_to,
                 });
             }
         }
+        self.dirty = true;
+    }
+
+    pub fn apply_incoming_reaction(
+        &mut self,
+        account_id: u64,
+        chat_jid: &str,
+        alt_jid: Option<&str>,
+        target_wa_id: &str,
+        emoji: &str,
+    ) {
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            if let Some(chat) = acc
+                .chats
+                .iter_mut()
+                .find(|c| chat_matches_jid(c, chat_jid, alt_jid, &acc.lid_pn_map))
+            {
+                if let Some(m) = chat
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.wa_id.as_deref() == Some(target_wa_id))
+                {
+                    let trimmed = emoji.trim();
+                    if trimmed.is_empty() {
+                        m.reactions.pop();
+                    } else if let Some(existing) =
+                        m.reactions.iter_mut().find(|r| r.starts_with(trimmed))
+                    {
+                        let count: u32 = existing
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(1);
+                        *existing = format!("{trimmed} {}", count + 1);
+                    } else {
+                        m.reactions.push(trimmed.to_owned());
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Exports a clean timestamped plain-text transcript of the chat into the user's
+    /// configured Downloads folder (inspired by ZapFast's local chat export).
+    pub fn export_chat_transcript(&mut self, chat_id: u64) {
+        let Some((chat_name, lines)) = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .map(|c| {
+                let mut out = Vec::with_capacity(c.messages.len() + 4);
+                out.push(format!("Obsidian Chat Export — {}", c.name));
+                out.push(format!("Messages exported: {}", c.messages.len()));
+                out.push(String::new());
+                for m in &c.messages {
+                    let ts_label = if m.timestamp_secs > 0 {
+                        chrono::Local
+                            .timestamp_opt(m.timestamp_secs, 0)
+                            .single()
+                            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| m.timestamp.clone())
+                    } else {
+                        m.timestamp.clone()
+                    };
+                    let sender = if m.outgoing { "You" } else { m.sender.as_str() };
+                    let content = if !m.body.trim().is_empty() {
+                        m.body.clone()
+                    } else if let Some(cap) = &m.media_caption {
+                        format!("[{cap}]")
+                    } else if let Some(att) = &m.attachment {
+                        format!("[File: {}]", att.filename)
+                    } else if let Some(vn) = &m.voice_note {
+                        format!(
+                            "[Voice message {}:{:02}]",
+                            vn.duration_secs / 60,
+                            vn.duration_secs % 60
+                        )
+                    } else {
+                        "[Media]".to_owned()
+                    };
+                    out.push(format!("[{ts_label}] {sender}: {content}"));
+                }
+                (c.name.clone(), out)
+            })
+        else {
+            return;
+        };
+
+        let safe_name: String = chat_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let safe_name = safe_name.trim_matches('_');
+        let fname = format!(
+            "{}_export.txt",
+            if safe_name.is_empty() {
+                "chat"
+            } else {
+                safe_name
+            }
+        );
+        let raw_dir = self.settings.download_folder.trim();
+        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| PathBuf::from(raw_dir))
+        } else {
+            PathBuf::from(raw_dir)
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join(&fname);
+        let content = format!("{}\n", lines.join("\n"));
+        match std::fs::write(&dest, content.as_bytes()) {
+            Ok(()) => {
+                self.record_download_at(&fname, content.len() as u64, &dest.to_string_lossy());
+                self.push_toast(
+                    "Chat Exported",
+                    format!("Saved {fname} to Downloads"),
+                    "Export",
+                );
+            }
+            Err(err) => {
+                self.push_toast("Export Failed", format!("Could not write {fname}: {err}"), "Export");
+            }
+        }
+    }
+
+    /// Forwards a message (text or local media file) from `self.forward_target` to `target_chat_id`.
+    pub fn forward_message_to_chat(&mut self, target_chat_id: u64) {
+        let Some((src_chat_id, src_msg_id)) = self.forward_target.take() else {
+            return;
+        };
+        self.forward_query.clear();
+
+        let src_data = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == src_chat_id))
+            .and_then(|c| c.messages.iter().find(|m| m.id == src_msg_id))
+            .map(|m| {
+                (
+                    m.body.clone(),
+                    m.media_path.clone(),
+                    m.media_caption.clone(),
+                )
+            });
+        let Some((body, media_path, media_caption)) = src_data else {
+            return;
+        };
+
+        // If the source message has a local full media file on disk, forward that file;
+        // otherwise forward its text body.
+        let account_id = self.active_account_id;
+        let is_live = self.link_status(account_id).is_connected();
+        let target_info = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == target_chat_id))
+            .map(|c| (c.name.clone(), c.wa_jid.clone()));
+        let Some((target_name, target_jid)) = target_info else {
+            return;
+        };
+
+        if let Some(p) = media_path
+            .as_deref()
+            .filter(|p| !p.is_empty() && !p.contains("_thumb_") && std::path::Path::new(p).is_file())
+        {
+            if let Ok(bytes) = std::fs::read(p) {
+                let path_obj = std::path::Path::new(p);
+                let fname = path_obj
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("forwarded_media")
+                    .to_owned();
+                let (mimetype, is_image) = classify_file(path_obj);
+                let msg_id = self.alloc_id();
+                let now_secs = chrono::Utc::now().timestamp();
+                let time = now_hhmm();
+                let caption_opt = (!body.trim().is_empty()).then_some(body.clone());
+                if let Some(acc) = self.active_account_mut() {
+                    if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == target_chat_id) {
+                        chat.messages.push(Message {
+                            id: msg_id,
+                            wa_id: None,
+                            sender: "You".to_owned(),
+                            sender_jid: None,
+                            outgoing: true,
+                            timestamp_secs: now_secs,
+                            timestamp: time.clone(),
+                            date_header: None,
+                            body: body.clone(),
+                            status: DeliveryStatus::Sent,
+                            edited: false,
+                            starred: false,
+                            reply_to: None,
+                            attachment: (!is_image).then(|| DocAttachment {
+                                filename: fname.clone(),
+                                meta: format!("{} KB", (bytes.len() / 1024).max(1)),
+                                size_bytes: bytes.len() as u64,
+                            }),
+                            voice_note: None,
+                            media_caption: is_image
+                                .then(|| media_caption.unwrap_or_else(|| "Photo".to_owned())),
+                            media_path: Some(p.to_owned()),
+                            media_spec: None,
+                            delivered_by: Vec::new(),
+                            read_by: Vec::new(),
+                            reactions: vec![],
+                        });
+                        chat.last_timestamp_secs = now_secs;
+                        chat.last_time = time;
+                        rebuild_date_headers(&mut chat.messages);
+                    }
+                    acc.chats.sort_by(|a, b| {
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then_with(|| b.last_timestamp_secs.cmp(&a.last_timestamp_secs))
+                    });
+                }
+                if is_live {
+                    if let (Some(jid), Some(live)) = (target_jid, &self.live) {
+                        live.send(LiveCommand::SendMedia {
+                            account_id,
+                            local_msg_id: msg_id,
+                            jid,
+                            bytes,
+                            filename: fname,
+                            mimetype,
+                            caption: caption_opt,
+                            is_image,
+                        });
+                    }
+                }
+                self.push_toast("Message Forwarded", format!("Forwarded to {target_name}"), "WhatsApp");
+                self.dirty = true;
+                return;
+            }
+        }
+
+        let forward_text = if !body.trim().is_empty() {
+            body
+        } else if let Some(cap) = media_caption {
+            cap
+        } else {
+            return;
+        };
+
+        let msg_id = self.alloc_id();
+        let now_secs = chrono::Utc::now().timestamp();
+        let time = now_hhmm();
+        if let Some(acc) = self.active_account_mut() {
+            if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == target_chat_id) {
+                chat.messages.push(Message {
+                    id: msg_id,
+                    wa_id: None,
+                    sender: "You".to_owned(),
+                    sender_jid: None,
+                    outgoing: true,
+                    timestamp_secs: now_secs,
+                    timestamp: time.clone(),
+                    date_header: None,
+                    body: forward_text.clone(),
+                    status: DeliveryStatus::Sent,
+                    edited: false,
+                    starred: false,
+                    reply_to: None,
+                    attachment: None,
+                    voice_note: None,
+                    media_caption: None,
+                    media_path: None,
+                    media_spec: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    reactions: vec![],
+                });
+                chat.last_timestamp_secs = now_secs;
+                chat.last_time = time;
+                rebuild_date_headers(&mut chat.messages);
+            }
+            acc.chats.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_timestamp_secs.cmp(&a.last_timestamp_secs))
+            });
+        }
+        if is_live {
+            if let (Some(jid), Some(live)) = (target_jid, &self.live) {
+                live.send(LiveCommand::SendText {
+                    account_id,
+                    local_msg_id: msg_id,
+                    jid,
+                    text: forward_text,
+                    reply_to: None,
+                });
+            }
+        }
+        self.push_toast("Message Forwarded", format!("Forwarded to {target_name}"), "WhatsApp");
         self.dirty = true;
     }
 
@@ -3909,6 +4297,7 @@ impl ObsidianApp {
                     local_msg_id: msg_id,
                     jid,
                     text: initial_msg.trim().to_owned(),
+                    reply_to: None,
                 });
             }
         }

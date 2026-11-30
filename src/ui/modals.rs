@@ -20,6 +20,7 @@ pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_quick_switcher(app, ctx, palette);
     show_image_lightbox(app, ctx, palette);
     show_message_info_modal(app, ctx, palette);
+    show_forward_modal(app, ctx, palette);
     show_toasts(app, ctx, palette);
     show_lock_screen(app, ctx, palette);
 }
@@ -2064,6 +2065,41 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                     {
                                         save_copy = true;
                                     }
+                                    if main_tex.is_some() {
+                                        if ui
+                                            .button("+")
+                                            .on_hover_text("Zoom in (Ctrl + Scroll or Ctrl +)")
+                                            .clicked()
+                                        {
+                                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                                lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
+                                            }
+                                        }
+                                        let zoom_pct = (lb_snapshot.zoom * 100.0).round() as i32;
+                                        if ui
+                                            .button(format!("{zoom_pct}%"))
+                                            .on_hover_text("Reset zoom (Ctrl + 0 or double-click)")
+                                            .clicked()
+                                        {
+                                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                                lb.zoom = 1.0;
+                                                lb.pan = [0.0, 0.0];
+                                            }
+                                        }
+                                        if ui
+                                            .button("-")
+                                            .on_hover_text("Zoom out (Ctrl + Scroll or Ctrl -)")
+                                            .clicked()
+                                        {
+                                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                                lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
+                                                if lb.zoom <= 1.01 {
+                                                    lb.zoom = 1.0;
+                                                    lb.pan = [0.0, 0.0];
+                                                }
+                                            }
+                                        }
+                                    }
                                 },
                             );
                         });
@@ -2073,21 +2109,64 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         let filmstrip_h = if total > 1 { 74.0 } else { 0.0 };
                         let stage_h = (ui.available_height() - filmstrip_h - 8.0).max(150.0);
                         let stage_w = ui.available_width();
-                        let (stage_r, _) =
-                            ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
+                        let (stage_r, stage_resp) =
+                            ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click_and_drag());
 
-                        // Mouse-wheel / trackpad scroll over the media stage flips prev/next
-                        if total > 1 {
-                            let pointer_over_stage = ctx
-                                .input(|i| i.pointer.hover_pos())
-                                .is_some_and(|p| stage_r.contains(p));
-                            if pointer_over_stage {
-                                let (delta, now) =
-                                    ctx.input(|i| (i.smooth_scroll_delta, i.time));
-                                let primary = if delta.x.abs() > delta.y.abs() {
-                                    delta.x
+                        // Dark recessed stage canvas
+                        ui.painter().rect_filled(
+                            stage_r,
+                            CornerRadius::same(12),
+                            Color32::from_rgb(0x07, 0x0c, 0x10),
+                        );
+
+                        // Inner media rect (leaves breathing room for floating Prev/Next arrows)
+                        let arrow_pad = if total > 1 { 54.0 } else { 12.0 };
+                        let media_box = stage_r.shrink2(vec2(arrow_pad, 12.0));
+
+                        // Handle Ctrl+Scroll / trackpad pinch zoom, drag-to-pan, double-click zoom,
+                        // and plain mouse-wheel scrolling between photos/videos.
+                        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                        let pointer_over_stage = pointer_pos.is_some_and(|p| stage_r.contains(p));
+                        if pointer_over_stage {
+                            let (zoom_delta, smooth_delta, ctrl_held, now) = ctx.input(|i| {
+                                (
+                                    i.zoom_delta(),
+                                    i.smooth_scroll_delta,
+                                    i.modifiers.ctrl || i.modifiers.command,
+                                    i.time,
+                                )
+                            });
+                            let scroll_zoom_factor = if (zoom_delta - 1.0).abs() > 0.001 {
+                                zoom_delta
+                            } else if (ctrl_held || total == 1) && smooth_delta.y.abs() > 0.1 {
+                                (smooth_delta.y * 0.0045).exp()
+                            } else {
+                                1.0
+                            };
+
+                            if (scroll_zoom_factor - 1.0).abs() > 0.001 && main_tex.is_some() {
+                                if let Some(lb) = app.lightbox_image.as_mut() {
+                                    let old_zoom = lb.zoom.clamp(1.0, 5.0);
+                                    let new_zoom = (old_zoom * scroll_zoom_factor).clamp(1.0, 5.0);
+                                    if new_zoom <= 1.01 {
+                                        lb.zoom = 1.0;
+                                        lb.pan = [0.0, 0.0];
+                                    } else {
+                                        // Zoom cleanly toward cursor position
+                                        let ratio = new_zoom / old_zoom;
+                                        if let Some(p) = pointer_pos {
+                                            let offset = p - media_box.center();
+                                            lb.pan[0] = offset.x - (offset.x - lb.pan[0]) * ratio;
+                                            lb.pan[1] = offset.y - (offset.y - lb.pan[1]) * ratio;
+                                        }
+                                        lb.zoom = new_zoom;
+                                    }
+                                }
+                            } else if !ctrl_held && total > 1 {
+                                let primary = if smooth_delta.x.abs() > smooth_delta.y.abs() {
+                                    smooth_delta.x
                                 } else {
-                                    delta.y
+                                    smooth_delta.y
                                 };
                                 if primary.abs() > 4.0 && now - lb_snapshot.last_scroll_at > 0.16 {
                                     if primary < 0.0 && current_idx + 1 < total {
@@ -2102,25 +2181,61 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             }
                         }
 
-                        // Dark recessed stage canvas
-                        ui.painter().rect_filled(
-                            stage_r,
-                            CornerRadius::same(12),
-                            Color32::from_rgb(0x07, 0x0c, 0x10),
-                        );
-
-                        // Inner media rect (leaves breathing room for floating Prev/Next arrows)
-                        let arrow_pad = if total > 1 { 54.0 } else { 12.0 };
-                        let media_box = stage_r.shrink2(vec2(arrow_pad, 12.0));
+                        // Double-click toggles 1x <-> 2.25x zoom; drag pans when zoomed in
+                        if main_tex.is_some() && !current.is_video {
+                            if stage_resp.double_clicked() {
+                                if let Some(lb) = app.lightbox_image.as_mut() {
+                                    if lb.zoom > 1.05 {
+                                        lb.zoom = 1.0;
+                                        lb.pan = [0.0, 0.0];
+                                    } else {
+                                        lb.zoom = 2.25;
+                                        lb.pan = [0.0, 0.0];
+                                    }
+                                }
+                            }
+                            let cur_zoom = app
+                                .lightbox_image
+                                .as_ref()
+                                .map(|lb| lb.zoom)
+                                .unwrap_or(1.0);
+                            if cur_zoom > 1.01 {
+                                if stage_resp.dragged() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    let d = stage_resp.drag_delta();
+                                    if let Some(lb) = app.lightbox_image.as_mut() {
+                                        lb.pan[0] += d.x;
+                                        lb.pan[1] += d.y;
+                                    }
+                                } else if stage_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                }
+                            }
+                        }
 
                         if let Some(t) = main_tex {
                             let ts = t.size_vec2();
-                            let scale = (media_box.width() / ts.x.max(1.0))
+                            let base_scale = (media_box.width() / ts.x.max(1.0))
                                 .min(media_box.height() / ts.y.max(1.0))
                                 .min(1.0);
-                            let disp_size = ts * scale;
-                            let img_r = egui::Rect::from_center_size(media_box.center(), disp_size);
-                            ui.painter().image(
+                            let (zoom, pan) = app
+                                .lightbox_image
+                                .as_mut()
+                                .map(|lb| {
+                                    let z = lb.zoom.clamp(1.0, 5.0);
+                                    let disp = ts * (base_scale * z);
+                                    let max_x = ((disp.x - stage_r.width()) * 0.5).max(0.0);
+                                    let max_y = ((disp.y - stage_r.height()) * 0.5).max(0.0);
+                                    lb.pan[0] = lb.pan[0].clamp(-max_x, max_x);
+                                    lb.pan[1] = lb.pan[1].clamp(-max_y, max_y);
+                                    (z, vec2(lb.pan[0], lb.pan[1]))
+                                })
+                                .unwrap_or((1.0, vec2(0.0, 0.0)));
+                            let disp_size = ts * (base_scale * zoom);
+                            let img_r =
+                                egui::Rect::from_center_size(media_box.center() + pan, disp_size);
+                            let stage_painter = ui.painter().with_clip_rect(stage_r);
+                            stage_painter.image(
                                 t.id(),
                                 img_r,
                                 egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
@@ -2414,6 +2529,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
         if let Some(target) = items.get(target_i) {
             if let Some(lb) = app.lightbox_image.as_mut() {
                 lb.msg_id = target.msg_id;
+                lb.zoom = 1.0;
+                lb.pan = [0.0, 0.0];
             }
         }
     }
@@ -2497,6 +2614,141 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
 
     if close_now {
         app.lightbox_image = None;
+    }
+}
+
+/// Sleek Forward Message picker modal with instant chat search.
+fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    let Some((src_chat_id, src_msg_id)) = app.forward_target else {
+        return;
+    };
+    let preview: String = app
+        .active_account()
+        .and_then(|a| a.chats.iter().find(|c| c.id == src_chat_id))
+        .and_then(|c| c.messages.iter().find(|m| m.id == src_msg_id))
+        .map(|m| {
+            if !m.body.trim().is_empty() {
+                m.body.chars().take(80).collect()
+            } else if let Some(cap) = &m.media_caption {
+                format!("Media: {cap}")
+            } else {
+                "Media message".to_owned()
+            }
+        })
+        .unwrap_or_else(|| "Message".to_owned());
+
+    let query = app.forward_query.trim().to_lowercase();
+    let targets: Vec<(u64, String, bool)> = app
+        .active_account()
+        .map(|a| {
+            a.chats
+                .iter()
+                .filter(|c| {
+                    query.is_empty()
+                        || c.name.to_lowercase().contains(&query)
+                        || c.phone.to_lowercase().contains(&query)
+                })
+                .take(40)
+                .map(|c| (c.id, c.name.clone(), c.is_group))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut close_now = false;
+    let mut chosen_chat: Option<u64> = None;
+
+    Window::new("Forward Message")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(380.0, 420.0))
+        .frame(
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Forward to…")
+                        .size(15.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, palette, Icon::Close, 24.0, false, "Close (Esc)").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(palette.surface)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&preview)
+                            .size(12.0)
+                            .color(palette.secondary),
+                    );
+                });
+            ui.add_space(8.0);
+            ui.add(
+                TextEdit::singleline(&mut app.forward_query)
+                    .hint_text("Search contacts or groups…")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
+            ScrollArea::vertical()
+                .id_salt("forward-chat-list")
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    if targets.is_empty() {
+                        ui.label(
+                            RichText::new("No matching chats found.")
+                                .size(12.0)
+                                .color(palette.secondary),
+                        );
+                    }
+                    for (cid, cname, is_grp) in &targets {
+                        let row_w = ui.available_width();
+                        let (r, resp) = ui.allocate_exact_size(vec2(row_w, 36.0), Sense::click());
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(8), palette.surface_hover);
+                        }
+                        ui.painter().text(
+                            pos2(r.left() + 10.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            cname,
+                            FontId::proportional(13.0),
+                            palette.text,
+                        );
+                        if *is_grp {
+                            ui.painter().text(
+                                pos2(r.right() - 10.0, r.center().y),
+                                Align2::RIGHT_CENTER,
+                                "Group",
+                                FontId::proportional(10.5),
+                                palette.secondary,
+                            );
+                        }
+                        if resp.clicked() {
+                            chosen_chat = Some(*cid);
+                        }
+                    }
+                });
+        });
+
+    if let Some(target_cid) = chosen_chat {
+        app.forward_message_to_chat(target_cid);
+    } else if close_now {
+        app.forward_target = None;
+        app.forward_query.clear();
     }
 }
 

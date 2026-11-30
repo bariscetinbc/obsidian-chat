@@ -238,6 +238,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             );
                             ui.close();
                         }
+                        if ui.button("Export Chat (.txt)").clicked() {
+                            app.export_chat_transcript(chat_id);
+                            ui.close();
+                        }
                         if ui
                             .button(if chat_meta.pinned {
                                 "Unpin conversation"
@@ -765,6 +769,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut action_toggle_voice: Option<u64> = None;
             let mut action_cycle_speed = false;
             let mut action_msg_info: Option<u64> = None;
+            let mut action_forward: Option<u64> = None;
 
             // Pre-load visible media textures for this chat without cloning messages
             let media_paths: Vec<(u64, String)> = app
@@ -918,6 +923,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         &mut action_toggle_voice,
                                         &mut action_cycle_speed,
                                         &mut action_msg_info,
+                                        &mut action_forward,
                                     );
                                     prev_outgoing = Some(msg.outgoing);
                                 }
@@ -994,6 +1000,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             if let Some(mid) = action_msg_info {
                 app.message_info_target = Some((chat_id, mid));
             }
+            if let Some(mid) = action_forward {
+                app.forward_target = Some((chat_id, mid));
+                app.forward_query.clear();
+            }
         });
 }
 
@@ -1022,6 +1032,7 @@ fn render_message_row(
     action_toggle_voice: &mut Option<u64>,
     action_cycle_speed: &mut bool,
     action_msg_info: &mut Option<u64>,
+    action_forward: &mut Option<u64>,
 ) {
     let outer_align = if msg.outgoing {
         egui::Align::Max
@@ -1067,19 +1078,96 @@ fn render_message_row(
         && !(is_group && !msg.outgoing);
 
     ui.with_layout(egui::Layout::top_down(outer_align), |ui| {
+        let has_media_card = crate::app::is_gallery_media(msg) || media_tex.is_some();
+        let needs_text_bubble = !has_media_card
+            || !msg.body.trim().is_empty()
+            || msg.reply_to.is_some()
+            || msg.attachment.is_some()
+            || msg.voice_note.is_some();
+        let mut media_card_rect: Option<egui::Rect> = None;
+        let mut media_click_resp: Option<egui::Response> = None;
+
         // Optional Inline Photo / Sticker / Video Preview Card (click to open scrollable gallery!)
-        if crate::app::is_gallery_media(msg) || media_tex.is_some() {
+        if has_media_card {
             let is_video = crate::app::is_message_video(msg);
             let cap_label = msg
                 .media_caption
                 .clone()
                 .unwrap_or_else(|| if is_video { "Video" } else { "Photo" }.to_owned());
-            Frame::new()
-                .fill(Color32::from_rgb(0x18, 0x24, 0x2b))
-                .stroke(Stroke::new(1.0, palette.bubble_in_border))
+            let media_frame_resp = Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
+                    // Show group sender name above caption-less group media (just like WhatsApp)
+                    if !needs_text_bubble && is_group && !msg.outgoing {
+                        let (sname, scol) = match resolved_sender {
+                            Some((n, c)) => (n.as_str(), *c),
+                            None => (msg.sender.as_str(), palette.accent),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(sname)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(scol),
+                            );
+                        });
+                        ui.add_space(2.0);
+                    }
+
+                    let paint_media_time_pill = |painter: &egui::Painter, mr: egui::Rect| {
+                        let ts_text = if msg.starred {
+                            format!("* {}", msg.timestamp)
+                        } else {
+                            msg.timestamp.clone()
+                        };
+                        let ts_galley = painter.layout_no_wrap(
+                            ts_text,
+                            FontId::proportional(9.5),
+                            palette.text,
+                        );
+                        let tick_w = if msg.outgoing { 16.0 } else { 0.0 };
+                        let pill_w = ts_galley.size().x + tick_w + 12.0;
+                        let pill_r = egui::Rect::from_min_size(
+                            pos2(mr.right() - pill_w - 4.0, mr.bottom() - 20.0),
+                            vec2(pill_w, 16.0),
+                        );
+                        painter.rect_filled(
+                            pill_r,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 168),
+                        );
+                        painter.galley(
+                            pos2(
+                                pill_r.left() + 6.0,
+                                pill_r.center().y - ts_galley.size().y * 0.5,
+                            ),
+                            ts_galley,
+                            palette.text,
+                        );
+                        if msg.outgoing {
+                            let (tick_icon, tick_col) = match msg.status {
+                                DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
+                                DeliveryStatus::Delivered => {
+                                    (Icon::CheckDouble, palette.secondary)
+                                }
+                                DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
+                            };
+                            paint_icon(
+                                painter,
+                                egui::Rect::from_center_size(
+                                    pos2(pill_r.right() - 10.0, pill_r.center().y),
+                                    vec2(12.0, 12.0),
+                                ),
+                                tick_icon,
+                                tick_col,
+                            );
+                        }
+                    };
+
                     if let Some(tex) = media_tex {
                         let tsize = tex.size_vec2();
                         let scale = (276.0 / tsize.x.max(1.0))
@@ -1127,31 +1215,19 @@ fn render_message_row(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        // Bottom-right time pill overlay
-                        let pill_r = egui::Rect::from_min_size(
-                            pos2(mr.right() - 44.0, mr.bottom() - 20.0),
-                            vec2(40.0, 16.0),
-                        );
-                        ui.painter().rect_filled(
-                            pill_r,
-                            CornerRadius::same(7),
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 155),
-                        );
-                        ui.painter().text(
-                            pill_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &msg.timestamp,
-                            FontId::proportional(9.5),
-                            palette.text,
-                        );
+                        if !needs_text_bubble {
+                            paint_media_time_pill(ui.painter(), mr);
+                        }
                         let tip = if is_video {
                             "Click to view video in gallery"
                         } else {
-                            "Click to view photo in gallery"
+                            "Click to open & zoom photo"
                         };
-                        if resp.on_hover_text(tip).clicked() {
+                        let resp = resp.on_hover_text(tip);
+                        if resp.clicked() {
                             *action_open_lightbox = Some(msg.id);
                         }
+                        media_click_resp = Some(resp);
                     } else {
                         let (mr, resp) = ui.allocate_exact_size(vec2(236.0, 96.0), Sense::click());
                         ui.painter().rect_filled(
@@ -1218,16 +1294,30 @@ fn render_message_row(
                                 egui::StrokeKind::Inside,
                             );
                         }
+                        if !needs_text_bubble {
+                            paint_media_time_pill(ui.painter(), mr);
+                        }
                         if resp.clicked() {
                             *action_open_lightbox = Some(msg.id);
                         }
+                        media_click_resp = Some(resp);
                     }
                 });
-            ui.add_space(3.0);
+            media_card_rect = Some(media_frame_resp.response.rect);
+            if needs_text_bubble {
+                ui.add_space(3.0);
+            }
         }
 
         // Compute tight content-hugging width so outgoing & incoming bubbles never stretch past their text
-        let snug_w = if is_simple_text && !msg.body.contains('\n') {
+        let is_snug_single_line = (is_simple_text
+            || (has_media_card
+                && msg.reply_to.is_none()
+                && msg.attachment.is_none()
+                && msg.voice_note.is_none()
+                && !(is_group && !msg.outgoing)))
+            && !msg.body.contains('\n');
+        let snug_w = if is_snug_single_line {
             let text_g = ui.painter().layout_no_wrap(
                 msg.body.clone(),
                 FontId::proportional(13.2),
@@ -1251,21 +1341,22 @@ fn render_message_row(
             max_w
         };
 
-        let frame_resp = Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(radius)
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_max_width(snug_w);
-                if is_simple_text && !msg.body.contains('\n') && snug_w < max_w - 4.0 {
-                    // ZapFast signature single-line snug bubble with inline timestamp & ticks (left-to-right!)
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        render_formatted_body(ui, palette, &msg.body);
-                        render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
-                    });
-                } else {
+        let text_bubble_rect = if needs_text_bubble {
+            let frame_resp = Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(radius)
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width(snug_w);
+                    if is_snug_single_line && snug_w < max_w - 4.0 {
+                        // ZapFast signature single-line snug bubble with inline timestamp & ticks (left-to-right!)
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            render_formatted_body(ui, palette, &msg.body);
+                            render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
+                        });
+                    } else {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 5.0;
 
@@ -1485,14 +1576,25 @@ fn render_message_row(
                     });
                 }
             });
+            Some(frame_resp.response.rect)
+        } else {
+            None
+        };
 
-        // Reliable right-click context menu across the entire bubble + floating hover `⋯` button!
-        let bubble_rect = frame_resp.response.rect;
-        let bubble_interact = ui.interact(
-            bubble_rect,
-            ui.scope_id().with(("msg-ctx", msg.id)),
-            Sense::click(),
-        );
+        // Reliable right-click context menu WITHOUT stealing left-clicks from the media preview card!
+        let bubble_rect = match (media_card_rect, text_bubble_rect) {
+            (Some(mr), Some(tr)) => mr.union(tr),
+            (Some(mr), None) => mr,
+            (None, Some(tr)) => tr,
+            (None, None) => egui::Rect::NOTHING,
+        };
+        let text_bubble_interact = text_bubble_rect.map(|tr| {
+            ui.interact(
+                tr,
+                ui.scope_id().with(("msg-ctx", msg.id)),
+                Sense::click(),
+            )
+        });
 
         let btn_rect = if msg.outgoing {
             egui::Rect::from_min_size(
@@ -1580,7 +1682,17 @@ fn render_message_row(
                     author: msg.sender.clone(),
                     preview,
                     accent_seed: 0,
+                    wa_id: msg.wa_id.clone(),
+                    participant: msg.sender_jid.clone(),
                 });
+                ui.close();
+            }
+            if (!msg.body.trim().is_empty() || msg.media_path.is_some())
+                && msg.body != "You deleted this message"
+                && msg.body != "This message was deleted"
+                && ui.button("Forward").clicked()
+            {
+                *action_forward = Some(msg.id);
                 ui.close();
             }
             if !msg.body.trim().is_empty() && ui.button("Copy text").clicked() {
@@ -1629,7 +1741,12 @@ fn render_message_row(
             }
         };
 
-        bubble_interact.context_menu(&mut render_msg_menu);
+        if let Some(mresp) = media_click_resp {
+            mresp.context_menu(&mut render_msg_menu);
+        }
+        if let Some(tresp) = text_bubble_interact {
+            tresp.context_menu(&mut render_msg_menu);
+        }
         egui::Popup::menu(&menu_btn_resp)
             .id(menu_btn_resp.id.with("popup"))
             .show(&mut render_msg_menu);

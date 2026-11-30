@@ -404,6 +404,7 @@ impl eframe::App for ObsidianApp {
             || self.account_form.open
             || self.link_modal_account_id.is_some()
             || self.message_info_target.is_some()
+            || self.forward_target.is_some()
             || self.lightbox_image.is_some()
             || self.floating_monitor_open
             || self.screenshot_path.is_some()
@@ -485,6 +486,9 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if app.message_info_target.is_some() {
             app.message_info_target = None;
+        } else if app.forward_target.is_some() {
+            app.forward_target = None;
+            app.forward_query.clear();
         } else if app.lightbox_image.is_some() {
             app.lightbox_image = None;
         } else if app.quick_switcher_open {
@@ -565,16 +569,33 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.shortcuts_open = !app.shortcuts_open;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
-            app.settings.zoom_percent = (app.settings.zoom_percent + 10).min(150);
-            app.dirty = true;
+            if let Some(lb) = app.lightbox_image.as_mut() {
+                lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
+            } else {
+                app.settings.zoom_percent = (app.settings.zoom_percent + 10).min(150);
+                app.dirty = true;
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-            app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(10).max(75);
-            app.dirty = true;
+            if let Some(lb) = app.lightbox_image.as_mut() {
+                lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
+                if lb.zoom <= 1.01 {
+                    lb.zoom = 1.0;
+                    lb.pan = [0.0, 0.0];
+                }
+            } else {
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(10).max(75);
+                app.dirty = true;
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
-            app.settings.zoom_percent = 100;
-            app.dirty = true;
+            if let Some(lb) = app.lightbox_image.as_mut() {
+                lb.zoom = 1.0;
+                lb.pan = [0.0, 0.0];
+            } else {
+                app.settings.zoom_percent = 100;
+                app.dirty = true;
+            }
         }
     }
 
