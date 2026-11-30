@@ -404,10 +404,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         .strong()
                                         .color(palette.accent),
                                 );
-                                ui.label(
-                                    RichText::new(&reply.preview)
-                                        .size(11.5)
-                                        .color(palette.secondary),
+                                render_singleline_emoji_label(
+                                    ui,
+                                    &reply.preview,
+                                    11.5,
+                                    palette.secondary,
+                                    (ui.available_width() - 34.0).max(80.0),
                                 );
                             });
                             ui.with_layout(
@@ -463,34 +465,21 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .fill(palette.overlay)
                     .stroke(Stroke::new(1.0, palette.outline_strong))
                     .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::symmetric(8, 6))
+                    .inner_margin(Margin::symmetric(8, 7))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            for (label, emoji) in [
-                                ("Like", "👍"),
-                                ("Love", "❤️"),
-                                ("Haha", "😂"),
-                                ("Fire", "🔥"),
-                                ("Sparkle", "✨"),
-                                ("Party", "🎉"),
-                                ("Thanks", "🙏"),
-                                ("Cool", "😎"),
-                                ("Rocket", "🚀"),
-                                ("Idea", "💡"),
-                                ("Done", "✅"),
-                                ("Zap", "⚡"),
-                            ] {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).size(11.5).color(palette.text),
-                                        )
-                                        .fill(palette.surface)
-                                        .stroke(Stroke::new(1.0, palette.outline))
-                                        .corner_radius(CornerRadius::same(7)),
-                                    )
-                                    .clicked()
+                            for &(emoji, label) in crate::emoji::PICKER_EMOJIS {
+                                if crate::emoji::emoji_button(
+                                    ui,
+                                    emoji,
+                                    28.0,
+                                    palette.surface,
+                                    palette.surface_hover,
+                                    palette.outline,
+                                    label,
+                                )
+                                .clicked()
                                 {
                                     if let Some(c) = app
                                         .active_account_mut()
@@ -498,12 +487,42 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     {
                                         c.draft.push_str(emoji);
                                     }
-                                    app.emoji_picker_open = false;
                                 }
                             }
                         });
                     });
                 ui.add_space(5.0);
+            }
+
+            // Show a crisp full-color preview bar whenever the draft contains emojis so the
+            // user sees their actual emojis live while typing or picking them.
+            let draft_has_emoji = app
+                .active_account()
+                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                .and_then(|c| {
+                    if crate::emoji::contains_emoji(&c.draft) {
+                        Some(c.draft.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(draft_preview) = draft_has_emoji {
+                Frame::new()
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.outline))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        let max_prev_w = (ui.available_width() - 8.0).max(80.0);
+                        render_singleline_emoji_label(
+                            ui,
+                            &draft_preview.replace('\n', " "),
+                            13.0,
+                            palette.text,
+                            max_prev_w,
+                        );
+                    });
+                ui.add_space(4.0);
             }
 
             if app.attach_menu_open {
@@ -737,6 +756,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 });
 
             if send_now {
+                app.emoji_picker_open = false;
                 if app.pending_attachment.is_some() {
                     let caption = app
                         .active_account()
@@ -1310,33 +1330,57 @@ fn render_message_row(
         }
 
         // Compute tight content-hugging width so outgoing & incoming bubbles never stretch past their text
+        let emoji_only = crate::emoji::emoji_only_clusters(&msg.body);
         let is_snug_single_line = (is_simple_text
             || (has_media_card
                 && msg.reply_to.is_none()
                 && msg.attachment.is_none()
                 && msg.voice_note.is_none()
                 && !(is_group && !msg.outgoing)))
-            && !msg.body.contains('\n');
+            && !msg.body.trim().contains('\n');
         let snug_w = if is_snug_single_line {
-            let text_g = ui.painter().layout_no_wrap(
-                msg.body.clone(),
-                FontId::proportional(13.2),
-                palette.text,
-            );
             let meta_w = 36.0
                 + if msg.edited { 36.0 } else { 0.0 }
                 + if msg.outgoing { 22.0 } else { 0.0 };
-            (text_g.size().x + meta_w + 18.0).min(max_w)
+            if let Some(clusters) = &emoji_only {
+                (clusters.len() as f32 * 38.0 + meta_w + 18.0).min(max_w)
+            } else {
+                let measured_text = if crate::emoji::contains_emoji(&msg.body) {
+                    let mut s = String::with_capacity(msg.body.len());
+                    for seg in crate::emoji::split_emoji_segments(&msg.body) {
+                        match seg {
+                            crate::emoji::Segment::Text(t) => s.push_str(t),
+                            crate::emoji::Segment::Emoji(_) => s.push(crate::emoji::EMOJI_PLACEHOLDER),
+                        }
+                    }
+                    s
+                } else {
+                    msg.body.clone()
+                };
+                let text_g = ui.painter().layout_no_wrap(
+                    measured_text,
+                    FontId::proportional(13.2),
+                    palette.text,
+                );
+                (text_g.size().x + meta_w + 18.0).min(max_w)
+            }
         } else if msg.reply_to.is_some()
             && msg.attachment.is_none()
             && msg.voice_note.is_none()
         {
-            let text_g = ui.painter().layout_no_wrap(
-                msg.body.clone(),
-                FontId::proportional(13.2),
-                palette.text,
-            );
-            (text_g.size().x + 90.0).clamp(210.0, max_w)
+            let text_w = if let Some(clusters) = &emoji_only {
+                clusters.len() as f32 * 38.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap(
+                        msg.body.clone(),
+                        FontId::proportional(13.2),
+                        palette.text,
+                    )
+                    .size()
+                    .x
+            };
+            (text_w + 90.0).clamp(210.0, max_w)
         } else {
             max_w
         };
@@ -1398,10 +1442,12 @@ fn render_message_row(
                                                     .strong()
                                                     .color(Color32::from_rgb(0xe0, 0x7b, 0xae)),
                                             );
-                                            ui.label(
-                                                RichText::new(&reply.preview)
-                                                    .size(11.5)
-                                                    .color(palette.secondary),
+                                            render_singleline_emoji_label(
+                                                ui,
+                                                &reply.preview,
+                                                11.5,
+                                                palette.secondary,
+                                                (snug_w - 42.0).max(120.0),
                                             );
                                         });
                                     });
@@ -1644,19 +1690,28 @@ fn render_message_row(
         }
 
         let mut render_msg_menu = |ui: &mut Ui| {
-            ui.set_min_width(190.0);
+            ui.set_min_width(222.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (label, emoji) in [
-                    ("Like", "👍"),
-                    ("Love", "❤️"),
-                    ("Haha", "😂"),
-                    ("Fire", "🔥"),
-                    ("Thanks", "🙏"),
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (emoji, label) in [
+                    ("👍", "Thumbs up"),
+                    ("❤️", "Love"),
+                    ("😂", "Haha"),
+                    ("😮", "Wow"),
+                    ("😢", "Sad"),
+                    ("🙏", "Thanks"),
+                    ("🔥", "Fire"),
                 ] {
-                    if ui
-                        .small_button(RichText::new(label).size(11.0).color(palette.text))
-                        .clicked()
+                    if crate::emoji::emoji_button(
+                        ui,
+                        emoji,
+                        27.0,
+                        palette.surface,
+                        palette.surface_hover,
+                        Color32::TRANSPARENT,
+                        label,
+                    )
+                    .clicked()
                     {
                         *action_react = Some((msg.id, emoji.to_owned()));
                         ui.close();
@@ -1751,102 +1806,96 @@ fn render_message_row(
             .id(menu_btn_resp.id.with("popup"))
             .show(&mut render_msg_menu);
 
-        // Compact Floating Reaction Pill tucked right below the bubble's corner (picture-2.png)
+        // Compact Floating Reaction Pill tucked right below the bubble's corner
         if !msg.reactions.is_empty() {
             let row_w = ui.available_width();
-            let (row_r, _) = ui.allocate_exact_size(vec2(row_w, 20.0), Sense::hover());
+            let (row_r, _) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::hover());
             let mut cursor_x = if msg.outgoing {
                 row_r.right() - 4.0
             } else {
                 row_r.left() + 4.0
             };
             for react in &msg.reactions {
-                let count_str: String = react.chars().filter(|c| c.is_ascii_digit()).collect();
-                let label = if count_str.is_empty() {
-                    "1".to_owned()
+                let mut parts = react.split_whitespace();
+                let emoji_str = parts.next().unwrap_or(react.as_str());
+                let count: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+                let count_galley = (count > 1).then(|| {
+                    ui.painter().layout_no_wrap(
+                        count.to_string(),
+                        FontId::proportional(10.5),
+                        palette.secondary,
+                    )
+                });
+                let icon_side = 15.0;
+                let pill_w = if let Some(ref g) = count_galley {
+                    6.0 + icon_side + 4.0 + g.size().x + 7.0
                 } else {
-                    count_str
+                    6.0 + icon_side + 6.0
                 };
-                let g = ui.painter().layout_no_wrap(
-                    label,
-                    FontId::proportional(10.5),
-                    palette.secondary,
-                );
-                let pill_w = 12.0 + 4.0 + g.size().x + 12.0;
                 let pill_r = if msg.outgoing {
                     let r = egui::Rect::from_min_size(
                         pos2(cursor_x - pill_w, row_r.top()),
-                        vec2(pill_w, 19.0),
+                        vec2(pill_w, 21.0),
                     );
                     cursor_x -= pill_w + 4.0;
                     r
                 } else {
                     let r = egui::Rect::from_min_size(
                         pos2(cursor_x, row_r.top()),
-                        vec2(pill_w, 19.0),
+                        vec2(pill_w, 21.0),
                     );
                     cursor_x += pill_w + 4.0;
                     r
                 };
-                let resp = ui.interact(pill_r, ui.scope_id().with(("react", msg.id, react)), Sense::click());
-                ui.painter()
-                    .rect_filled(pill_r, CornerRadius::same(10), palette.surface);
+                let resp = ui.interact(
+                    pill_r,
+                    ui.scope_id().with(("react", msg.id, react)),
+                    Sense::click(),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    pill_r,
+                    CornerRadius::same(11),
+                    if resp.hovered() {
+                        palette.surface_hover
+                    } else {
+                        palette.surface
+                    },
+                );
                 ui.painter().rect_stroke(
                     pill_r,
-                    CornerRadius::same(10),
+                    CornerRadius::same(11),
                     Stroke::new(1.0, palette.outline_strong),
                     egui::StrokeKind::Inside,
                 );
                 let ic_r = egui::Rect::from_min_size(
-                    pos2(pill_r.left() + 5.0, pill_r.center().y - 6.0),
-                    vec2(12.0, 12.0),
+                    pos2(pill_r.left() + 6.0, pill_r.center().y - icon_side * 0.5),
+                    vec2(icon_side, icon_side),
                 );
-                paint_reaction_mark(ui.painter(), ic_r, react, palette);
-                ui.painter().galley(
-                    pos2(ic_r.right() + 4.0, pill_r.center().y - g.size().y * 0.5),
-                    g,
-                    palette.secondary,
-                );
+                if !crate::emoji::paint_emoji_cluster(ui.painter(), ui.ctx(), emoji_str, ic_r) {
+                    ui.painter().text(
+                        ic_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        emoji_str,
+                        FontId::proportional(12.0),
+                        palette.text,
+                    );
+                }
+                if let Some(g) = count_galley {
+                    ui.painter().galley(
+                        pos2(ic_r.right() + 4.0, pill_r.center().y - g.size().y * 0.5),
+                        g,
+                        palette.secondary,
+                    );
+                }
                 if resp.clicked() {
-                    *action_react = Some((msg.id, react.clone()));
+                    *action_react = Some((msg.id, emoji_str.to_owned()));
                 }
             }
         }
     });
-}
-
-fn paint_reaction_mark(painter: &egui::Painter, rect: egui::Rect, react: &str, palette: &Palette) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.42;
-    if react.contains('❤') {
-        painter.circle_filled(c + vec2(-r * 0.42, -r * 0.2), r * 0.52, palette.danger);
-        painter.circle_filled(c + vec2(r * 0.42, -r * 0.2), r * 0.52, palette.danger);
-        let tri = vec![
-            c + vec2(-r * 0.9, -r * 0.05),
-            c + vec2(r * 0.9, -r * 0.05),
-            c + vec2(0.0, r * 0.95),
-        ];
-        painter.add(egui::Shape::convex_polygon(tri, palette.danger, Stroke::NONE));
-    } else {
-        // Crisp warm gold thumbs-up / like emblem
-        let gold = Color32::from_rgb(0xf5, 0xc2, 0x42);
-        painter.rect_filled(
-            egui::Rect::from_center_size(c + vec2(r * 0.18, r * 0.2), vec2(r * 1.15, r * 0.95)),
-            CornerRadius::same(2),
-            gold,
-        );
-        painter.rect_filled(
-            egui::Rect::from_center_size(c + vec2(-r * 0.62, r * 0.24), vec2(r * 0.36, r * 0.9)),
-            CornerRadius::same(1),
-            Color32::from_rgb(0x4b, 0x9c, 0xd3),
-        );
-        let thumb = vec![
-            c + vec2(-r * 0.2, -r * 0.25),
-            c + vec2(r * 0.15, -r * 0.95),
-            c + vec2(r * 0.45, -r * 0.25),
-        ];
-        painter.add(egui::Shape::convex_polygon(thumb, gold, Stroke::NONE));
-    }
 }
 
 fn paint_status_tick(
@@ -1955,8 +2004,64 @@ fn render_inline_meta_rtl(
     }
 }
 
-fn render_formatted_body(ui: &mut Ui, palette: &Palette, text: &str) {
+fn render_singleline_emoji_label(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+) {
+    let font = FontId::proportional(size);
+    if !crate::emoji::contains_emoji(text) {
+        ui.label(RichText::new(text).size(size).color(color));
+        return;
+    }
     let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(40.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let mut placements = Vec::new();
+    crate::emoji::append_job_with_emoji(
+        &mut job,
+        &mut placements,
+        text,
+        egui::TextFormat::simple(font, color),
+    );
+    let galley = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley.clone(), color);
+    crate::emoji::paint_galley_emojis(ui.painter(), ui.ctx(), &galley, rect.min, &placements, color);
+}
+
+fn render_formatted_body(ui: &mut Ui, palette: &Palette, text: &str) {
+    // Jumbo full-color WhatsApp emojis when a message is just 1-3 emojis
+    if let Some(clusters) = crate::emoji::emoji_only_clusters(text) {
+        let side = 34.0;
+        let gap = 4.0;
+        let total_w = clusters.len() as f32 * side + (clusters.len().saturating_sub(1)) as f32 * gap;
+        let (rect, _) = ui.allocate_exact_size(vec2(total_w, side), Sense::hover());
+        for (i, cluster) in clusters.iter().enumerate() {
+            let er = egui::Rect::from_min_size(
+                pos2(rect.left() + i as f32 * (side + gap), rect.top()),
+                vec2(side, side),
+            );
+            if !crate::emoji::paint_emoji_cluster(ui.painter(), ui.ctx(), cluster, er) {
+                ui.painter().text(
+                    er.center(),
+                    egui::Align2::CENTER_CENTER,
+                    cluster,
+                    FontId::proportional(24.0),
+                    palette.text,
+                );
+            }
+        }
+        return;
+    }
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(40.0);
+    let mut placements: Vec<String> = Vec::new();
     let font = FontId::proportional(13.2);
     let bold_font = FontId::proportional(13.5);
 
@@ -1968,7 +2073,14 @@ fn render_formatted_body(ui: &mut Ui, palette: &Palette, text: &str) {
         while !rest.is_empty() {
             if let Some(http_idx) = rest.find("https://").or_else(|| rest.find("http://")) {
                 if http_idx > 0 {
-                    append_styled_spans(&mut job, &rest[..http_idx], palette, &font, &bold_font);
+                    append_styled_spans(
+                        &mut job,
+                        &mut placements,
+                        &rest[..http_idx],
+                        palette,
+                        &font,
+                        &bold_font,
+                    );
                 }
                 let after = &rest[http_idx..];
                 let end = after.find(char::is_whitespace).unwrap_or(after.len());
@@ -1977,16 +2089,32 @@ fn render_formatted_body(ui: &mut Ui, palette: &Palette, text: &str) {
                 job.append(&after[..end], 0.0, fmt);
                 rest = &after[end..];
             } else {
-                append_styled_spans(&mut job, rest, palette, &font, &bold_font);
+                append_styled_spans(&mut job, &mut placements, rest, palette, &font, &bold_font);
                 break;
             }
         }
     }
-    ui.label(job);
+
+    if placements.is_empty() {
+        ui.label(job);
+    } else {
+        let galley = ui.painter().layout_job(job);
+        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        ui.painter().galley(rect.min, galley.clone(), palette.text);
+        crate::emoji::paint_galley_emojis(
+            ui.painter(),
+            ui.ctx(),
+            &galley,
+            rect.min,
+            &placements,
+            palette.text,
+        );
+    }
 }
 
 fn append_styled_spans(
     job: &mut egui::text::LayoutJob,
+    placements: &mut Vec<String>,
     mut slice: &str,
     palette: &Palette,
     font: &FontId,
@@ -1996,14 +2124,20 @@ fn append_styled_spans(
         let next_marker = slice.find(['*', '_', '~']);
         match next_marker {
             None => {
-                job.append(slice, 0.0, egui::TextFormat::simple(font.clone(), palette.text));
+                crate::emoji::append_job_with_emoji(
+                    job,
+                    placements,
+                    slice,
+                    egui::TextFormat::simple(font.clone(), palette.text),
+                );
                 break;
             }
             Some(idx) => {
                 if idx > 0 {
-                    job.append(
+                    crate::emoji::append_job_with_emoji(
+                        job,
+                        placements,
                         &slice[..idx],
-                        0.0,
                         egui::TextFormat::simple(font.clone(), palette.text),
                     );
                 }
@@ -2030,7 +2164,7 @@ fn append_styled_spans(
                                 f
                             }
                         };
-                        job.append(inner, 0.0, fmt);
+                        crate::emoji::append_job_with_emoji(job, placements, inner, fmt);
                         slice = &after[close + 1..];
                         continue;
                     }

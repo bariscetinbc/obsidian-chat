@@ -1,10 +1,10 @@
 use egui::{
-    Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextEdit, Ui, vec2,
+    CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextEdit, Ui, vec2,
 };
 
 use crate::app::ObsidianApp;
 use crate::teams::{TeamsStatus, normalize_teams_url};
-use crate::theme::{Icon, Palette, icon_button, lerp_color, paint_provider_badge};
+use crate::theme::{Icon, Palette, icon_button, paint_provider_badge};
 
 /// Renders any web-based messaging app (Teams, Telegram, Discord, Slack, Messenger,
 /// Instagram, Google Messages, Apple Messages, or Custom Web App) **directly inside
@@ -47,9 +47,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let mut do_retry = false;
 
     let prov_label = provider.label();
-    let brand_soft = lerp_color(acc_color, Color32::WHITE, 0.35);
+    let show_url_bar = matches!(provider, crate::model::AccountProvider::CustomWeb);
 
-    // Sleek 44px Obsidian Top Bar with crisp vector icons (zero missing glyphs!)
+    // Sleek 44px Obsidian Top Bar with clean native app controls (hides engine/OAuth internals)
     egui::Panel::top("embedded-webapp-topbar")
         .resizable(false)
         .exact_size(44.0)
@@ -84,32 +84,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .color(palette.text),
                         );
 
-                        // Live status pill
-                        let (dot_col, status_txt) = match &status {
-                            TeamsStatus::Running { .. } => (palette.accent, "In-App"),
-                            TeamsStatus::Error(_) => (palette.danger, "Error"),
-                            _ => (brand_soft, prov_label),
-                        };
-                        Frame::new()
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, palette.outline))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    let (dr, _) =
-                                        ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                                    ui.painter().circle_filled(dr.center(), 3.0, dot_col);
-                                    ui.label(
-                                        RichText::new(status_txt)
-                                            .size(10.5)
-                                            .color(palette.secondary),
-                                    );
-                                });
-                            });
-
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
 
                         // Crisp vector navigation buttons (Back, Forward, Reload, Home)
                         if icon_button(ui, palette, Icon::ArrowLeft, 28.0, false, "Back").clicked()
@@ -126,30 +101,32 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         {
                             do_reload = true;
                         }
-                        if icon_button(ui, palette, Icon::Home, 28.0, false, "Go to app home URL")
+                        if icon_button(ui, palette, Icon::Home, 28.0, false, "Go to app home")
                             .clicked()
                         {
                             do_home = true;
                         }
 
-                        // Address bar (press Enter to navigate inside the embedded WebView)
-                        let right_reserve = 148.0;
-                        let url_w = (ui.available_width() - right_reserve).clamp(140.0, 560.0);
-                        let resp = ui.add(
-                            TextEdit::singleline(url_buf)
-                                .desired_width(url_w)
-                                .hint_text(provider.default_url())
-                                .margin(Margin::symmetric(10, 5)),
-                        );
-                        if !resp.has_focus() {
-                            if let Some(cur) = &live_url {
-                                if url_buf != cur {
-                                    *url_buf = cur.clone();
-                                }
+                        // Only show the address bar for Custom Web Apps so Teams/Discord/Slack
+                        // stay clean and native without exposing internal OAuth/login URLs.
+                        if show_url_bar {
+                            let right_reserve = 148.0;
+                            let url_w = (ui.available_width() - right_reserve).clamp(140.0, 520.0);
+                            let resp = ui.add(
+                                TextEdit::singleline(url_buf)
+                                    .desired_width(url_w)
+                                    .hint_text(provider.default_url())
+                                    .margin(Margin::symmetric(10, 5)),
+                            );
+                            if !resp.has_focus()
+                                && let Some(cur) = &live_url
+                                && url_buf != cur
+                            {
+                                *url_buf = cur.clone();
                             }
-                        }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            do_navigate = Some(url_buf.clone());
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                do_navigate = Some(url_buf.clone());
+                            }
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

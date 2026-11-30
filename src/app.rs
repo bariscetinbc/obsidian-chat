@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 
@@ -171,6 +172,7 @@ pub struct ObsidianApp {
     pub voice_progress: f32,
     pub voice_speed: f32,
     pub audio_player: AudioPlayer,
+    recent_self_reactions: Vec<(String, String, Instant)>,
 
     // Global Ctrl+K quick switcher & automatic GitHub update checker
     pub quick_switcher_open: bool,
@@ -431,6 +433,7 @@ impl ObsidianApp {
             voice_progress: 0.0,
             voice_speed: 1.0,
             audio_player: AudioPlayer::default(),
+            recent_self_reactions: Vec::new(),
 
             quick_switcher_open: false,
             quick_switcher_query: String::new(),
@@ -1771,6 +1774,9 @@ impl ObsidianApp {
                                     prev.status = prev.status.advance(lm.status);
                                 }
                             }
+                            if prev.reactions.is_empty() && !lm.reactions.is_empty() {
+                                prev.reactions = lm.reactions;
+                            }
                             continue;
                         }
                     }
@@ -1807,7 +1813,7 @@ impl ObsidianApp {
                         media_spec: lm.media_spec,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
-                        reactions: vec![],
+                        reactions: lm.reactions,
                     });
                 }
                 if existing.is_group {
@@ -1890,7 +1896,7 @@ impl ObsidianApp {
                         media_spec: lm.media_spec,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
-                        reactions: vec![],
+                        reactions: lm.reactions,
                     });
                 }
                 messages.sort_by_key(|m| m.timestamp_secs);
@@ -2185,7 +2191,7 @@ impl ObsidianApp {
                 media_spec: lm.media_spec,
                 delivered_by: lm.delivered_by,
                 read_by: lm.read_by,
-                reactions: vec![],
+                reactions: lm.reactions,
             };
             if let Some(list) = buffered_receipts {
                 for (aj, aa, st) in list {
@@ -3721,34 +3727,61 @@ impl ObsidianApp {
         target_wa_id: &str,
         emoji: &str,
     ) {
+        // Deduplicate echoes of reactions we just sent from this Obsidian Chat window
+        // so clicking 👍 never double-counts to "👍 2" when WhatsApp echoes it back.
+        let trimmed = emoji.trim();
+        let now = Instant::now();
+        self.recent_self_reactions
+            .retain(|(_, _, ts)| now.duration_since(*ts) < Duration::from_secs(15));
+        if let Some(pos) = self
+            .recent_self_reactions
+            .iter()
+            .position(|(wid, em, _)| wid == target_wa_id && em == trimmed)
+        {
+            self.recent_self_reactions.remove(pos);
+            return;
+        }
+
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
-            if let Some(chat) = acc
+            let preferred_idx = acc
                 .chats
-                .iter_mut()
-                .find(|c| chat_matches_jid(c, chat_jid, alt_jid, &acc.lid_pn_map))
-            {
-                if let Some(m) = chat
-                    .messages
+                .iter()
+                .position(|c| chat_matches_jid(c, chat_jid, alt_jid, &acc.lid_pn_map));
+            let found_pos = preferred_idx
+                .and_then(|ci| {
+                    acc.chats[ci]
+                        .messages
+                        .iter()
+                        .position(|m| m.wa_id.as_deref() == Some(target_wa_id))
+                        .map(|mi| (ci, mi))
+                })
+                .or_else(|| {
+                    acc.chats.iter().enumerate().find_map(|(ci, c)| {
+                        c.messages
+                            .iter()
+                            .position(|m| m.wa_id.as_deref() == Some(target_wa_id))
+                            .map(|mi| (ci, mi))
+                    })
+                });
+            if let Some((ci, mi)) = found_pos {
+                let m = &mut acc.chats[ci].messages[mi];
+                if trimmed.is_empty() {
+                    m.reactions.pop();
+                } else if let Some(existing) = m
+                    .reactions
                     .iter_mut()
-                    .find(|m| m.wa_id.as_deref() == Some(target_wa_id))
+                    .find(|r| r.split_whitespace().next() == Some(trimmed))
                 {
-                    let trimmed = emoji.trim();
-                    if trimmed.is_empty() {
-                        m.reactions.pop();
-                    } else if let Some(existing) =
-                        m.reactions.iter_mut().find(|r| r.starts_with(trimmed))
-                    {
-                        let count: u32 = existing
-                            .split_whitespace()
-                            .nth(1)
-                            .and_then(|n| n.parse().ok())
-                            .unwrap_or(1);
-                        *existing = format!("{trimmed} {}", count + 1);
-                    } else {
-                        m.reactions.push(trimmed.to_owned());
-                    }
-                    self.dirty = true;
+                    let count: u32 = existing
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(1);
+                    *existing = format!("{trimmed} {}", count + 1);
+                } else {
+                    m.reactions.push(trimmed.to_owned());
                 }
+                self.dirty = true;
             }
         }
     }
@@ -4076,12 +4109,27 @@ impl ObsidianApp {
         {
             let chat_jid = chat.wa_jid.clone();
             if let Some(m) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
-                let tag = format!("{emoji} 1");
-                let removed = if let Some(pos) = m.reactions.iter().position(|r| r == &tag) {
-                    m.reactions.remove(pos);
+                let emoji_key = emoji.split_whitespace().next().unwrap_or(emoji).trim();
+                let removed = if let Some(pos) = m
+                    .reactions
+                    .iter()
+                    .position(|r| r.split_whitespace().next() == Some(emoji_key))
+                {
+                    let count: u32 = m.reactions[pos]
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(1);
+                    if count > 2 {
+                        m.reactions[pos] = format!("{emoji_key} {}", count - 1);
+                    } else if count == 2 {
+                        m.reactions[pos] = emoji_key.to_owned();
+                    } else {
+                        m.reactions.remove(pos);
+                    }
                     true
                 } else {
-                    m.reactions.push(tag);
+                    m.reactions.push(emoji_key.to_owned());
                     false
                 };
                 if is_live {
@@ -4089,7 +4137,7 @@ impl ObsidianApp {
                         let send_emoji = if removed {
                             String::new()
                         } else {
-                            emoji.to_owned()
+                            emoji_key.to_owned()
                         };
                         live_req =
                             Some((cjid, wid, m.outgoing, m.sender_jid.clone(), send_emoji));
@@ -4100,6 +4148,8 @@ impl ObsidianApp {
         }
 
         if let Some((chat_jid, wa_id, from_me, sender_jid, send_emoji)) = live_req {
+            self.recent_self_reactions
+                .push((wa_id.clone(), send_emoji.clone(), Instant::now()));
             if let Some(live) = &self.live {
                 live.send(LiveCommand::SendReaction {
                     account_id,

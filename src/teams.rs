@@ -9,7 +9,7 @@ use crate::model::default_teams_url;
 pub enum TeamsStatus {
     NotSignedIn,
     SignedInSaved,
-    Running { engine: String },
+    Running,
     Error(String),
 }
 
@@ -18,17 +18,17 @@ impl TeamsStatus {
         match self {
             Self::NotSignedIn => "Ready",
             Self::SignedInSaved => "Session saved",
-            Self::Running { .. } => "In-App",
+            Self::Running => "In-App",
             Self::Error(_) => "Error",
         }
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self, Self::Running { .. })
+        matches!(self, Self::Running)
     }
 
     pub fn is_signed_in(&self) -> bool {
-        matches!(self, Self::Running { .. } | Self::SignedInSaved)
+        matches!(self, Self::Running | Self::SignedInSaved)
     }
 }
 
@@ -106,6 +106,115 @@ const DARK_INIT_JS: &str = r#"
     style.textContent = '::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-track { background: #060b0e; } ::-webkit-scrollbar-thumb { background: #1e2d37; border-radius: 4px; }';
     (document.head || document.documentElement).appendChild(style);
   } catch (_) {}
+
+  // Some Linux distros (e.g. Arch) compile webkit2gtk-4.1 with ENABLE_WEB_RTC=OFF,
+  // leaving window.RTCPeerConnection undefined. When native WebRTC is absent, provide
+  // a safe fallback so Microsoft Teams v2's calling SDK does not crash on boot and
+  // auto-dismiss the blocking "can't receive or make calls right now" dialog while chatting.
+  try {
+    if (typeof window.RTCPeerConnection === 'undefined') {
+      var StubSDP = function(init) {
+        this.type = (init && init.type) || 'offer';
+        this.sdp = (init && init.sdp) || '';
+      };
+      StubSDP.prototype.toJSON = function() { return { type: this.type, sdp: this.sdp }; };
+      var StubICE = function(init) {
+        this.candidate = (init && init.candidate) || '';
+        this.sdpMid = (init && init.sdpMid) || null;
+        this.sdpMLineIndex = (init && init.sdpMLineIndex) || null;
+      };
+      StubICE.prototype.toJSON = function() {
+        return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex };
+      };
+      var StubPC = function() {
+        this.signalingState = 'stable';
+        this.iceGatheringState = 'complete';
+        this.iceConnectionState = 'new';
+        this.connectionState = 'new';
+        this.localDescription = null;
+        this.remoteDescription = null;
+        this._listeners = {};
+      };
+      StubPC.prototype.addEventListener = function(t, fn) {
+        (this._listeners[t] = this._listeners[t] || []).push(fn);
+      };
+      StubPC.prototype.removeEventListener = function(t, fn) {
+        var list = this._listeners[t];
+        if (list) this._listeners[t] = list.filter(function(x) { return x !== fn; });
+      };
+      StubPC.prototype.dispatchEvent = function() { return true; };
+      StubPC.prototype.createOffer = function() { return Promise.resolve(new StubSDP({ type: 'offer', sdp: 'v=0\r\n' })); };
+      StubPC.prototype.createAnswer = function() { return Promise.resolve(new StubSDP({ type: 'answer', sdp: 'v=0\r\n' })); };
+      StubPC.prototype.setLocalDescription = function(d) { this.localDescription = d || null; return Promise.resolve(); };
+      StubPC.prototype.setRemoteDescription = function(d) { this.remoteDescription = d || null; return Promise.resolve(); };
+      StubPC.prototype.addIceCandidate = function() { return Promise.resolve(); };
+      StubPC.prototype.getSenders = function() { return []; };
+      StubPC.prototype.getReceivers = function() { return []; };
+      StubPC.prototype.getTransceivers = function() { return []; };
+      StubPC.prototype.addTrack = function(track) { return { track: track, getParameters: function() { return { codecs: [], encodings: [] }; }, setParameters: function() { return Promise.resolve(); } }; };
+      StubPC.prototype.removeTrack = function() {};
+      StubPC.prototype.addTransceiver = function(kind) {
+        return { mid: null, direction: 'inactive', currentDirection: 'inactive', sender: { track: null }, receiver: { track: null }, setCodecPreferences: function() {}, stop: function() {} };
+      };
+      StubPC.prototype.createDataChannel = function(label) {
+        return { label: label || '', readyState: 'closed', send: function() {}, close: function() {}, addEventListener: function() {}, removeEventListener: function() {} };
+      };
+      StubPC.prototype.getStats = function() { return Promise.resolve(new Map()); };
+      StubPC.prototype.close = function() { this.signalingState = 'closed'; this.connectionState = 'closed'; this.iceConnectionState = 'closed'; };
+      window.RTCSessionDescription = window.RTCSessionDescription || StubSDP;
+      window.RTCIceCandidate = window.RTCIceCandidate || StubICE;
+      window.RTCPeerConnection = StubPC;
+      window.webkitRTCPeerConnection = window.webkitRTCPeerConnection || StubPC;
+      if (typeof window.RTCRtpSender === 'undefined') {
+        window.RTCRtpSender = { getCapabilities: function() { return { codecs: [], headerExtensions: [] }; } };
+      }
+      if (typeof window.RTCRtpReceiver === 'undefined') {
+        window.RTCRtpReceiver = { getCapabilities: function() { return { codecs: [], headerExtensions: [] }; } };
+      }
+
+      var host = (location && location.hostname || '').toLowerCase();
+      if (host.indexOf('teams.microsoft.com') !== -1 || host.indexOf('teams.live.com') !== -1) {
+        var dismissTeamsCallError = function() {
+          try {
+            var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+            for (var i = 0; i < dialogs.length; i++) {
+              var d = dialogs[i];
+              var txt = (d.innerText || d.textContent || '').toLowerCase();
+              if (txt.indexOf("can't receive or make calls right now") !== -1 ||
+                  txt.indexOf("cannot receive or make calls right now") !== -1) {
+                var btns = d.querySelectorAll('button');
+                var clicked = false;
+                for (var j = 0; j < btns.length; j++) {
+                  var b = btns[j];
+                  var label = ((b.innerText || b.getAttribute('aria-label') || '')).trim().toLowerCase();
+                  if (label === 'cancel' || label === 'close' || label === 'dismiss' || label === 'ok') {
+                    b.click();
+                    clicked = true;
+                    break;
+                  }
+                }
+                if (!clicked) {
+                  d.style.display = 'none';
+                }
+              }
+            }
+          } catch (_) {}
+        };
+        var startObserver = function() {
+          dismissTeamsCallError();
+          if (document.body) {
+            var obs = new MutationObserver(dismissTeamsCallError);
+            obs.observe(document.body, { childList: true, subtree: true });
+          }
+        };
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', startObserver);
+        } else {
+          startObserver();
+        }
+      }
+    }
+  } catch (_) {}
 })();
 "#;
 
@@ -151,29 +260,312 @@ fn parse_proxy_config(raw_setting: &str) -> Option<wry::ProxyConfig> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn find_chromium_helper() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let beside = exe.with_file_name("obsidian-chromium-view");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    [
+        PathBuf::from("/usr/libexec/obsidian-chat/obsidian-chromium-view"),
+        PathBuf::from("/usr/lib/obsidian-chat/obsidian-chromium-view"),
+        crate::model::app_data_dir().join("obsidian-chromium-view"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_parent_xid(frame: &eframe::Frame) -> Option<u64> {
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = frame.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xlib(h) if h.window != 0 => Some(h.window),
+        RawWindowHandle::Xcb(h) => Some(h.window.get() as u64),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+enum EmbeddedBackend {
+    Wry {
+        webview: Box<wry::WebView>,
+        _context: Box<wry::WebContext>,
+    },
+    #[cfg(target_os = "linux")]
+    Chromium {
+        child: Option<std::process::Child>,
+        cmd_tx: Option<std::sync::mpsc::Sender<String>>,
+        url_rx: std::sync::mpsc::Receiver<String>,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
 #[cfg(not(target_os = "android"))]
 struct EmbeddedSlot {
-    webview: wry::WebView,
-    _context: wry::WebContext,
+    backend: EmbeddedBackend,
     last_bounds: Option<(i32, i32, u32, u32)>,
     visible: bool,
     current_url: String,
 }
 
 #[cfg(not(target_os = "android"))]
-fn embedded_engine_name() -> &'static str {
+impl EmbeddedSlot {
     #[cfg(target_os = "linux")]
-    {
-        "In-App"
+    fn is_wry(&self) -> bool {
+        matches!(self.backend, EmbeddedBackend::Wry { .. })
     }
-    #[cfg(target_os = "windows")]
-    {
-        "WebView2"
+
+    fn set_bounds(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                let wry_rect = wry::Rect {
+                    position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                    size: wry::dpi::PhysicalSize::new(w, h).into(),
+                };
+                let _ = webview.set_bounds(wry_rect);
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.send(format!("BOUNDS {x} {y} {w} {h}"));
+                }
+            }
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        "WKWebView"
+
+    fn set_visible(&mut self, vis: bool) {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                let _ = webview.set_visible(vis);
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.send(if vis { "SHOW" } else { "HIDE" }.to_owned());
+                }
+            }
+        }
+        self.visible = vis;
     }
+
+    fn load_url(&mut self, url: &str) -> bool {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                if webview.load_url(url).is_ok() {
+                    self.current_url = url.to_owned();
+                    return true;
+                }
+                false
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    if tx.send(format!("NAV {url}")).is_ok() {
+                        self.current_url = url.to_owned();
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn go_back(&mut self) {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                let _ = webview.evaluate_script("window.history.back();");
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.send("BACK".to_owned());
+                }
+            }
+        }
+    }
+
+    fn go_forward(&mut self) {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                let _ = webview.evaluate_script("window.history.forward();");
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.send("FORWARD".to_owned());
+                }
+            }
+        }
+    }
+
+    fn reload(&mut self) {
+        match &mut self.backend {
+            EmbeddedBackend::Wry { webview, .. } => {
+                let _ = webview.reload();
+            }
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { cmd_tx, .. } => {
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.send("RELOAD".to_owned());
+                }
+            }
+        }
+    }
+
+    fn live_url(&self) -> Option<String> {
+        match &self.backend {
+            EmbeddedBackend::Wry { webview, .. } => webview
+                .url()
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| Some(self.current_url.clone())),
+            #[cfg(target_os = "linux")]
+            EmbeddedBackend::Chromium { .. } => Some(self.current_url.clone()),
+        }
+    }
+
+    /// Returns `(alive, chromium_failed_on_startup)`.
+    fn poll_backend(&mut self) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        if let EmbeddedBackend::Chromium {
+            child,
+            url_rx,
+            ready,
+            ..
+        } = &mut self.backend
+        {
+            while let Ok(u) = url_rx.try_recv() {
+                if !u.is_empty() {
+                    self.current_url = u;
+                }
+            }
+            if let Some(ch) = child.as_mut() {
+                if let Ok(Some(_)) = ch.try_wait() {
+                    let startup_fail = !ready.load(std::sync::atomic::Ordering::Relaxed);
+                    return (false, startup_fail);
+                }
+            }
+        }
+        (true, false)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for EmbeddedSlot {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let EmbeddedBackend::Chromium { child, cmd_tx, .. } = &mut self.backend {
+            if let Some(tx) = cmd_tx.take() {
+                let _ = tx.send("QUIT".to_owned());
+            }
+            if let Some(mut ch) = child.take() {
+                // Reap off the UI thread so closing/reloading never freezes the window,
+                // giving Chromium up to 400ms to flush cookies cleanly before SIGKILL.
+                let _ = std::thread::Builder::new()
+                    .name("obsidian-chromium-reap".to_owned())
+                    .spawn(move || {
+                        for _ in 0..16 {
+                            if matches!(ch.try_wait(), Ok(Some(_))) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    });
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_spawn_linux_chromium(
+    frame: &eframe::Frame,
+    profile_dir: &std::path::Path,
+    url: &str,
+    bounds: (i32, i32, u32, u32),
+    proxy_url: &str,
+) -> Option<EmbeddedSlot> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let helper = find_chromium_helper()?;
+    let parent_xid = linux_parent_xid(frame)?;
+    let chromium_profile = profile_dir.join("chromium");
+    let _ = std::fs::create_dir_all(&chromium_profile);
+
+    let (x, y, w, h) = bounds;
+    let mut cmd = Command::new(helper);
+    cmd.args([
+        "--parent",
+        &parent_xid.to_string(),
+        "--profile",
+        &chromium_profile.to_string_lossy(),
+        "--url",
+        url,
+        "--bounds",
+        &x.to_string(),
+        &y.to_string(),
+        &w.to_string(),
+        &h.to_string(),
+    ]);
+    let trimmed_proxy = proxy_url.trim();
+    if !trimmed_proxy.is_empty() {
+        cmd.args(["--proxy", trimmed_proxy]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    // Dedicated non-blocking IPC command writer thread so the UI thread NEVER stalls!
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("obsidian-chromium-tx".to_owned())
+        .spawn(move || {
+            while let Ok(line) = cmd_rx.recv() {
+                let is_quit = line == "QUIT";
+                if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() || is_quit {
+                    break;
+                }
+            }
+        });
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_rx = Arc::clone(&ready);
+    let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("obsidian-chromium-rx".to_owned())
+        .spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line == "READY" {
+                    ready_rx.store(true, Ordering::Relaxed);
+                } else if let Some(u) = line.strip_prefix("URL ") {
+                    let _ = url_tx.send(u.trim().to_owned());
+                }
+            }
+        });
+
+    Some(EmbeddedSlot {
+        backend: EmbeddedBackend::Chromium {
+            child: Some(child),
+            cmd_tx: Some(cmd_tx),
+            url_rx,
+            ready,
+        },
+        last_bounds: Some(bounds),
+        visible: true,
+        current_url: url.to_owned(),
+    })
 }
 
 pub struct TeamsManager {
@@ -183,6 +575,8 @@ pub struct TeamsManager {
     pending_nav_tx: std::sync::mpsc::Sender<(u64, String)>,
     #[cfg(not(target_os = "android"))]
     pending_nav_rx: std::sync::mpsc::Receiver<(u64, String)>,
+    #[cfg(target_os = "linux")]
+    chromium_disabled: bool,
     last_error: HashMap<u64, String>,
     saved_cache: RefCell<HashMap<u64, (bool, Instant)>>,
     active_visible_id: Option<u64>,
@@ -205,6 +599,8 @@ impl TeamsManager {
             pending_nav_tx,
             #[cfg(not(target_os = "android"))]
             pending_nav_rx,
+            #[cfg(target_os = "linux")]
+            chromium_disabled: false,
             last_error: HashMap::new(),
             saved_cache: RefCell::new(HashMap::new()),
             active_visible_id: None,
@@ -212,6 +608,29 @@ impl TeamsManager {
     }
 
     pub fn poll(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut startup_failed = false;
+            self.embedded.retain(|_, slot| {
+                let (alive, failed_early) = slot.poll_backend();
+                if failed_early {
+                    startup_failed = true;
+                }
+                alive
+            });
+            #[cfg(target_os = "linux")]
+            if startup_failed {
+                // Helper binary couldn't start (e.g. missing Qt6 runtime); fall back to WebKitGTK.
+                self.chromium_disabled = true;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = startup_failed;
+            if let Some(active) = self.active_visible_id {
+                if !self.embedded.contains_key(&active) {
+                    self.active_visible_id = None;
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             if gtk::is_initialized() {
@@ -222,16 +641,17 @@ impl TeamsManager {
         }
     }
 
-    pub fn is_any_visible(&self) -> bool {
-        self.active_visible_id.is_some()
+    #[cfg(target_os = "linux")]
+    pub fn is_wry_visible(&self) -> bool {
+        self.active_visible_id
+            .and_then(|id| self.embedded.get(&id))
+            .is_some_and(|slot| slot.visible && slot.is_wry())
     }
 
     pub fn status(&self, account_id: u64) -> TeamsStatus {
         #[cfg(not(target_os = "android"))]
         if self.embedded.contains_key(&account_id) {
-            return TeamsStatus::Running {
-                engine: embedded_engine_name().to_owned(),
-            };
+            return TeamsStatus::Running;
         }
         if let Some(err) = self.last_error.get(&account_id) {
             return TeamsStatus::Error(err.clone());
@@ -261,19 +681,15 @@ impl TeamsManager {
     pub fn current_url(&self, account_id: u64) -> Option<String> {
         #[cfg(not(target_os = "android"))]
         if let Some(slot) = self.embedded.get(&account_id) {
-            return slot
-                .webview
-                .url()
-                .ok()
-                .filter(|u| !u.is_empty())
-                .or_else(|| Some(slot.current_url.clone()));
+            return slot.live_url();
         }
         let _ = account_id;
         None
     }
 
     /// Synchronizes pure built-in in-window WebViews with the active egui canvas rect.
-    /// Every web app opens directly inside Obsidian Chat — zero separate popup windows!
+    /// On Linux with Qt6WebEngine installed, embeds full Chromium (native WebRTC for
+    /// Microsoft Teams voice/video calls!). Falls back cleanly to built-in wry WebKitGTK.
     pub fn sync_embedded(
         &mut self,
         frame: &eframe::Frame,
@@ -294,9 +710,7 @@ impl TeamsManager {
 
             while let Ok((acc_id, nav_url)) = self.pending_nav_rx.try_recv() {
                 if let Some(slot) = self.embedded.get_mut(&acc_id) {
-                    if slot.webview.load_url(&nav_url).is_ok() {
-                        slot.current_url = nav_url;
-                    }
+                    slot.load_url(&nav_url);
                 }
             }
 
@@ -315,8 +729,7 @@ impl TeamsManager {
             // Hide any other account's embedded WebView (keeps its live session warm in memory!)
             for (&other_id, slot) in &mut self.embedded {
                 if other_id != account_id && slot.visible {
-                    let _ = slot.webview.set_visible(false);
-                    slot.visible = false;
+                    slot.set_visible(false);
                 }
             }
 
@@ -325,19 +738,14 @@ impl TeamsManager {
             let y = (egui_rect.top() * ppp).round() as i32;
             let w = (egui_rect.width() * ppp).round().max(1.0) as u32;
             let h = (egui_rect.height() * ppp).round().max(1.0) as u32;
-            let wry_rect = wry::Rect {
-                position: wry::dpi::PhysicalPosition::new(x, y).into(),
-                size: wry::dpi::PhysicalSize::new(w, h).into(),
-            };
 
             if let Some(slot) = self.embedded.get_mut(&account_id) {
                 if slot.last_bounds != Some((x, y, w, h)) {
-                    let _ = slot.webview.set_bounds(wry_rect);
+                    slot.set_bounds(x, y, w, h);
                     slot.last_bounds = Some((x, y, w, h));
                 }
                 if !slot.visible {
-                    let _ = slot.webview.set_visible(true);
-                    slot.visible = true;
+                    slot.set_visible(true);
                 }
                 self.active_visible_id = Some(account_id);
                 self.poll();
@@ -358,6 +766,27 @@ impl TeamsManager {
                 );
                 return;
             }
+
+            // On Linux, prefer the embedded Chromium (Qt6WebEngine) engine when available
+            // so Microsoft Teams / Discord voice & video calls work natively via real WebRTC!
+            #[cfg(target_os = "linux")]
+            if !self.chromium_disabled {
+                if let Some(slot) =
+                    try_spawn_linux_chromium(frame, &profile_dir, &url, (x, y, w, h), proxy_url)
+                {
+                    self.last_error.remove(&account_id);
+                    self.saved_cache.borrow_mut().remove(&account_id);
+                    self.embedded.insert(account_id, slot);
+                    self.active_visible_id = Some(account_id);
+                    self.poll();
+                    return;
+                }
+            }
+
+            let wry_rect = wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                size: wry::dpi::PhysicalSize::new(w, h).into(),
+            };
 
             #[cfg(target_os = "linux")]
             if !gtk::is_initialized() && gtk::init().is_err() {
@@ -434,8 +863,10 @@ impl TeamsManager {
                     self.embedded.insert(
                         account_id,
                         EmbeddedSlot {
-                            webview,
-                            _context: web_ctx,
+                            backend: EmbeddedBackend::Wry {
+                                webview: Box::new(webview),
+                                _context: Box::new(web_ctx),
+                            },
                             last_bounds: Some((x, y, w, h)),
                             visible: true,
                             current_url: url,
@@ -460,9 +891,7 @@ impl TeamsManager {
         self.last_error.remove(&account_id);
         #[cfg(not(target_os = "android"))]
         if let Some(slot) = self.embedded.get_mut(&account_id) {
-            if slot.webview.load_url(&url).is_ok() {
-                slot.current_url = url;
-            }
+            slot.load_url(&url);
         }
         #[cfg(target_os = "android")]
         {
@@ -472,8 +901,8 @@ impl TeamsManager {
 
     pub fn go_back(&mut self, account_id: u64) {
         #[cfg(not(target_os = "android"))]
-        if let Some(slot) = self.embedded.get(&account_id) {
-            let _ = slot.webview.evaluate_script("window.history.back();");
+        if let Some(slot) = self.embedded.get_mut(&account_id) {
+            slot.go_back();
         }
         #[cfg(target_os = "android")]
         let _ = account_id;
@@ -481,8 +910,8 @@ impl TeamsManager {
 
     pub fn go_forward(&mut self, account_id: u64) {
         #[cfg(not(target_os = "android"))]
-        if let Some(slot) = self.embedded.get(&account_id) {
-            let _ = slot.webview.evaluate_script("window.history.forward();");
+        if let Some(slot) = self.embedded.get_mut(&account_id) {
+            slot.go_forward();
         }
         #[cfg(target_os = "android")]
         let _ = account_id;
@@ -491,8 +920,8 @@ impl TeamsManager {
     pub fn reload_embedded(&mut self, account_id: u64) {
         self.last_error.remove(&account_id);
         #[cfg(not(target_os = "android"))]
-        if let Some(slot) = self.embedded.get(&account_id) {
-            let _ = slot.webview.reload();
+        if let Some(slot) = self.embedded.get_mut(&account_id) {
+            slot.reload();
         }
     }
 
@@ -500,8 +929,7 @@ impl TeamsManager {
         #[cfg(not(target_os = "android"))]
         for slot in self.embedded.values_mut() {
             if slot.visible {
-                let _ = slot.webview.set_visible(false);
-                slot.visible = false;
+                slot.set_visible(false);
             }
         }
         self.active_visible_id = None;
@@ -517,8 +945,8 @@ impl TeamsManager {
         self.saved_cache.borrow_mut().remove(&account_id);
         self.last_error.remove(&account_id);
         #[cfg(not(target_os = "android"))]
-        if let Some(slot) = self.embedded.remove(&account_id) {
-            let _ = slot.webview.set_visible(false);
+        if let Some(mut slot) = self.embedded.remove(&account_id) {
+            slot.set_visible(false);
         }
         if self.active_visible_id == Some(account_id) {
             self.active_visible_id = None;

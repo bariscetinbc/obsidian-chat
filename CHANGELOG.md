@@ -2,6 +2,20 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.3.0
+
+### What's New
+- **Full-Color Emoji Support Everywhere**: Added built-in system color emoji rendering across WhatsApp messages (with jumbo WhatsApp-style emojis for 1–3 emoji-only messages), quoted replies, chat list names and previews, the 36-emoji composer picker, quick-reaction menus, and a live preview bar while typing.
+- **Real Emoji Reactions & History Sync**: Message reaction pills now display the exact full-color emoji you or others reacted with (including historical reactions synced from WhatsApp) with automatic echo deduplication so your own reactions never double-count.
+- **Embedded Chromium Engine on Linux for Microsoft Teams Calls**: Automatically builds and embeds a native `Qt6WebEngine` (Chromium) view inside Obsidian Chat when available on Linux for full WebRTC voice/video calls and PipeWire screen sharing in Microsoft Teams, with seamless fallback to WebKitGTK when Qt6WebEngine is absent.
+- **Cleaner Native Web-App Top Bar**: Hid internal engine badges and OAuth/login URLs from built-in web apps (Teams, Telegram, Discord, Slack, Messenger, Instagram) while keeping the address bar available for Custom Web Apps.
+
+### Bug Fixes & Reliability
+- **Zero Freezes & Zero Ghost Windows**: Made embedded Chromium IPC strictly non-blocking with coalesced resize events, clean cookie flushing on exit, automatic startup crash fallback, and eliminated stray KWin/XWayland frames on KDE Plasma.
+- **Smarter Single-Line Emoji Truncation**: Chat list names and message previews now truncate cleanly at exact pixel widths without splitting multi-codepoint emojis (flags, skin tones, family sequences) in half.
+
+---
+
 ## v1.2.1
 
 ### What's New

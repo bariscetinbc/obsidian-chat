@@ -486,14 +486,13 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
 
                                     let name_max_w = (time_x - text_left - 6.0).max(40.0);
-                                    let name_galley = ui.painter().layout_no_wrap(
-                                        truncate_str(&row.name, (name_max_w / 7.2) as usize),
-                                        FontId::proportional(13.5),
-                                        palette.text,
-                                    );
-                                    ui.painter().galley(
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
                                         pos2(text_left, rect.top() + 10.0),
-                                        name_galley,
+                                        name_max_w,
+                                        &row.name,
+                                        FontId::proportional(13.5),
                                         palette.text,
                                     );
 
@@ -576,14 +575,13 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     } else {
                                         palette.secondary
                                     };
-                                    let prev_galley = ui.painter().layout_no_wrap(
-                                        truncate_str(&row.preview, (prev_max_w / 6.3) as usize),
-                                        FontId::proportional(11.8),
-                                        prev_color,
-                                    );
-                                    ui.painter().galley(
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
                                         pos2(preview_x, rect.bottom() - 23.0),
-                                        prev_galley,
+                                        prev_max_w,
+                                        &row.preview,
+                                        FontId::proportional(11.8),
                                         prev_color,
                                     );
                                 }
@@ -692,15 +690,4 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             }
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let max_chars = max_chars.max(6);
-    let mut chars = s.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
-    }
 }

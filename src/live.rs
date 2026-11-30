@@ -96,6 +96,8 @@ pub struct LiveMessageData {
     pub delivered_by: Vec<String>,
     #[serde(default)]
     pub read_by: Vec<String>,
+    #[serde(default)]
+    pub reactions: Vec<String>,
 }
 
 /// Durable background journal entry written immediately when `whatsapp-rust`
@@ -2136,6 +2138,28 @@ impl EventHandler for BridgeEventHandler {
                             let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
                             let reply_to =
                                 extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
+                            let mut reaction_counts: Vec<(String, usize)> = Vec::new();
+                            for r in &info.reactions {
+                                if let Some(em) = r.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    if let Some((_, cnt)) =
+                                        reaction_counts.iter_mut().find(|(k, _)| k == em)
+                                    {
+                                        *cnt += 1;
+                                    } else {
+                                        reaction_counts.push((em.to_owned(), 1));
+                                    }
+                                }
+                            }
+                            let reactions: Vec<String> = reaction_counts
+                                .into_iter()
+                                .map(|(em, cnt)| {
+                                    if cnt > 1 {
+                                        format!("{em} {cnt}")
+                                    } else {
+                                        em
+                                    }
+                                })
+                                .collect();
                             msgs.push(LiveMessageData {
                                 wa_id,
                                 sender,
@@ -2154,6 +2178,7 @@ impl EventHandler for BridgeEventHandler {
                                 reply_to,
                                 delivered_by,
                                 read_by,
+                                reactions,
                             });
                         }
                         msgs.sort_by_key(|m| m.timestamp_secs);
@@ -2433,6 +2458,7 @@ impl EventHandler for BridgeEventHandler {
                         reply_to,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
+                        reactions: Vec::new(),
                     };
                     append_live_journal(JournalEvent::InboundMessage {
                         account_id: self.account_id,

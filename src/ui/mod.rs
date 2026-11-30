@@ -419,9 +419,10 @@ impl eframe::App for ObsidianApp {
                 .sync_embedded(frame, &ctx, desired, &self.settings.webview_proxy_url);
         }
 
-        // Keep GTK event loop responsive on Linux whenever an embedded WebView is visible
+        // Keep GTK event loop responsive on Linux ONLY when a GTK/wry WebView is visible
+        // (embedded Chromium runs in its own event loop so eframe stays idle at 0% GPU/CPU!)
         #[cfg(target_os = "linux")]
-        if self.screenshot_path.is_none() && self.teams.is_any_visible() {
+        if self.screenshot_path.is_none() && self.teams.is_wry_visible() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
@@ -476,6 +477,7 @@ impl eframe::App for ObsidianApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.teams.close_all();
         self.flush_save_sync();
     }
 }

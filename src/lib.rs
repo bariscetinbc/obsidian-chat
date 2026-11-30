@@ -1,6 +1,7 @@
 pub mod android_bridge;
 pub mod app;
 pub mod desktop_services;
+pub mod emoji;
 pub mod live;
 pub mod model;
 pub mod teams;
