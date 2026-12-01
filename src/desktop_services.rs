@@ -388,6 +388,7 @@ pub fn send_os_notification(title: String, body: String) {
                         cmd.arg(format!("--icon={}", icon_p.to_string_lossy()));
                     }
                     let _ = cmd
+                        .arg("--")
                         .args([&title, &body])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
@@ -396,8 +397,10 @@ pub fn send_os_notification(title: String, body: String) {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let t = title.replace('\\', "\\\\").replace('"', "\\\"");
-                    let b = body.replace('\\', "\\\\").replace('"', "\\\"");
+                    let clean_t = title.replace(['\r', '\n', '\0'], " ");
+                    let clean_b = body.replace(['\r', '\n', '\0'], " ");
+                    let t = clean_t.replace('\\', "\\\\").replace('"', "\\\"");
+                    let b = clean_b.replace('\\', "\\\\").replace('"', "\\\"");
                     let script = format!("display notification \"{b}\" with title \"{t}\"");
                     let _ = std::process::Command::new("osascript")
                         .args(["-e", &script])
@@ -408,21 +411,21 @@ pub fn send_os_notification(title: String, body: String) {
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let t = title.replace('\'', "''");
-                    let b = body.replace('\'', "''");
-                    let ps = format!(
-                        "Add-Type -AssemblyName System.Windows.Forms; \
+                    let t = title.replace('\0', "");
+                    let b = body.replace('\0', "");
+                    let ps = "Add-Type -AssemblyName System.Windows.Forms; \
                          $n = New-Object System.Windows.Forms.NotifyIcon; \
                          $n.Icon = [System.Drawing.SystemIcons]::Information; \
-                         $n.BalloonTipTitle = '{t}'; \
-                         $n.BalloonTipText = '{b}'; \
+                         $n.BalloonTipTitle = $env:OBS_NOTIFY_TITLE; \
+                         $n.BalloonTipText = $env:OBS_NOTIFY_BODY; \
                          $n.Visible = $true; \
                          $n.ShowBalloonTip(4000); \
                          Start-Sleep -Milliseconds 4200; \
-                         $n.Dispose()"
-                    );
+                         $n.Dispose()";
                     let _ = std::process::Command::new("powershell")
-                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+                        .env("OBS_NOTIFY_TITLE", t)
+                        .env("OBS_NOTIFY_BODY", b)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -544,11 +547,13 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn play(&mut self, path: &Path) -> bool {
+    pub fn play(&mut self, path: &Path, start_secs: f32, speed: f32) -> bool {
         self.stop();
+        let start_secs = start_secs.max(0.0);
+        let speed = speed.clamp(0.5, 2.5);
         #[cfg(target_os = "android")]
         {
-            let _ = path;
+            let _ = (path, start_secs, speed);
             return false;
         }
         #[cfg(not(target_os = "android"))]
@@ -556,16 +561,41 @@ impl AudioPlayer {
             let path_str = path.to_string_lossy().to_string();
             #[cfg(target_os = "linux")]
             {
-                let attempts: &[(&str, &[&str])] = &[
-                    ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-                    ("mpv", &["--no-video", "--really-quiet"]),
-                    ("paplay", &[]),
-                    ("pw-play", &[]),
+                let mut ffplay_args: Vec<String> = vec![
+                    "-nodisp".into(),
+                    "-autoexit".into(),
+                    "-loglevel".into(),
+                    "quiet".into(),
+                ];
+                if start_secs > 0.05 {
+                    ffplay_args.push("-ss".into());
+                    ffplay_args.push(format!("{start_secs:.2}"));
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    ffplay_args.push("-af".into());
+                    ffplay_args.push(format!("atempo={speed:.2}"));
+                }
+                ffplay_args.push(path_str.clone());
+
+                let mut mpv_args: Vec<String> =
+                    vec!["--no-video".into(), "--really-quiet".into()];
+                if start_secs > 0.05 {
+                    mpv_args.push(format!("--start={start_secs:.2}"));
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    mpv_args.push(format!("--speed={speed:.2}"));
+                }
+                mpv_args.push(path_str.clone());
+
+                let attempts: &[(&str, Vec<String>)] = &[
+                    ("ffplay", ffplay_args),
+                    ("mpv", mpv_args),
+                    ("paplay", vec![path_str.clone()]),
+                    ("pw-play", vec![path_str]),
                 ];
                 for (bin, args) in attempts {
                     let mut cmd = std::process::Command::new(bin);
-                    cmd.args(*args)
-                        .arg(&path_str)
+                    cmd.args(args)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null());
@@ -578,8 +608,14 @@ impl AudioPlayer {
             }
             #[cfg(target_os = "macos")]
             {
+                let mut args: Vec<String> = Vec::new();
+                if (speed - 1.0).abs() > 0.01 {
+                    args.push("-r".into());
+                    args.push(format!("{speed:.2}"));
+                }
+                args.push(path_str);
                 if let Ok(child) = std::process::Command::new("afplay")
-                    .arg(&path_str)
+                    .args(&args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -592,16 +628,18 @@ impl AudioPlayer {
             }
             #[cfg(target_os = "windows")]
             {
-                let escaped = path_str.replace('\'', "''");
                 let ps = format!(
                     "Add-Type -AssemblyName presentationCore; \
                      $p = New-Object System.Windows.Media.MediaPlayer; \
-                     $p.Open([uri]'{escaped}'); \
+                     $p.Open([uri]$env:OBS_AUDIO_PATH); \
+                     $p.SpeedRatio = {speed:.2}; \
+                     $p.Position = [TimeSpan]::FromSeconds({start_secs:.2}); \
                      $p.Play(); \
                      Start-Sleep -Seconds 30"
                 );
                 if let Ok(child) = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                    .env("OBS_AUDIO_PATH", &path_str)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -1005,8 +1043,8 @@ pub fn open_local_file(path: &Path) {
             .stderr(std::process::Stdio::null())
             .spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &p])
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&p)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1155,7 +1193,7 @@ mod tray_imp {
                 let rgba = build_tray_rgba(size, self.unread > 0);
                 // ksni expects ARGB32 in network byte order (A, R, G, B)
                 let mut argb = Vec::with_capacity(rgba.len());
-                for px in rgba.chunks_exact(4) {
+                for px in rgba.as_chunks::<4>().0 {
                     argb.push(px[3]);
                     argb.push(px[0]);
                     argb.push(px[1]);
@@ -1435,18 +1473,231 @@ fn extract_html_title(html: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+/// Validates that a URL targets a public HTTP(S) host and blocks loopback/LAN/metadata SSRF targets.
+pub fn is_safe_public_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (default_port, after_scheme) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6_host, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if let Some(p_str) = after_bracket.strip_prefix(':') {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return false;
+            };
+            p
+        } else if after_bracket.is_empty() {
+            default_port
+        } else {
+            return false;
+        };
+        (v6_host, port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty()
+        || host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".internal")
+        || host_lc.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = host_lc.parse::<std::net::IpAddr>() {
+        return !is_forbidden_ip(ip);
+    }
+    if !host_lc.contains('.') {
+        return false;
+    }
+    use std::net::ToSocketAddrs;
+    if let Ok(addrs) = (host_lc.as_str(), port).to_socket_addrs() {
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            if is_forbidden_ip(addr.ip()) {
+                return false;
+            }
+        }
+        return saw_any;
+    }
+    true
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| "Could not determine config directory".to_owned())?;
+        let dir = base.join("autostart");
+        let file = dir.join("obsidian-chat.desktop");
+        if !enabled {
+            if file.exists() {
+                std::fs::remove_file(&file)
+                    .map_err(|e| format!("Could not remove autostart entry: {e}"))?;
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create autostart folder: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+        let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
+        let desktop = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Obsidian Chat\n\
+             Comment=Obsidian Multi-Account Messaging\n\
+             Exec=\"{exe_escaped}\"\n\
+             Icon=obsidian-chat\n\
+             Terminal=false\n\
+             X-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::write(&file, desktop)
+            .map_err(|e| format!("Could not write autostart entry: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Could not determine HOME directory".to_owned())?;
+        let dir = home.join("Library").join("LaunchAgents");
+        let file = dir.join("org.obsidianchat.app.plist");
+        if !enabled {
+            if file.exists() {
+                std::fs::remove_file(&file)
+                    .map_err(|e| format!("Could not remove LaunchAgent: {e}"))?;
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create LaunchAgents folder: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+        let exe_xml = exe
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\n\
+             <key>Label</key><string>org.obsidianchat.app</string>\n\
+             <key>ProgramArguments</key><array><string>{exe_xml}</string></array>\n\
+             <key>RunAtLoad</key><true/>\n\
+             </dict></plist>\n"
+        );
+        std::fs::write(&file, plist)
+            .map_err(|e| format!("Could not write LaunchAgent: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        if !enabled {
+            let status = std::process::Command::new("reg")
+                .args(["delete", key, "/v", "ObsidianChat", "/f"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("Failed to update startup registry: {e}"))?;
+            if !status.success() {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        let status = std::process::Command::new("reg")
+            .args(["add", key, "/v", "ObsidianChat", "/t", "REG_SZ", "/d", &quoted, "/f"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed to write startup registry: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Windows startup registration returned an error".to_owned())
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub fn set_start_on_login(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
 /// Fetches a lightweight OpenGraph / HTML title preview for a shared URL (safe 3s timeout, 96KB cap).
 pub fn fetch_link_preview_sync(url: &str) -> Option<LinkPreview> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !is_safe_public_url(url) {
         return None;
     }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(3)))
+        .max_redirects(0)
         .build();
     let agent: ureq::Agent = config.into();
     let mut resp = agent
         .get(url)
-        .header("User-Agent", "Mozilla/5.0 (compatible; ObsidianChat/1.3)")
+        .header("User-Agent", "Mozilla/5.0 (compatible; ObsidianChat/1.5)")
         .header("Accept", "text/html,application/xhtml+xml")
         .call()
         .ok()?;
@@ -1477,6 +1728,181 @@ pub fn fetch_link_preview_sync(url: &str) -> Option<LinkPreview> {
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct GifSearchItem {
+    pub title: String,
+    pub preview_url: String,
+    pub send_url: String,
+    pub is_mp4: bool,
+}
+
+/// Extracts unique animated GIF items (WebP preview + MP4/GIF send URL) from Tenor HTML.
+pub fn parse_tenor_html_gifs(html: &str) -> Vec<GifSearchItem> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Bucket {
+        slug: String,
+        webp: Option<String>,
+        mp4: Option<String>,
+        gif: Option<String>,
+    }
+
+    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut rest = html;
+    let prefix = "https://media.tenor.com/";
+
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos..];
+        let end = after
+            .find(['"', '\'', '\\', '<', '>', ' ', '\t', '\r', '\n'])
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        rest = &after[end.max(prefix.len())..];
+
+        let tail = &url[prefix.len()..];
+        let Some((id_code, filename)) = tail.split_once('/') else {
+            continue;
+        };
+        if filename.contains('/') || id_code.len() < 8 {
+            continue;
+        }
+        let Some((slug, ext)) = filename.rsplit_once('.') else {
+            continue;
+        };
+        let ext_lc = ext.to_ascii_lowercase();
+        if !matches!(ext_lc.as_str(), "webp" | "mp4" | "gif") {
+            continue;
+        }
+        let base_id = &id_code[..id_code.len().saturating_sub(5)];
+        let key = format!("{base_id}/{slug}");
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+        }
+        let entry = buckets.entry(key).or_insert_with(|| Bucket {
+            slug: slug.to_owned(),
+            ..Default::default()
+        });
+        match ext_lc.as_str() {
+            "webp" if entry.webp.is_none() || id_code.ends_with("AAAA1") => {
+                entry.webp = Some(url.to_owned());
+            }
+            "mp4" if entry.mp4.is_none() || id_code.ends_with("AAAP1") => {
+                entry.mp4 = Some(url.to_owned());
+            }
+            "gif" if entry.gif.is_none() || id_code.ends_with("AAAAM") => {
+                entry.gif = Some(url.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for key in order {
+        let Some(b) = buckets.remove(&key) else {
+            continue;
+        };
+        let Some(preview_url) = b.webp.or_else(|| b.gif.clone()) else {
+            continue;
+        };
+        let (send_url, is_mp4) = if let Some(mp4) = b.mp4 {
+            (mp4, true)
+        } else if let Some(gif) = b.gif {
+            (gif, false)
+        } else {
+            continue;
+        };
+        let title = b.slug.replace('-', " ");
+        out.push(GifSearchItem {
+            title,
+            preview_url,
+            send_url,
+            is_mp4,
+        });
+        if out.len() >= 18 {
+            break;
+        }
+    }
+    out
+}
+
+/// Fetches a Tenor media asset (`https://media.tenor.com/...` only) up to `max_bytes`.
+pub fn fetch_tenor_media_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://media.tenor.com/")
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid Tenor media URL".to_owned());
+    }
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .max_redirects(0)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) ObsidianChat/1.5")
+        .call()
+        .map_err(|e| format!("GIF download failed: {e}"))?;
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = resp
+        .body_mut()
+        .as_reader()
+        .take(max_bytes)
+        .read_to_end(&mut buf);
+    if buf.is_empty() {
+        return Err("GIF download returned empty data".to_owned());
+    }
+    Ok(buf)
+}
+
+/// Searches public GIFs on Tenor asynchronously on a background thread.
+pub fn search_gifs_async(query: String) -> mpsc::Receiver<Result<Vec<GifSearchItem>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("obsidian-gif-search".to_owned())
+        .spawn(move || {
+            let slug: String = query
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("-");
+            let url = if slug.is_empty() {
+                "https://tenor.com/".to_owned()
+            } else {
+                format!("https://tenor.com/search/{slug}-gifs")
+            };
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(6)))
+                .max_redirects(2)
+                .build();
+            let agent: ureq::Agent = config.into();
+            let res = agent
+                .get(&url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+                )
+                .header("Accept", "text/html,application/xhtml+xml")
+                .call()
+                .map_err(|e| format!("GIF search failed: {e}"))
+                .map(|mut resp| {
+                    use std::io::Read;
+                    let mut buf = Vec::with_capacity(64 * 1024);
+                    let _ = resp
+                        .body_mut()
+                        .as_reader()
+                        .take(512 * 1024)
+                        .read_to_end(&mut buf);
+                    let html = String::from_utf8_lossy(&buf);
+                    parse_tenor_html_gifs(&html)
+                });
+            let _ = tx.send(res);
+        });
+    rx
+}
+
 #[cfg(test)]
 mod link_preview_tests {
     use super::*;
@@ -1498,5 +1924,32 @@ mod link_preview_tests {
         );
         assert_eq!(extract_html_title(html).as_deref(), Some("Fallback"));
         assert_eq!(extract_domain("https://www.github.com/org/repo"), "github.com");
+    }
+
+    #[test]
+    fn blocks_ssrf_and_allows_public_urls() {
+        assert!(!is_safe_public_url("http://127.0.0.1/a"));
+        assert!(!is_safe_public_url("http://localhost:8080"));
+        assert!(!is_safe_public_url("http://169.254.169.254/latest"));
+        assert!(!is_safe_public_url("http://192.168.1.5/"));
+        assert!(!is_safe_public_url("http://[::1]/"));
+        assert!(!is_safe_public_url("https://user:pass@1.1.1.1/"));
+        assert!(!is_safe_public_url("file:///etc/passwd"));
+        assert!(is_safe_public_url("https://1.1.1.1/"));
+    }
+
+    #[test]
+    fn parses_tenor_gifs_from_html() {
+        let sample = r#"
+            <img src="https://media.tenor.com/1S3s5iesWX0AAAA1/despierto-gato.webp">
+            <video src="https://media.tenor.com/1S3s5iesWX0AAAP1/despierto-gato.mp4"></video>
+            <img src="https://media.tenor.com/1S3s5iesWX0AAAAM/despierto-gato.gif">
+        "#;
+        let items = parse_tenor_html_gifs(sample);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "despierto gato");
+        assert!(items[0].is_mp4);
+        assert!(items[0].preview_url.ends_with(".webp"));
+        assert!(items[0].send_url.ends_with(".mp4"));
     }
 }

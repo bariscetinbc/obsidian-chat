@@ -1035,6 +1035,15 @@ impl TeamsManager {
     /// Opens an explicit external web link (such as the GitHub release page) in the OS browser.
     pub fn open_in_system_browser(&self, raw_url: &str) -> Result<(), String> {
         let url = normalize_teams_url(raw_url);
+        let safe_scheme =
+            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:");
+        let has_unsafe_chars = url.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\r' | '\n' | '\0' | '\t' | '"' | '\'' | '`' | '$' | '|' | '<' | '>' | ';')
+        });
+        if !safe_scheme || has_unsafe_chars {
+            return Err("Blocked unsafe URL".to_owned());
+        }
         #[cfg(target_os = "android")]
         {
             return if crate::android_bridge::open_url(&url) {
@@ -1049,8 +1058,8 @@ impl TeamsManager {
             let res = {
                 #[cfg(target_os = "windows")]
                 {
-                    Command::new("cmd")
-                        .args(["/C", "start", "", &url])
+                    Command::new("rundll32.exe")
+                        .args(["url.dll,FileProtocolHandler", &url])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())

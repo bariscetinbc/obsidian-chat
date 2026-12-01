@@ -132,6 +132,14 @@ fn default_quick_replies() -> Vec<QuickReplySnippet> {
     ]
 }
 
+fn default_font_size_px() -> f32 {
+    13.5
+}
+
+fn default_wallpaper_dim() -> f32 {
+    0.72
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -141,6 +149,12 @@ pub struct AppSettings {
     pub darkness_depth: f32,
     pub bubble_style: BubbleStyle,
     pub show_chat_doodle: bool,
+    #[serde(default)]
+    pub custom_wallpaper_path: Option<String>,
+    #[serde(default = "default_wallpaper_dim")]
+    pub wallpaper_dim: f32,
+    #[serde(default = "default_font_size_px")]
+    pub font_size_px: f32,
     pub compact_density: bool,
     pub show_account_rail: bool,
     pub show_chat_sidebar: bool,
@@ -168,6 +182,8 @@ pub struct AppSettings {
     // System & Tray
     pub close_to_tray: bool,
     pub show_tray_icon: bool,
+    #[serde(default)]
+    pub start_on_login: bool,
 
     // Privacy & Downloads
     pub download_folder: String,
@@ -191,6 +207,9 @@ impl Default for AppSettings {
             darkness_depth: 0.72,
             bubble_style: BubbleStyle::Classic,
             show_chat_doodle: true,
+            custom_wallpaper_path: None,
+            wallpaper_dim: 0.72,
+            font_size_px: 13.5,
             compact_density: false,
             show_account_rail: true,
             show_chat_sidebar: true,
@@ -215,6 +234,7 @@ impl Default for AppSettings {
 
             close_to_tray: false,
             show_tray_icon: true,
+            start_on_login: false,
 
             download_folder: "~/Downloads/ObsidianChat".to_owned(),
             webview_proxy_url: String::new(),
@@ -426,6 +446,8 @@ pub struct Chat {
     pub folders: Vec<String>,
     #[serde(default)]
     pub pinned_message_id: Option<u64>,
+    #[serde(default)]
+    pub custom_wallpaper_path: Option<String>,
     pub unread_count: usize,
     pub typing_text: Option<String>,
     pub avatar_seed: u32,
@@ -616,7 +638,7 @@ pub fn default_teams_url() -> String {
 
 static ANDROID_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn set_android_data_dir(dir: std::path::PathBuf) {
     let _ = ANDROID_DATA_DIR.set(dir);
 }

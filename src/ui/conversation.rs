@@ -9,6 +9,24 @@ use crate::theme::{
     BubbleStyle, Icon, Palette, icon_button, paint_avatar, paint_doodle_wallpaper, paint_icon,
 };
 
+type DocDownloadAction = (
+    Option<String>,
+    Option<crate::model::MediaDownloadSpec>,
+    Option<String>,
+    String,
+    u64,
+);
+
+type SharedFileRow = (
+    Option<String>,
+    Option<crate::model::MediaDownloadSpec>,
+    Option<String>,
+    String,
+    String,
+    u64,
+    String,
+);
+
 pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let chat_ease =
         app.anim_progress(ui.ctx(), app.chat_anim_start.max(app.account_anim_start), 0.19);
@@ -45,6 +63,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         favorite: bool,
         is_group: bool,
         wa_jid: Option<String>,
+        custom_wallpaper_path: Option<String>,
     }
 
     let Some(chat_meta) = acc.chats.iter().find(|c| c.id == chat_id).map(|c| ChatHeaderMeta {
@@ -61,6 +80,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         favorite: c.favorite,
         is_group: c.is_group,
         wa_jid: c.wa_jid.clone(),
+        custom_wallpaper_path: c.custom_wallpaper_path.clone(),
     }) else {
         return;
     };
@@ -1351,6 +1371,178 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
 
+            // GIF Search Picker panel
+            if app.gif_picker_open
+                && !app.voice_recorder.is_recording()
+                && app.recorded_voice_preview.is_none()
+            {
+                let mut trigger_gif_search = false;
+                let mut picked_gif: Option<crate::desktop_services::GifSearchItem> = None;
+                Frame::new()
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.outline))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let search_resp = ui.add(
+                                TextEdit::singleline(&mut app.gif_search_query)
+                                    .hint_text("Search Tenor GIFs…")
+                                    .desired_width((ui.available_width() - 104.0).max(120.0)),
+                            );
+                            if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                trigger_gif_search = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Search").size(11.5).color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                trigger_gif_search = true;
+                            }
+                            if icon_button(ui, palette, Icon::Close, 22.0, false, "Close GIF picker")
+                                .clicked()
+                            {
+                                app.gif_picker_open = false;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (label, q) in [
+                                ("Trending", ""),
+                                ("Thumbs Up", "thumbs up"),
+                                ("Laugh", "laugh"),
+                                ("Cat", "cat"),
+                                ("Heart", "heart"),
+                                ("Party", "party"),
+                            ] {
+                                let selected = app.gif_search_query.eq_ignore_ascii_case(q);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(10.5).color(if selected {
+                                                palette.on_accent
+                                            } else {
+                                                palette.secondary
+                                            }),
+                                        )
+                                        .fill(if selected {
+                                            palette.accent
+                                        } else {
+                                            palette.panel
+                                        })
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.gif_search_query = q.to_owned();
+                                    trigger_gif_search = true;
+                                }
+                            }
+                            if app.gif_sending {
+                                ui.label(
+                                    RichText::new("Sending GIF…")
+                                        .size(11.0)
+                                        .color(palette.accent),
+                                );
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if app.gif_loading && app.gif_results.is_empty() {
+                            ui.label(
+                                RichText::new("Loading GIFs…")
+                                    .size(12.0)
+                                    .color(palette.secondary),
+                            );
+                        } else if app.gif_results.is_empty() {
+                            ui.label(
+                                RichText::new("No GIFs loaded yet — search above or pick a tag.")
+                                    .size(11.5)
+                                    .color(palette.dim),
+                            );
+                        } else {
+                            let items = app.gif_results.clone();
+                            let thumb_paths = app.gif_thumb_paths.clone();
+                            ScrollArea::vertical()
+                                .id_salt("gif_picker_scroll")
+                                .max_height(185.0)
+                                .show(ui, |ui| {
+                                    let avail = ui.available_width().max(240.0);
+                                    let cols = ((avail / 118.0).floor() as usize).clamp(2, 4);
+                                    let cell_w = ((avail - (cols as f32 - 1.0) * 6.0) / cols as f32).max(86.0);
+                                    let cell_h = 74.0;
+                                    for row in items.chunks(cols) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            for item in row {
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    vec2(cell_w, cell_h),
+                                                    Sense::click(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(8),
+                                                    palette.panel,
+                                                );
+                                                let tex = thumb_paths
+                                                    .get(&item.preview_url)
+                                                    .and_then(|p| app.media_texture(ui.ctx(), p));
+                                                if let Some(tex) = tex {
+                                                    let ts = tex.size_vec2();
+                                                    let aspect = ts.x / ts.y.max(1.0);
+                                                    let box_aspect = cell_w / cell_h;
+                                                    let uv = if aspect > box_aspect {
+                                                        let c = (1.0 - box_aspect / aspect) * 0.5;
+                                                        egui::Rect::from_min_max(pos2(c, 0.0), pos2(1.0 - c, 1.0))
+                                                    } else {
+                                                        let c = (1.0 - aspect / box_aspect) * 0.5;
+                                                        egui::Rect::from_min_max(pos2(0.0, c), pos2(1.0, 1.0 - c))
+                                                    };
+                                                    ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+                                                } else {
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "GIF",
+                                                        FontId::proportional(11.5),
+                                                        palette.secondary,
+                                                    );
+                                                }
+                                                if resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                    ui.painter().rect_stroke(
+                                                        rect,
+                                                        CornerRadius::same(8),
+                                                        Stroke::new(1.5, palette.accent),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                if resp.on_hover_text(&item.title).clicked() {
+                                                    picked_gif = Some(item.clone());
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                        }
+                    });
+                ui.add_space(5.0);
+                if trigger_gif_search {
+                    app.search_gifs();
+                }
+                if let Some(gif) = picked_gif {
+                    app.send_gif_item(gif);
+                }
+            }
+
             let draft_non_empty = !draft_now.trim().is_empty() || app.pending_attachment.is_some();
             let mut send_now = false;
             let mut start_voice_rec = false;
@@ -1550,6 +1742,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 app.attach_menu_open = !app.attach_menu_open;
                                 app.emoji_picker_open = false;
+                                app.gif_picker_open = false;
                                 app.quick_replies_open = false;
                             }
 
@@ -1564,8 +1757,40 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .clicked()
                             {
                                 app.emoji_picker_open = !app.emoji_picker_open;
+                                app.gif_picker_open = false;
                                 app.attach_menu_open = false;
                                 app.quick_replies_open = false;
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("GIF").size(10.8).strong().color(
+                                            if app.gif_picker_open {
+                                                palette.on_accent
+                                            } else {
+                                                palette.secondary
+                                            },
+                                        ),
+                                    )
+                                    .fill(if app.gif_picker_open {
+                                        palette.accent
+                                    } else {
+                                        palette.panel
+                                    })
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_text("Search & send animated GIFs")
+                                .clicked()
+                            {
+                                app.gif_picker_open = !app.gif_picker_open;
+                                app.emoji_picker_open = false;
+                                app.attach_menu_open = false;
+                                app.quick_replies_open = false;
+                                app.format_bar_open = false;
+                                if app.gif_picker_open && app.gif_results.is_empty() && !app.gif_loading {
+                                    app.search_gifs();
+                                }
                             }
 
                             if icon_button(
@@ -1580,6 +1805,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 app.quick_replies_open = !app.quick_replies_open;
                                 app.emoji_picker_open = false;
+                                app.gif_picker_open = false;
                                 app.attach_menu_open = false;
                                 app.format_bar_open = false;
                             }
@@ -1607,6 +1833,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 app.format_bar_open = !app.format_bar_open;
                                 app.emoji_picker_open = false;
+                                app.gif_picker_open = false;
                                 app.attach_menu_open = false;
                                 app.quick_replies_open = false;
                             }
@@ -1729,17 +1956,45 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
 
-    // Central Chat Canvas with Denser ZapFast Doodle Wallpaper, Date Pills & Snug Inline-Time Bubbles
+    // Central Chat Canvas with Custom Wallpaper or Doodle Pattern, Date Pills & Snug Inline-Time Bubbles
+    let wallpaper_path = chat_meta
+        .custom_wallpaper_path
+        .clone()
+        .or_else(|| app.settings.custom_wallpaper_path.clone());
+    let wallpaper_dim = app.settings.wallpaper_dim.clamp(0.25, 0.94);
+    let show_doodle = app.settings.show_chat_doodle;
+    let msg_font_size = app.settings.font_size_px.clamp(11.0, 18.0);
+    let wallpaper_tex = wallpaper_path
+        .as_deref()
+        .and_then(|p| app.media_texture(ui.ctx(), p));
+
     egui::CentralPanel::no_frame()
         .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
             let canvas_rect = ui.max_rect();
-            if app.settings.show_chat_doodle {
+            if let Some(tex) = wallpaper_tex.as_ref() {
+                let ts = tex.size_vec2();
+                let img_aspect = ts.x / ts.y.max(1.0);
+                let box_aspect = canvas_rect.width() / canvas_rect.height().max(1.0);
+                let uv = if img_aspect > box_aspect {
+                    let c = (1.0 - box_aspect / img_aspect) * 0.5;
+                    egui::Rect::from_min_max(pos2(c, 0.0), pos2(1.0 - c, 1.0))
+                } else {
+                    let c = (1.0 - img_aspect / box_aspect) * 0.5;
+                    egui::Rect::from_min_max(pos2(0.0, c), pos2(1.0, 1.0 - c))
+                };
+                ui.painter().image(tex.id(), canvas_rect, uv, Color32::WHITE);
+                ui.painter().rect_filled(
+                    canvas_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(8, 9, 12, (wallpaper_dim * 255.0) as u8),
+                );
+            } else if show_doodle {
                 paint_doodle_wallpaper(ui.painter(), canvas_rect, palette.doodle);
             }
 
             let search_q = app.conv_search_query.trim().to_lowercase();
-            let mut action_download: Option<(Option<String>, Option<crate::model::MediaDownloadSpec>, Option<String>, String, u64)> = None;
+            let mut action_download: Option<DocDownloadAction> = None;
             let mut action_open_lightbox: Option<u64> = None;
             let mut action_reply: Option<QuotedReply> = None;
             let mut action_react: Option<(u64, String)> = None;
@@ -1748,6 +2003,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut action_edit: Option<(u64, String)> = None;
             let mut action_copy: Option<String> = None;
             let mut action_toggle_voice: Option<u64> = None;
+            let mut action_seek_voice: Option<(u64, f32)> = None;
             let mut action_cycle_speed = false;
             let mut action_msg_info: Option<u64> = None;
             let mut action_forward: Option<u64> = None;
@@ -1946,6 +2202,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         is_group,
                                         group_others_count,
                                         max_bubble_w,
+                                        msg_font_size,
                                         bubble_style,
                                         playing_id,
                                         voice_progress,
@@ -1959,6 +2216,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         &mut action_edit,
                                         &mut action_copy,
                                         &mut action_toggle_voice,
+                                        &mut action_seek_voice,
                                         &mut action_cycle_speed,
                                         &mut action_msg_info,
                                         &mut action_forward,
@@ -2079,14 +2337,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             if let Some(vid) = action_toggle_voice {
                 app.play_or_toggle_voice_note(vid);
             }
+            if let Some((vid, frac)) = action_seek_voice {
+                app.seek_voice_note(vid, frac);
+            }
             if action_cycle_speed {
-                app.voice_speed = if app.voice_speed < 1.25 {
-                    1.5
-                } else if app.voice_speed < 1.75 {
-                    2.0
-                } else {
-                    1.0
-                };
+                app.cycle_voice_speed();
             }
             if let Some(mid) = action_msg_info {
                 app.message_info_target = Some((chat_id, mid));
@@ -2131,11 +2386,12 @@ fn render_message_row(
     is_group: bool,
     group_others_count: Option<usize>,
     max_w: f32,
+    msg_font_size: f32,
     bubble_style: BubbleStyle,
     playing_id: Option<u64>,
     voice_progress: f32,
     voice_speed: f32,
-    action_download: &mut Option<(Option<String>, Option<crate::model::MediaDownloadSpec>, Option<String>, String, u64)>,
+    action_download: &mut Option<DocDownloadAction>,
     action_open_lightbox: &mut Option<u64>,
     action_reply: &mut Option<QuotedReply>,
     action_react: &mut Option<(u64, String)>,
@@ -2144,6 +2400,7 @@ fn render_message_row(
     action_edit: &mut Option<(u64, String)>,
     action_copy: &mut Option<String>,
     action_toggle_voice: &mut Option<u64>,
+    action_seek_voice: &mut Option<(u64, f32)>,
     action_cycle_speed: &mut bool,
     action_msg_info: &mut Option<u64>,
     action_forward: &mut Option<u64>,
@@ -2509,7 +2766,7 @@ fn render_message_row(
                         // ZapFast signature single-line snug bubble with inline timestamp & ticks (left-to-right!)
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            render_formatted_body(ui, palette, &msg.body, &mut link_hits);
+                            render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
                             render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
                         });
                     } else {
@@ -2662,8 +2919,20 @@ fn render_message_row(
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let bar_count = vn.bars.len().max(1);
                                     let wave_w = (bar_count as f32 * 6.0).min(210.0);
-                                    let (wave_r, _) =
-                                        ui.allocate_exact_size(vec2(wave_w, 22.0), Sense::hover());
+                                    let (wave_r, wave_resp) =
+                                        ui.allocate_exact_size(vec2(wave_w, 22.0), Sense::click());
+                                    if wave_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if wave_resp.clicked() {
+                                        if let Some(pos) = wave_resp.interact_pointer_pos() {
+                                            let frac = ((pos.x - wave_r.left())
+                                                / wave_r.width().max(1.0))
+                                            .clamp(0.0, 0.98);
+                                            *action_seek_voice = Some((msg.id, frac));
+                                        }
+                                    }
+                                    let _ = wave_resp.on_hover_text("Click waveform to seek");
                                     let step = wave_w / bar_count as f32;
                                     for (i, amp) in vn.bars.iter().enumerate() {
                                         let frac = i as f32 / bar_count as f32;
@@ -2906,12 +3175,12 @@ fn render_message_row(
                                 && msg.body.chars().count() <= 34
                             {
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
-                                    render_formatted_body(ui, palette, &msg.body, &mut link_hits);
+                                    render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
                                     ui.add_space(16.0);
                                     render_inline_meta(ui, palette, msg, is_group, group_others_count, action_msg_info);
                                 });
                             } else {
-                                render_formatted_body(ui, palette, &msg.body, &mut link_hits);
+                                render_formatted_body(ui, palette, &msg.body, msg_font_size, &mut link_hits);
                                 // Rich OpenGraph Link Preview Card
                                 if let Some(lp) = link_preview {
                                     let lp_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 52);
@@ -3542,6 +3811,7 @@ fn render_formatted_body(
     ui: &mut Ui,
     palette: &Palette,
     text: &str,
+    msg_font_size: f32,
     link_hits: &mut Vec<(egui::Rect, String)>,
 ) {
     // Jumbo full-color WhatsApp emojis when a message is just 1-3 emojis
@@ -3572,8 +3842,8 @@ fn render_formatted_body(
     job.wrap.max_width = ui.available_width().max(40.0);
     let mut placements: Vec<String> = Vec::new();
     let mut link_ranges: Vec<(usize, usize, String)> = Vec::new();
-    let font = FontId::proportional(13.2);
-    let bold_font = FontId::proportional(13.5);
+    let font = FontId::proportional(msg_font_size);
+    let bold_font = FontId::proportional(msg_font_size + 0.3);
 
     for (line_idx, line) in text.lines().enumerate() {
         if line_idx > 0 {
@@ -3707,7 +3977,7 @@ fn append_styled_spans(
                                 f
                             }
                             '`' => egui::TextFormat {
-                                font_id: FontId::monospace(12.4),
+                                font_id: FontId::monospace((font.size - 0.8).max(10.0)),
                                 color: palette.accent,
                                 background: Color32::from_rgba_unmultiplied(0, 0, 0, 55),
                                 ..Default::default()
@@ -3809,8 +4079,10 @@ fn show_contact_info_panel(
     let mut notes_buf = chat.notes.clone();
     let mut notes_changed = false;
     let mut open_media_id: Option<u64> = None;
-    let mut open_doc: Option<(Option<String>, Option<crate::model::MediaDownloadSpec>, Option<String>, String, u64)> = None;
+    let mut open_doc: Option<DocDownloadAction> = None;
     let mut open_url: Option<String> = None;
+    let mut pick_wp = false;
+    let mut clear_wp = false;
 
     let total_msgs = chat.messages.len();
     let sent_msgs = chat.messages.iter().filter(|m| m.outgoing).count();
@@ -3854,15 +4126,7 @@ fn show_contact_info_panel(
         })
         .collect();
 
-    let shared_files: Vec<(
-        Option<String>,
-        Option<crate::model::MediaDownloadSpec>,
-        Option<String>,
-        String,
-        String,
-        u64,
-        String,
-    )> = chat
+    let shared_files: Vec<SharedFileRow> = chat
         .messages
         .iter()
         .rev()
@@ -4513,6 +4777,17 @@ fn show_contact_info_panel(
                             {
                                 toggle_fav = true;
                             }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui.small_button("Choose Wallpaper…").clicked() {
+                                    pick_wp = true;
+                                }
+                                if chat.custom_wallpaper_path.is_some()
+                                    && ui.small_button("Reset Wallpaper").clicked()
+                                {
+                                    clear_wp = true;
+                                }
+                            });
                         });
                 });
         });
@@ -4559,6 +4834,12 @@ fn show_contact_info_panel(
         if let Err(err) = app.teams.open_in_system_browser(&url) {
             app.push_toast("Could Not Open Link", err, "Browser");
         }
+    }
+    if pick_wp {
+        app.start_pick_wallpaper(Some(chat.id));
+    }
+    if clear_wp {
+        app.clear_wallpaper(Some(chat.id));
     }
     if refresh {
         app.fetch_active_contact_details();

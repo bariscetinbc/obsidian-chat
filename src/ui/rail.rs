@@ -37,16 +37,17 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                 // Top: ZapZap-style account switcher with gliding active ring, tactile click ripple,
                 // WhatsApp & Microsoft Teams badges, and right-click context menu (Link/Open, Log Out, Edit, Mute, Delete).
-                let accounts_snapshot: Vec<(
-                    u64,
-                    AccountProvider,
-                    String,
-                    Color32,
-                    bool,
-                    bool,
-                    usize,
-                    bool,
-                )> = app
+                struct RailAccountSnap {
+                    id: u64,
+                    provider: AccountProvider,
+                    name: String,
+                    color: Color32,
+                    enabled: bool,
+                    muted: bool,
+                    unread: usize,
+                    logged_in: bool,
+                }
+                let accounts_snapshot: Vec<RailAccountSnap> = app
                     .accounts
                     .iter()
                     .map(|a| {
@@ -60,16 +61,16 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else {
                             a.unread_total()
                         };
-                        (
-                            a.id,
-                            a.provider,
-                            a.name.clone(),
-                            a.color(),
-                            a.enabled,
-                            a.muted,
+                        RailAccountSnap {
+                            id: a.id,
+                            provider: a.provider,
+                            name: a.name.clone(),
+                            color: a.color(),
+                            enabled: a.enabled,
+                            muted: a.muted,
                             unread,
                             logged_in,
-                        )
+                        }
                     })
                     .collect();
 
@@ -78,9 +79,17 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let mut slot_rects: Vec<egui::Rect> = Vec::with_capacity(total_accounts);
                 let mut drag_visual: Option<(usize, AccountProvider, Color32, bool)> = None;
 
-                for (idx, (id, provider, name, color, enabled, muted, unread, logged_in)) in
-                    accounts_snapshot.into_iter().enumerate()
-                {
+                for (idx, acc_snap) in accounts_snapshot.into_iter().enumerate() {
+                    let RailAccountSnap {
+                        id,
+                        provider,
+                        name,
+                        color,
+                        enabled,
+                        muted,
+                        unread,
+                        logged_in,
+                    } = acc_snap;
                     let webapp_running =
                         provider.is_web_app() && app.teams_status(id).is_running();
                     let selected = app.active_account_id == id

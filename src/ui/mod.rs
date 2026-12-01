@@ -55,7 +55,12 @@ impl eframe::App for ObsidianApp {
         if self.screenshot_path.is_none() {
             if self.has_pending_image_decodes()
                 || self.file_picker_rx.is_some()
+                || self.backup_restore_rx.is_some()
+                || self.wallpaper_picker_rx.is_some()
                 || self.update_rx.is_some()
+                || self.gif_search_rx.is_some()
+                || self.gif_thumb_rx.is_some()
+                || self.gif_send_rx.is_some()
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else if self.live.is_some() {
@@ -71,9 +76,12 @@ impl eframe::App for ObsidianApp {
             let dur = self.active_playing_voice_duration_secs();
             self.voice_progress += (dt / dur) * self.voice_speed;
             if self.voice_progress >= 1.0 {
+                let finished = self.playing_voice_id.take();
                 self.audio_player.stop();
-                self.playing_voice_id = None;
                 self.voice_progress = 0.0;
+                if let Some(fid) = finished {
+                    self.advance_next_voice_note(fid);
+                }
             } else {
                 ctx.request_repaint();
             }
@@ -401,6 +409,7 @@ impl eframe::App for ObsidianApp {
             || self.quick_switcher_open
             || self.starred_view_open
             || self.unified_inbox_open
+            || self.attachment_preview_open
             || self.shortcuts_open
             || self.downloads_open
             || self.phone_dialog.open
@@ -523,6 +532,10 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.forward_query.clear();
         } else if app.lightbox_image.is_some() {
             app.lightbox_image = None;
+        } else if app.attachment_preview_open {
+            app.attachment_preview_open = false;
+            app.attachment_caption.clear();
+            app.pending_attachment = None;
         } else if app.quick_switcher_open {
             app.quick_switcher_open = false;
             app.quick_switcher_query.clear();
@@ -558,6 +571,8 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.schedule_picker_open = false;
         } else if app.quick_replies_open {
             app.quick_replies_open = false;
+        } else if app.gif_picker_open {
+            app.gif_picker_open = false;
         } else if app.voice_recorder.is_recording() || app.recorded_voice_preview.is_some() {
             app.cancel_voice_recording();
         } else if app.conv_search_open {

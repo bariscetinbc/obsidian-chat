@@ -2,6 +2,21 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.5.0
+
+### What's New
+- **Upgraded Voice Note Player**: Real 1.5x and 2.0x playback speed adjustment, click anywhere on a voice message waveform to skip ahead, and automatic sequential playback of consecutive voice messages.
+- **Image Preview, Rotate & Caption Before Sending**: Attached or pasted photos (`Ctrl+V`) now open a preview card where you can inspect dimensions, rotate 90°, and write a caption before sending.
+- **GIF Search Picker**: Search and send trending or keyword-matched animated GIFs directly from the composer's new **GIF** button with looping WhatsApp playback.
+- **Message Text Size & Custom Chat Wallpapers**: Customize message font size (`Small`, `Normal`, `Large`, or fine slider) and set custom background wallpaper images globally or per conversation with adjustable dimming.
+- **Launch on Login & Updated Shortcut Guide**: Enable automatic startup on login in **Settings → System & Tray** and inspect all current shortcuts anytime with `Ctrl+/`.
+
+### Security & Code Quality
+- **SSRF, Command & Backup Hardening**: Blocked loopback, private LAN, and metadata targets in link preview fetching (with redirects disabled), eliminated Windows shell interpolation in notifications and external links, hardened Unix `0o600` permissions on local state and exported backups, and enforced backup validation limits.
+- **Clean Compiler & Linter Pass**: Boxed large live message enum variants and resolved clippy warnings across the codebase.
+
+---
+
 ## v1.4.0
 
 ### What's New

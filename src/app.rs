@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use chrono::TimeZone;
 
 use crate::desktop_services::{
-    AudioPlayer, DesktopNotificationHub, LinkPreview, NotificationReplyEvent, TrayAction,
-    TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async, classify_file,
-    fetch_link_preview_sync, format_window_title, pick_file_async, play_notification_tone,
-    read_clipboard_image_png, send_os_notification,
+    AudioPlayer, DesktopNotificationHub, GifSearchItem, LinkPreview, NotificationReplyEvent,
+    TrayAction, TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async,
+    classify_file, fetch_link_preview_sync, fetch_tenor_media_bytes, format_window_title,
+    pick_file_async, play_notification_tone, read_clipboard_image_png, search_gifs_async,
+    send_os_notification,
 };
 use crate::live::{
     JournalEvent, LiveChatSync, LiveCommand, LiveEvent, LiveLinkStatus, LiveManager,
@@ -25,6 +26,16 @@ use crate::model::{
 };
 use crate::teams::{TeamsManager, TeamsStatus, normalize_teams_url};
 use crate::theme::Palette;
+
+pub type GifSendPayload = (String, Vec<u8>, bool, Option<Vec<u8>>);
+pub type MessageReceiptInfo = (
+    DeliveryStatus,
+    Option<usize>,
+    Vec<(String, Option<String>)>,
+    Vec<(String, Option<String>)>,
+    String,
+    String,
+);
 
 #[derive(Clone, Debug, Default)]
 pub struct AccountForm {
@@ -167,8 +178,19 @@ pub struct ObsidianApp {
     pub replying_to: Option<QuotedReply>,
     pub editing_message_id: Option<u64>,
     pub emoji_picker_open: bool,
+    pub gif_picker_open: bool,
+    pub gif_search_query: String,
+    pub gif_results: Vec<GifSearchItem>,
+    pub gif_thumb_paths: HashMap<String, String>,
+    pub gif_loading: bool,
+    pub gif_sending: bool,
+    pub gif_search_rx: Option<std::sync::mpsc::Receiver<Result<Vec<GifSearchItem>, String>>>,
+    pub gif_thumb_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
+    pub gif_send_rx: Option<std::sync::mpsc::Receiver<Result<GifSendPayload, String>>>,
     pub attach_menu_open: bool,
     pub pending_attachment: Option<PendingAttachment>,
+    pub attachment_preview_open: bool,
+    pub attachment_caption: String,
     pub file_picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     pub lightbox_image: Option<LightboxState>,
     pub pending_open_video_wa_id: Option<String>,
@@ -194,6 +216,8 @@ pub struct ObsidianApp {
     pub selected_msg_ids: HashSet<u64>,
     pub multi_forward_msgs: Vec<u64>,
     pub backup_restore_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    pub wallpaper_picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    wallpaper_picker_target: Option<u64>,
     pub link_previews: HashMap<String, Option<LinkPreview>>,
     link_preview_inflight: HashSet<String>,
     link_preview_tx: Option<std::sync::mpsc::Sender<(String, Option<LinkPreview>)>>,
@@ -463,8 +487,19 @@ impl ObsidianApp {
             replying_to: None,
             editing_message_id: None,
             emoji_picker_open: false,
+            gif_picker_open: false,
+            gif_search_query: String::new(),
+            gif_results: Vec::new(),
+            gif_thumb_paths: HashMap::new(),
+            gif_loading: false,
+            gif_sending: false,
+            gif_search_rx: None,
+            gif_thumb_rx: None,
+            gif_send_rx: None,
             attach_menu_open: false,
             pending_attachment: None,
+            attachment_preview_open: false,
+            attachment_caption: String::new(),
             file_picker_rx: None,
             lightbox_image: None,
             pending_open_video_wa_id: None,
@@ -490,6 +525,8 @@ impl ObsidianApp {
             selected_msg_ids: HashSet::new(),
             multi_forward_msgs: Vec::new(),
             backup_restore_rx: None,
+            wallpaper_picker_rx: None,
+            wallpaper_picker_target: None,
             link_previews: HashMap::new(),
             link_preview_inflight: HashSet::new(),
             link_preview_tx: None,
@@ -637,7 +674,7 @@ impl ObsidianApp {
                                 alt_jid,
                                 chat_name,
                                 is_group,
-                                msg,
+                                *msg,
                             );
                         }
                         JournalEvent::MessageEdited {
@@ -1334,7 +1371,7 @@ impl ObsidianApp {
                         continue;
                     }
                     self.ingest_inbound_message(
-                        account_id, chat_jid, alt_jid, chat_name, is_group, msg,
+                        account_id, chat_jid, alt_jid, chat_name, is_group, *msg,
                     );
                 }
                 LiveEvent::MessageEdited {
@@ -1668,7 +1705,7 @@ impl ObsidianApp {
                         crate::desktop_services::open_local_file(&local_path);
                     }
                     if let Some(mid) = voice_msg_id {
-                        if self.audio_player.play(&local_path) {
+                        if self.audio_player.play(&local_path, 0.0, self.voice_speed) {
                             self.playing_voice_id = Some(mid);
                             self.voice_progress = 0.0;
                         } else {
@@ -2014,6 +2051,7 @@ impl ObsidianApp {
                     notes: String::new(),
                     folders: Vec::new(),
                     pinned_message_id: None,
+                    custom_wallpaper_path: None,
                     unread_count: item.unread_count,
                     typing_text: None,
                     avatar_seed: seed,
@@ -2032,7 +2070,7 @@ impl ObsidianApp {
         // Heal any duplicate LID/PN chats and keep conversations sorted with newest activity first
         merge_duplicate_chats(acc);
         acc.chats
-            .sort_by(|a, b| b.last_timestamp_secs.cmp(&a.last_timestamp_secs));
+            .sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
         self.dirty = true;
     }
 
@@ -2143,6 +2181,7 @@ impl ObsidianApp {
                         notes: String::new(),
                         folders: Vec::new(),
                         pinned_message_id: None,
+                        custom_wallpaper_path: None,
                         unread_count: 0,
                         typing_text: None,
                         avatar_seed: seed,
@@ -2709,6 +2748,13 @@ impl ObsidianApp {
         let Some(vid) = self.playing_voice_id else {
             return 12.0;
         };
+        if vid == u64::MAX {
+            return self
+                .recorded_voice_preview
+                .as_ref()
+                .map(|(_, d, _)| (*d).max(1) as f32)
+                .unwrap_or(12.0);
+        }
         self.active_account()
             .and_then(|a| {
                 a.active_chat_id
@@ -3079,6 +3125,11 @@ impl ObsidianApp {
         match serde_json::to_string_pretty(&state) {
             Ok(json) => match std::fs::write(&full, json.as_bytes()) {
                 Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o600));
+                    }
                     self.record_download_at(
                         &fname,
                         json.len() as u64,
@@ -3104,7 +3155,93 @@ impl ObsidianApp {
         self.backup_restore_rx = Some(pick_file_async());
     }
 
+    pub fn start_pick_wallpaper(&mut self, chat_id: Option<u64>) {
+        self.wallpaper_picker_target = chat_id;
+        self.wallpaper_picker_rx = Some(pick_file_async());
+    }
+
+    pub fn clear_wallpaper(&mut self, chat_id: Option<u64>) {
+        if let Some(cid) = chat_id {
+            if let Some(chat) = self
+                .active_account_mut()
+                .and_then(|a| a.chats.iter_mut().find(|c| c.id == cid))
+            {
+                chat.custom_wallpaper_path = None;
+                self.dirty = true;
+            }
+        } else {
+            self.settings.custom_wallpaper_path = None;
+            self.dirty = true;
+        }
+    }
+
+    fn apply_wallpaper_file(&mut self, path: &std::path::Path) {
+        let (_, is_image) = classify_file(path);
+        if !is_image {
+            self.push_toast(
+                "Invalid Wallpaper",
+                "Please choose a PNG, JPG, or WebP image.",
+                "Appearance",
+            );
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if meta.len() > 25 * 1024 * 1024 {
+            self.push_toast(
+                "Wallpaper Too Large",
+                "Please pick an image under 25 MB.",
+                "Appearance",
+            );
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+            .unwrap_or_else(|| "png".to_owned());
+        let dir = crate::model::app_data_dir().join("wallpapers");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = chrono::Utc::now().timestamp_millis();
+        let target_tag = self
+            .wallpaper_picker_target
+            .map(|cid| format!("chat_{cid}"))
+            .unwrap_or_else(|| "global".to_owned());
+        let dest = dir.join(format!("wp_{target_tag}_{ts}.{ext}"));
+        if std::fs::write(&dest, &bytes).is_err() {
+            return;
+        }
+        let dest_str = dest.to_string_lossy().into_owned();
+        if let Some(cid) = self.wallpaper_picker_target {
+            if let Some(chat) = self
+                .active_account_mut()
+                .and_then(|a| a.chats.iter_mut().find(|c| c.id == cid))
+            {
+                chat.custom_wallpaper_path = Some(dest_str);
+            }
+        } else {
+            self.settings.custom_wallpaper_path = Some(dest_str);
+        }
+        self.dirty = true;
+        self.push_toast("Wallpaper Updated", "Applied custom chat wallpaper.", "Appearance");
+    }
+
     pub fn apply_backup_file(&mut self, path: &std::path::Path) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > 64 * 1024 * 1024 {
+                self.push_toast(
+                    "Backup Too Large",
+                    "Backup files larger than 64 MB cannot be restored.",
+                    "Backup",
+                );
+                return;
+            }
+        }
         let Ok(raw) = std::fs::read_to_string(path) else {
             self.push_toast(
                 "Restore Failed",
@@ -3115,6 +3252,14 @@ impl ObsidianApp {
         };
         match serde_json::from_str::<PersistedState>(&raw) {
             Ok(restored) => {
+                if restored.accounts.is_empty() {
+                    self.push_toast(
+                        "Invalid Backup File",
+                        "Backup does not contain any accounts.",
+                        "Backup",
+                    );
+                    return;
+                }
                 self.settings = restored.settings;
                 self.accounts = restored.accounts;
                 self.active_account_id = restored.active_account_id;
@@ -3297,6 +3442,14 @@ impl ObsidianApp {
             is_image,
             preview_path,
         });
+        if is_image {
+            self.attachment_caption = self
+                .active_account()
+                .and_then(|a| a.active_chat_id.and_then(|cid| a.chats.iter().find(|c| c.id == cid)))
+                .map(|c| c.draft.clone())
+                .unwrap_or_default();
+            self.attachment_preview_open = true;
+        }
         self.attach_menu_open = false;
     }
 
@@ -3317,11 +3470,58 @@ impl ObsidianApp {
             is_image: true,
             preview_path: Some(temp_path.to_string_lossy().into_owned()),
         });
+        self.attachment_caption = self
+            .active_account()
+            .and_then(|a| a.active_chat_id.and_then(|cid| a.chats.iter().find(|c| c.id == cid)))
+            .map(|c| c.draft.clone())
+            .unwrap_or_default();
+        self.attachment_preview_open = true;
         self.attach_menu_open = false;
         true
     }
 
+    pub fn rotate_pending_attachment_cw(&mut self) {
+        let Some(att) = self.pending_attachment.as_mut() else {
+            return;
+        };
+        if !att.is_image {
+            return;
+        }
+        let Ok(img) = image::load_from_memory(&att.bytes) else {
+            return;
+        };
+        let rotated = img.rotate90();
+        let is_jpeg = att.mimetype == "image/jpeg";
+        let ext = if is_jpeg { "jpg" } else { "png" };
+        let fmt = if is_jpeg {
+            image::ImageFormat::Jpeg
+        } else {
+            image::ImageFormat::Png
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        if rotated.write_to(&mut cursor, fmt).is_err() {
+            return;
+        }
+        let encoded = cursor.into_inner();
+        let ts = chrono::Utc::now().timestamp_millis();
+        let new_path = media_cache_path(self.active_account_id, &format!("rot_{ts}"), ext, false);
+        if let Some(parent) = new_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&new_path, &encoded).is_ok() {
+            att.bytes = Arc::new(encoded);
+            att.mimetype = if is_jpeg {
+                "image/jpeg".to_owned()
+            } else {
+                "image/png".to_owned()
+            };
+            att.preview_path = Some(new_path.to_string_lossy().into_owned());
+        }
+    }
+
     pub fn send_pending_attachment(&mut self, caption_raw: String) {
+        self.attachment_preview_open = false;
+        self.attachment_caption.clear();
         let Some(att) = self.pending_attachment.take() else {
             return;
         };
@@ -3429,6 +3629,8 @@ impl ObsidianApp {
                     mimetype: att.mimetype,
                     caption: (!caption.is_empty()).then_some(caption),
                     is_image: att.is_image,
+                    gif_playback: false,
+                    thumb_bytes: None,
                 });
             }
         }
@@ -3499,7 +3701,7 @@ impl ObsidianApp {
         if let Some(path_str) = media_path {
             let path = PathBuf::from(&path_str);
             if path.is_file() {
-                let _ = self.audio_player.play(&path);
+                let _ = self.audio_player.play(&path, 0.0, self.voice_speed);
                 self.playing_voice_id = Some(msg_id);
                 self.voice_progress = 0.0;
                 return;
@@ -3511,6 +3713,90 @@ impl ObsidianApp {
         } else {
             self.playing_voice_id = Some(msg_id);
             self.voice_progress = 0.0;
+        }
+    }
+
+    pub fn seek_voice_note(&mut self, msg_id: u64, fraction: f32) {
+        let frac = fraction.clamp(0.0, 0.98);
+        self.audio_player.stop();
+        let account_id = self.active_account_id;
+        let found = self
+            .active_account()
+            .and_then(|a| {
+                a.active_chat_id
+                    .and_then(|cid| a.chats.iter().find(|c| c.id == cid))
+            })
+            .and_then(|c| {
+                let jid = c.wa_jid.clone().unwrap_or_default();
+                c.messages.iter().find(|m| m.id == msg_id).map(|m| {
+                    (
+                        jid,
+                        m.wa_id.clone(),
+                        m.media_path.clone(),
+                        m.media_spec.clone(),
+                        m.voice_note.as_ref().map(|v| v.duration_secs).unwrap_or(12),
+                    )
+                })
+            });
+        let Some((chat_jid, wa_id, media_path, media_spec, dur_secs)) = found else {
+            return;
+        };
+        if let Some(path_str) = media_path {
+            let path = PathBuf::from(&path_str);
+            if path.is_file() {
+                let start = (dur_secs.max(1) as f32) * frac;
+                let _ = self.audio_player.play(&path, start, self.voice_speed);
+                self.playing_voice_id = Some(msg_id);
+                self.voice_progress = frac;
+                return;
+            }
+        }
+        if let (Some(wid), Some(spec)) = (wa_id, media_spec) {
+            self.push_toast("Loading Voice Note", "Downloading audio from WhatsApp…", "Audio");
+            self.request_media_download(account_id, chat_jid, wid, spec, false, true);
+        } else {
+            self.playing_voice_id = Some(msg_id);
+            self.voice_progress = frac;
+        }
+    }
+
+    pub fn cycle_voice_speed(&mut self) {
+        self.voice_speed = if self.voice_speed < 1.25 {
+            1.5
+        } else if self.voice_speed < 1.75 {
+            2.0
+        } else {
+            1.0
+        };
+        if self.playing_voice_id == Some(u64::MAX) {
+            if let Some((path, dur, _)) = self.recorded_voice_preview.clone() {
+                let start = (dur.max(1) as f32) * self.voice_progress.clamp(0.0, 0.98);
+                let _ = self.audio_player.play(&path, start, self.voice_speed);
+            }
+        } else if let Some(mid) = self.playing_voice_id {
+            self.seek_voice_note(mid, self.voice_progress);
+        }
+    }
+
+    pub fn advance_next_voice_note(&mut self, finished_msg_id: u64) {
+        if finished_msg_id == u64::MAX {
+            return;
+        }
+        let next_id = self
+            .active_account()
+            .and_then(|a| {
+                a.active_chat_id
+                    .and_then(|cid| a.chats.iter().find(|c| c.id == cid))
+            })
+            .and_then(|c| {
+                let pos = c.messages.iter().position(|m| m.id == finished_msg_id)?;
+                c.messages
+                    .get(pos + 1)
+                    .filter(|m| m.voice_note.is_some())
+                    .map(|m| m.id)
+            });
+        if let Some(nid) = next_id {
+            self.play_or_toggle_voice_note(nid);
         }
     }
 
@@ -3584,7 +3870,7 @@ impl ObsidianApp {
             return;
         }
         if let Some((path, _, _)) = &self.recorded_voice_preview {
-            if self.audio_player.play(path) {
+            if self.audio_player.play(path, 0.0, self.voice_speed) {
                 self.playing_voice_id = Some(u64::MAX);
                 self.voice_progress = 0.0;
             }
@@ -3682,6 +3968,134 @@ impl ObsidianApp {
         self.dirty = true;
     }
 
+    pub fn search_gifs(&mut self) {
+        self.gif_loading = true;
+        self.gif_search_rx = Some(search_gifs_async(self.gif_search_query.clone()));
+    }
+
+    pub fn send_gif_item(&mut self, item: GifSearchItem) {
+        if self.gif_sending {
+            return;
+        }
+        self.gif_sending = true;
+        let thumb_path = self.gif_thumb_paths.get(&item.preview_url).cloned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.gif_send_rx = Some(rx);
+        let title = if item.title.is_empty() {
+            "GIF".to_owned()
+        } else {
+            item.title.clone()
+        };
+        let is_mp4 = item.is_mp4;
+        let send_url = item.send_url;
+        let _ = std::thread::Builder::new()
+            .name("obsidian-gif-send".to_owned())
+            .spawn(move || {
+                let res = fetch_tenor_media_bytes(&send_url, 8 * 1024 * 1024).map(|bytes| {
+                    let thumb_bytes = thumb_path.and_then(|p| std::fs::read(p).ok());
+                    (title, bytes, is_mp4, thumb_bytes)
+                });
+                let _ = tx.send(res);
+            });
+    }
+
+    fn finish_send_gif(
+        &mut self,
+        title: String,
+        bytes: Vec<u8>,
+        is_mp4: bool,
+        thumb_bytes: Option<Vec<u8>>,
+    ) {
+        let msg_id = self.alloc_id();
+        let time = now_hhmm();
+        let reply = self.replying_to.take();
+        let account_id = self.active_account_id;
+        let is_live_connected = self.link_status(account_id).is_connected();
+
+        // Persist a WebP/GIF preview thumbnail in media cache so the sent GIF renders inline immediately
+        let thumb_ext = if thumb_bytes.is_some() { "webp" } else if is_mp4 { "mp4" } else { "gif" };
+        let preview_file = media_cache_path(account_id, &format!("gif_{msg_id}"), thumb_ext, false);
+        if let Some(parent) = preview_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let preview_path = if let Some(tb) = &thumb_bytes {
+            let _ = std::fs::write(&preview_file, tb);
+            Some(preview_file.to_string_lossy().into_owned())
+        } else if !is_mp4 {
+            let _ = std::fs::write(&preview_file, &bytes);
+            Some(preview_file.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        let mut live_target: Option<String> = None;
+        if let Some(acc) = self.active_account_mut() {
+            if let Some(chat_id) = acc.active_chat_id {
+                if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                    if is_live_connected {
+                        live_target = chat.wa_jid.clone();
+                    }
+                    let now_secs = chrono::Utc::now().timestamp();
+                    chat.messages.push(Message {
+                        id: msg_id,
+                        wa_id: None,
+                        sender: "You".to_owned(),
+                        sender_jid: None,
+                        outgoing: true,
+                        timestamp_secs: now_secs,
+                        timestamp: time.clone(),
+                        date_header: None,
+                        body: String::new(),
+                        status: DeliveryStatus::Sent,
+                        edited: false,
+                        starred: false,
+                        reply_to: reply,
+                        attachment: None,
+                        voice_note: None,
+                        media_caption: Some(format!("GIF · {title}")),
+                        media_path: preview_path,
+                        media_spec: None,
+                        location: None,
+                        contact_card: None,
+                        poll: None,
+                        delivered_by: Vec::new(),
+                        read_by: Vec::new(),
+                        reactions: vec![],
+                    });
+                    chat.last_timestamp_secs = now_secs;
+                    chat.last_time = time;
+                    rebuild_date_headers(&mut chat.messages);
+                }
+                acc.chats.sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
+                acc.chats.sort_by_key(|a| !a.pinned);
+            }
+        }
+
+        if let Some(jid) = live_target {
+            if let Some(live) = &self.live {
+                let (filename, mimetype, is_image) = if is_mp4 {
+                    ("animated.mp4".to_owned(), "video/mp4".to_owned(), false)
+                } else {
+                    ("animated.gif".to_owned(), "image/gif".to_owned(), true)
+                };
+                live.send(LiveCommand::SendMedia {
+                    account_id,
+                    local_msg_id: msg_id,
+                    jid,
+                    bytes,
+                    filename,
+                    mimetype,
+                    caption: None,
+                    is_image,
+                    gif_playback: is_mp4,
+                    thumb_bytes,
+                });
+            }
+        }
+        self.gif_picker_open = false;
+        self.dirty = true;
+    }
+
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
         self.window_focused = ctx.input(|i| i.focused);
 
@@ -3750,6 +4164,116 @@ impl ObsidianApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.wallpaper_picker_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.wallpaper_picker_rx = None;
+                    self.apply_wallpaper_file(&path);
+                    self.wallpaper_picker_target = None;
+                    ctx.request_repaint();
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.wallpaper_picker_rx = None;
+                    self.wallpaper_picker_target = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.gif_search_rx {
+            match rx.try_recv() {
+                Ok(Ok(items)) => {
+                    self.gif_search_rx = None;
+                    self.gif_loading = false;
+                    let missing: Vec<String> = items
+                        .iter()
+                        .map(|i| i.preview_url.clone())
+                        .filter(|u| !self.gif_thumb_paths.contains_key(u))
+                        .collect();
+                    self.gif_results = items;
+                    if !missing.is_empty() {
+                        let (tx, trx) = std::sync::mpsc::channel();
+                        self.gif_thumb_rx = Some(trx);
+                        let _ = std::thread::Builder::new()
+                            .name("obsidian-gif-thumbs".to_owned())
+                            .spawn(move || {
+                                let dir = crate::model::app_data_dir().join("media_cache").join("gifs");
+                                let _ = std::fs::create_dir_all(&dir);
+                                for url in missing {
+                                    let mut hash: u64 = 14695981039346656037;
+                                    for b in url.as_bytes() {
+                                        hash ^= *b as u64;
+                                        hash = hash.wrapping_mul(1099511628211);
+                                    }
+                                    let ext = if url.ends_with(".gif") { "gif" } else { "webp" };
+                                    let path = dir.join(format!("{hash:016x}.{ext}"));
+                                    if !path.is_file() {
+                                        if let Ok(bytes) = fetch_tenor_media_bytes(&url, 2 * 1024 * 1024) {
+                                            let _ = std::fs::write(&path, &bytes);
+                                        }
+                                    }
+                                    if path.is_file() {
+                                        let _ = tx.send((url, path.to_string_lossy().into_owned()));
+                                    }
+                                }
+                            });
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.gif_search_rx = None;
+                    self.gif_loading = false;
+                    self.push_toast("GIF Search Failed", err, "GIFs");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.gif_search_rx = None;
+                    self.gif_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.gif_thumb_rx {
+            let mut got = false;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((url, path)) => {
+                        self.gif_thumb_paths.insert(url, path);
+                        got = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if disconnected {
+                self.gif_thumb_rx = None;
+            }
+            if got {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(rx) = &self.gif_send_rx {
+            match rx.try_recv() {
+                Ok(Ok((title, bytes, is_mp4, thumb_bytes))) => {
+                    self.gif_send_rx = None;
+                    self.gif_sending = false;
+                    self.finish_send_gif(title, bytes, is_mp4, thumb_bytes);
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.gif_send_rx = None;
+                    self.gif_sending = false;
+                    self.push_toast("Could Not Send GIF", err, "GIFs");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.gif_send_rx = None;
+                    self.gif_sending = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         // 1. Poll async native file picker
         if let Some(rx) = &self.file_picker_rx {
@@ -3792,10 +4316,8 @@ impl ObsidianApp {
                                 );
                             }
                         }
-                        UpdateCheckState::Error(err) => {
-                            if self.update_notify_up_to_date {
-                                self.push_toast("Update Check Failed", err.clone(), "System");
-                            }
+                        UpdateCheckState::Error(err) if self.update_notify_up_to_date => {
+                            self.push_toast("Update Check Failed", err.clone(), "System");
                         }
                         _ => {}
                     }
@@ -4011,8 +4533,11 @@ impl ObsidianApp {
 
         // 6. Check if real voice note playback finished
         if self.playing_voice_id.is_some() && self.audio_player.is_finished() && self.voice_progress > 0.05 {
-            self.playing_voice_id = None;
+            let finished = self.playing_voice_id.take();
             self.voice_progress = 0.0;
+            if let Some(fid) = finished {
+                self.advance_next_voice_note(fid);
+            }
         }
     }
 
@@ -4054,18 +4579,7 @@ impl ObsidianApp {
             .unwrap_or_default()
     }
 
-    pub fn resolve_message_info(
-        &self,
-        chat_id: u64,
-        msg_id: u64,
-    ) -> Option<(
-        DeliveryStatus,
-        Option<usize>,
-        Vec<(String, Option<String>)>,
-        Vec<(String, Option<String>)>,
-        String,
-        String,
-    )> {
+    pub fn resolve_message_info(&self, chat_id: u64, msg_id: u64) -> Option<MessageReceiptInfo> {
         let acc = self.active_account()?;
         let chat = acc.chats.iter().find(|c| c.id == chat_id)?;
         let msg = chat.messages.iter().find(|m| m.id == msg_id)?;
@@ -4086,7 +4600,7 @@ impl ObsidianApp {
                     out.push((name, sub));
                 }
             }
-            out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            out.sort_by_key(|a| a.0.to_lowercase());
             out
         };
 
@@ -4891,6 +5405,8 @@ impl ObsidianApp {
                             mimetype,
                             caption: caption_opt,
                             is_image,
+                            gif_playback: false,
+                            thumb_bytes: None,
                         });
                     }
                 }
@@ -5252,6 +5768,7 @@ impl ObsidianApp {
                         notes: String::new(),
                         folders: Vec::new(),
                         pinned_message_id: None,
+                        custom_wallpaper_path: None,
                         unread_count: 0,
                         typing_text: None,
                         avatar_seed: (chat_id % 7) as u32,
@@ -5964,8 +6481,15 @@ fn write_state_atomic(path: &PathBuf, state: &PersistedState) -> bool {
     }
     if let Ok(json) = serde_json::to_string(state) {
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-            return true;
+        if std::fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            if std::fs::rename(&tmp, path).is_ok() {
+                return true;
+            }
         }
     }
     false

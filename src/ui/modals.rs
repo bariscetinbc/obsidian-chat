@@ -20,6 +20,7 @@ pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_quick_switcher(app, ctx, palette);
     show_starred_messages_modal(app, ctx, palette);
     show_unified_inbox_modal(app, ctx, palette);
+    show_attachment_preview_modal(app, ctx, palette);
     show_image_lightbox(app, ctx, palette);
     show_message_info_modal(app, ctx, palette);
     show_forward_modal(app, ctx, palette);
@@ -987,7 +988,168 @@ fn show_downloads_drawer(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
     app.downloads_open = open;
 }
 
-/// ZapZap Keyboard Shortcuts Reference Dialog (Ctrl+/)
+/// Preview, rotate, and add a caption before sending an attached or pasted image.
+fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    if !app.attachment_preview_open {
+        return;
+    }
+    let Some(att) = app.pending_attachment.clone() else {
+        app.attachment_preview_open = false;
+        return;
+    };
+
+    let mut open = app.attachment_preview_open;
+    let mut do_send = false;
+    let mut do_cancel = false;
+    let mut do_rotate = false;
+
+    let sz = att.bytes.len() as u64;
+    let size_lbl = if sz >= 1_048_576 {
+        format!("{:.1} MB", sz as f64 / 1_048_576.0)
+    } else {
+        format!("{} KB", (sz / 1024).max(1))
+    };
+
+    Window::new("Send Photo")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(480.0, 470.0))
+        .frame(
+            Frame::new()
+                .fill(palette.overlay)
+                .stroke(Stroke::new(1.0, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            let preview_tex = att
+                .preview_path
+                .as_deref()
+                .and_then(|p| app.media_texture(ctx, p));
+            let dims_lbl = preview_tex
+                .as_ref()
+                .map(|t| {
+                    let s = t.size();
+                    format!("{}x{} · ", s[0], s[1])
+                })
+                .unwrap_or_default();
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&att.filename)
+                        .size(13.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{dims_lbl}{size_lbl}"))
+                            .size(11.5)
+                            .color(palette.secondary),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    let box_size = vec2(432.0, 276.0);
+                    ui.allocate_ui(box_size, |ui| {
+                        ui.centered_and_justified(|ui| {
+                            if let Some(tex) = preview_tex {
+                                let ts = tex.size_vec2();
+                                let scale = (416.0 / ts.x.max(1.0)).min(264.0 / ts.y.max(1.0)).min(1.0);
+                                let disp = vec2((ts.x * scale).max(60.0), (ts.y * scale).max(60.0));
+                                ui.add(
+                                    egui::Image::new((tex.id(), disp))
+                                        .corner_radius(CornerRadius::same(8)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Loading preview…")
+                                        .size(12.5)
+                                        .color(palette.secondary),
+                                );
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Rotate 90°").size(12.0).color(palette.text))
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.outline_strong))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    do_rotate = true;
+                }
+                let cap_resp = ui.add(
+                    TextEdit::singleline(&mut app.attachment_caption)
+                        .hint_text("Add a caption…")
+                        .desired_width(ui.available_width().max(120.0)),
+                );
+                if cap_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_send = true;
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Send Photo")
+                                .size(13.0)
+                                .strong()
+                                .color(palette.on_accent),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(106.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    do_send = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Cancel").size(12.5).color(palette.secondary))
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.outline))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(80.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    do_cancel = true;
+                }
+            });
+        });
+
+    if !open || do_cancel {
+        app.attachment_preview_open = false;
+        app.attachment_caption.clear();
+        app.pending_attachment = None;
+    } else if do_rotate {
+        app.rotate_pending_attachment_cw();
+    } else if do_send {
+        let cap = std::mem::take(&mut app.attachment_caption);
+        app.send_pending_attachment(cap);
+    }
+}
+
+/// Interactive keyboard shortcuts reference dialog (Ctrl+/)
 fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.shortcuts_open {
         return;
@@ -1009,7 +1171,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
         .show(ctx, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Application & Window (ZapZap)")
+                    RichText::new("Application & Window (Obsidian Chat)")
                         .size(13.5)
                         .strong()
                         .color(palette.accent),
@@ -1017,11 +1179,13 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
                 ui.add_space(6.0);
                 let app_keys = [
                     ("Global Quick Switcher (Chats, Messages & Commands)", "Ctrl + K"),
+                    ("Unified Unread Inbox", "Ctrl + I"),
+                    ("Privacy Blur Mode (Screen Share)", "Ctrl + B"),
+                    ("Lock Application Immediately", "Ctrl + L"),
                     ("Paste Image / Drop File to Attach", "Ctrl + V / Drop"),
                     ("Open Settings", "Ctrl + P"),
                     ("Message a Phone Number", "Ctrl + M"),
                     ("Add New Account", "Ctrl + U"),
-                    ("Lock Application", "Ctrl + Alt + L"),
                     ("Obsidian Dark Theme", "Ctrl + Alt + 1"),
                     ("Pitch Black (OLED) Theme", "Ctrl + Alt + 2"),
                     ("Daylight Theme", "Ctrl + Alt + 3"),
@@ -1033,7 +1197,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
 
                 ui.add_space(14.0);
                 ui.label(
-                    RichText::new("Conversations & Messaging")
+                    RichText::new("Conversations & Voice Notes")
                         .size(13.5)
                         .strong()
                         .color(palette.accent),
@@ -1042,9 +1206,11 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
                 let chat_keys = [
                     ("Send Message", "Enter"),
                     ("Insert New Line", "Shift + Enter"),
+                    ("Quick-Reply Snippets", "Type / in composer"),
                     ("Search in Conversation", "Ctrl + F"),
-                    ("Close Modal / Panel", "Escape"),
-                    ("Voice Playback Speed", "Click speed pill"),
+                    ("Close Modal / Picker / Search", "Escape"),
+                    ("Seek Voice Note", "Click waveform"),
+                    ("Voice Playback Speed (1x / 1.5x / 2x)", "Click speed pill"),
                 ];
                 render_shortcut_table(ui, palette, &chat_keys);
             });
@@ -2993,6 +3159,17 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
     }
 }
 
+struct StarredItemRow {
+    acc_id: u64,
+    chat_id: u64,
+    msg_id: u64,
+    acc_name: String,
+    chat_name: String,
+    sender: String,
+    ts: String,
+    body: String,
+}
+
 /// Dedicated All Starred Messages browser across every chat and account with jump-to-message.
 fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.starred_view_open {
@@ -3000,7 +3177,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
     }
 
     let q = app.starred_query.trim().to_lowercase();
-    let mut items: Vec<(u64, u64, u64, String, String, String, String, String)> = Vec::new();
+    let mut items: Vec<StarredItemRow> = Vec::new();
     for acc in &app.accounts {
         for chat in &acc.chats {
             for m in chat.messages.iter().rev() {
@@ -3025,16 +3202,16 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                 {
                     continue;
                 }
-                items.push((
-                    acc.id,
-                    chat.id,
-                    m.id,
-                    acc.name.clone(),
-                    chat.name.clone(),
-                    m.sender.clone(),
-                    m.timestamp.clone(),
-                    text,
-                ));
+                items.push(StarredItemRow {
+                    acc_id: acc.id,
+                    chat_id: chat.id,
+                    msg_id: m.id,
+                    acc_name: acc.name.clone(),
+                    chat_name: chat.name.clone(),
+                    sender: m.sender.clone(),
+                    ts: m.timestamp.clone(),
+                    body: text,
+                });
             }
         }
     }
@@ -3087,7 +3264,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                             );
                         });
                     } else {
-                        for (aid, cid, mid, acc_name, chat_name, sender, ts, body) in &items {
+                        for item in &items {
                             let row = Frame::new()
                                 .fill(palette.surface)
                                 .stroke(Stroke::new(1.0, palette.outline))
@@ -3097,7 +3274,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{sender}  in  {chat_name}"))
+                                            RichText::new(format!("{}  in  {}", item.sender, item.chat_name))
                                                 .size(12.2)
                                                 .strong()
                                                 .color(palette.text),
@@ -3113,10 +3290,10 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                                                     )
                                                     .clicked()
                                                 {
-                                                    unstar_target = Some((*aid, *cid, *mid));
+                                                    unstar_target = Some((item.acc_id, item.chat_id, item.msg_id));
                                                 }
                                                 ui.label(
-                                                    RichText::new(format!("{acc_name} · {ts}"))
+                                                    RichText::new(format!("{} · {}", item.acc_name, item.ts))
                                                         .size(10.5)
                                                         .color(palette.accent),
                                                 );
@@ -3131,7 +3308,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                                         ui.ctx(),
                                         pr.min,
                                         prev_w,
-                                        body,
+                                        &item.body,
                                         FontId::proportional(12.2),
                                         palette.secondary,
                                     );
@@ -3142,7 +3319,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if row.clicked() {
-                                jump_to = Some((*aid, *cid, *mid));
+                                jump_to = Some((item.acc_id, item.chat_id, item.msg_id));
                             }
                             ui.add_space(6.0);
                         }
@@ -3171,32 +3348,44 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
     }
 }
 
+struct UnifiedInboxRow {
+    acc_id: u64,
+    chat_id: u64,
+    acc_name: String,
+    acc_col: Color32,
+    chat_name: String,
+    preview: String,
+    last_time: String,
+    unread_count: usize,
+    last_ts: i64,
+}
+
 /// Unified Unread Inbox showing all unread conversations across every WhatsApp account in one list.
 fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.unified_inbox_open {
         return;
     }
 
-    let mut rows: Vec<(u64, u64, String, Color32, String, String, String, usize, i64)> = Vec::new();
+    let mut rows: Vec<UnifiedInboxRow> = Vec::new();
     for acc in &app.accounts {
         let col = acc.color();
         for chat in &acc.chats {
             if chat.unread_count > 0 && !chat.archived {
-                rows.push((
-                    acc.id,
-                    chat.id,
-                    acc.name.clone(),
-                    col,
-                    chat.name.clone(),
-                    chat.last_preview(),
-                    chat.last_time.clone(),
-                    chat.unread_count,
-                    chat.last_timestamp_secs,
-                ));
+                rows.push(UnifiedInboxRow {
+                    acc_id: acc.id,
+                    chat_id: chat.id,
+                    acc_name: acc.name.clone(),
+                    acc_col: col,
+                    chat_name: chat.name.clone(),
+                    preview: chat.last_preview(),
+                    last_time: chat.last_time.clone(),
+                    unread_count: chat.unread_count,
+                    last_ts: chat.last_timestamp_secs,
+                });
             }
         }
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.8));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.last_ts));
 
     let mut open = true;
     let mut jump_target: Option<(u64, u64)> = None;
@@ -3264,7 +3453,7 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                             );
                         });
                     } else {
-                        for (aid, cid, acc_name, acc_col, chat_name, preview, tm, cnt, _) in &rows {
+                        for entry in &rows {
                             let row = Frame::new()
                                 .fill(palette.surface)
                                 .stroke(Stroke::new(1.0, palette.outline))
@@ -3275,15 +3464,15 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                                     ui.horizontal(|ui| {
                                         let (dr, _) =
                                             ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                        ui.painter().circle_filled(dr.center(), 4.5, *acc_col);
+                                        ui.painter().circle_filled(dr.center(), 4.5, entry.acc_col);
                                         ui.label(
-                                            RichText::new(chat_name)
+                                            RichText::new(&entry.chat_name)
                                                 .size(13.0)
                                                 .strong()
                                                 .color(palette.text),
                                         );
                                         ui.label(
-                                            RichText::new(acc_name)
+                                            RichText::new(&entry.acc_name)
                                                 .size(10.5)
                                                 .color(palette.dim),
                                         );
@@ -3296,14 +3485,14 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                                                     .inner_margin(Margin::symmetric(6, 1))
                                                     .show(ui, |ui| {
                                                         ui.label(
-                                                            RichText::new(cnt.to_string())
+                                                            RichText::new(entry.unread_count.to_string())
                                                                 .size(10.5)
                                                                 .strong()
                                                                 .color(palette.on_accent),
                                                         );
                                                     });
                                                 ui.label(
-                                                    RichText::new(tm)
+                                                    RichText::new(&entry.last_time)
                                                         .size(10.5)
                                                         .color(palette.secondary),
                                                 );
@@ -3318,7 +3507,7 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                                         ui.ctx(),
                                         pr.min,
                                         prev_w,
-                                        preview,
+                                        &entry.preview,
                                         FontId::proportional(12.0),
                                         palette.secondary,
                                     );
@@ -3329,7 +3518,7 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if row.clicked() {
-                                jump_target = Some((*aid, *cid));
+                                jump_target = Some((entry.acc_id, entry.chat_id));
                             }
                             ui.add_space(6.0);
                         }

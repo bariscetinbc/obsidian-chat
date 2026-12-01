@@ -117,7 +117,7 @@ pub enum JournalEvent {
         alt_jid: Option<String>,
         chat_name: String,
         is_group: bool,
-        msg: LiveMessageData,
+        msg: Box<LiveMessageData>,
     },
     MessageEdited {
         account_id: u64,
@@ -298,7 +298,7 @@ pub enum LiveEvent {
         alt_jid: Option<String>,
         chat_name: String,
         is_group: bool,
-        msg: LiveMessageData,
+        msg: Box<LiveMessageData>,
     },
     MessageEdited {
         account_id: u64,
@@ -425,6 +425,8 @@ pub enum LiveCommand {
         mimetype: String,
         caption: Option<String>,
         is_image: bool,
+        gif_playback: bool,
+        thumb_bytes: Option<Vec<u8>>,
     },
     SendVoiceNote {
         account_id: u64,
@@ -850,6 +852,8 @@ impl LiveManager {
                                 mimetype,
                                 caption,
                                 is_image,
+                                gif_playback,
+                                thumb_bytes: custom_thumb,
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
@@ -859,13 +863,18 @@ impl LiveManager {
                                         let parsed: Result<Jid, _> = jid.parse();
                                         match parsed {
                                             Ok(target) => {
-                                                let media_type = if is_image {
+                                                let is_gif_video = gif_playback && mimetype == "video/mp4";
+                                                let media_type = if is_gif_video {
+                                                    MediaType::Video
+                                                } else if is_image {
                                                     MediaType::Image
                                                 } else {
                                                     MediaType::Document
                                                 };
                                                 let (img_dims, thumb_bytes) = if is_image {
                                                     build_image_thumbnail(&bytes)
+                                                } else if let Some(tb) = custom_thumb.as_deref() {
+                                                    build_image_thumbnail(tb)
                                                 } else {
                                                     (None, None)
                                                 };
@@ -876,7 +885,31 @@ impl LiveManager {
                                                 {
                                                     Ok(up) => {
                                                         let mut wa_msg = wa::Message::default();
-                                                        if is_image {
+                                                        if is_gif_video {
+                                                            let mut vm = wa::message::VideoMessage::default();
+                                                            vm.url = Some(up.url);
+                                                            vm.direct_path = Some(up.direct_path);
+                                                            vm.media_key = Some(up.media_key.to_vec());
+                                                            vm.file_sha256 = Some(up.file_sha256.to_vec());
+                                                            vm.file_enc_sha256 =
+                                                                Some(up.file_enc_sha256.to_vec());
+                                                            vm.file_length = Some(up.file_length.max(file_len));
+                                                            vm.media_key_timestamp =
+                                                                Some(up.media_key_timestamp);
+                                                            vm.mimetype = Some(mimetype);
+                                                            vm.gif_playback = Some(true);
+                                                            if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
+                                                                vm.caption = Some(cap);
+                                                            }
+                                                            if let Some((w, h)) = img_dims {
+                                                                vm.width = Some(w);
+                                                                vm.height = Some(h);
+                                                            }
+                                                            if let Some(t) = thumb_bytes {
+                                                                vm.jpeg_thumbnail = Some(t);
+                                                            }
+                                                            wa_msg.video_message = MessageField::some(vm);
+                                                        } else if is_image {
                                                             let mut im = wa::message::ImageMessage::default();
                                                             im.url = Some(up.url);
                                                             im.direct_path = Some(up.direct_path);
@@ -1441,8 +1474,10 @@ impl LiveManager {
                                             }
                                         } else {
                                             let _ = client.presence().subscribe(parsed.clone()).await;
-                                            if let Ok(map) =
-                                                client.contacts().get_user_info(&[parsed.clone()]).await
+                                            if let Ok(map) = client
+                                                .contacts()
+                                                .get_user_info(std::slice::from_ref(&parsed))
+                                                .await
                                             {
                                                 if let Some(info) = map.values().next() {
                                                     let verified = info
@@ -1777,15 +1812,17 @@ impl LiveManager {
                                             let is_group = chat_s.ends_with("@g.us");
                                             let is_from_me = own_users
                                                 .iter()
-                                                .any(|u| !u.is_empty() && u == &sender_non_ad.user);
-                                            let mut info = MessageInfo::default();
-                                            info.id = msg_id.into();
-                                            info.timestamp = from_secs_or_now(msg_ts);
-                                            info.source = MessageSource {
-                                                chat: chat_non_ad,
-                                                sender: sender_non_ad,
-                                                is_from_me,
-                                                is_group,
+                                                .any(|u| !u.is_empty() && u == sender_non_ad.user);
+                                            let info = MessageInfo {
+                                                id: msg_id.into(),
+                                                timestamp: from_secs_or_now(msg_ts),
+                                                source: MessageSource {
+                                                    chat: chat_non_ad,
+                                                    sender: sender_non_ad,
+                                                    is_from_me,
+                                                    is_group,
+                                                    ..Default::default()
+                                                },
                                                 ..Default::default()
                                             };
                                             let info_arc = Arc::new(info);
@@ -2319,7 +2356,7 @@ impl EventHandler for BridgeEventHandler {
                         || !pushnames_vec.is_empty()
                         || !lid_pn_mappings.is_empty()
                     {
-                        synced_chats.sort_by(|a, b| b.last_timestamp_secs.cmp(&a.last_timestamp_secs));
+                        synced_chats.sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
                         emit(
                             &self.evt_tx,
                             &self.waker,
@@ -2582,7 +2619,7 @@ impl EventHandler for BridgeEventHandler {
                         alt_jid: alt_jid.clone(),
                         chat_name: chat_name.clone(),
                         is_group,
-                        msg: live_msg.clone(),
+                        msg: Box::new(live_msg.clone()),
                     });
                     emit(
                         &self.evt_tx,
@@ -2593,7 +2630,7 @@ impl EventHandler for BridgeEventHandler {
                             alt_jid,
                             chat_name,
                             is_group,
-                            msg: live_msg,
+                            msg: Box::new(live_msg),
                         },
                     );
                 }
@@ -3057,10 +3094,12 @@ fn describe_wa_message(msg: &wa::Message) -> Option<String> {
 /// Read-only query of `whatsapp-rust`'s SQLite session store to retrieve our own PN/LID
 /// user identifiers and recent decrypted `(chat, sender, msg_id, message_ts)` rows so
 /// Obsidian Chat can automatically recover any missed messages via WhatsApp PDO.
+type RecentMsgSecretRow = (String, String, String, i64);
+
 fn query_recent_msg_secrets(
     db_path: &Path,
     min_ts: i64,
-) -> (Vec<String>, Vec<(String, String, String, i64)>) {
+) -> (Vec<String>, Vec<RecentMsgSecretRow>) {
     use std::ffi::{CStr, CString};
     use std::ptr;
 
@@ -3329,6 +3368,7 @@ fn save_thumbnail(account_id: u64, wa_id: &str, bytes: &[u8]) -> Option<String> 
     Some(path.to_string_lossy().into_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_spec(
     kind: MediaKind,
     direct_path: Option<&String>,

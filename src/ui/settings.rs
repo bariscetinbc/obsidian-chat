@@ -619,6 +619,60 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.settings.show_chat_doodle,
             &mut app.dirty,
         );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Custom chat wallpaper").size(13.0).color(palette.text));
+            if ui.small_button("Choose Image…").clicked() {
+                app.start_pick_wallpaper(None);
+            }
+            if app.settings.custom_wallpaper_path.is_some()
+                && ui.small_button("Clear").clicked()
+            {
+                app.clear_wallpaper(None);
+            }
+        });
+        if app.settings.custom_wallpaper_path.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Wallpaper dimming").size(12.5).color(palette.secondary));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.settings.wallpaper_dim, 0.30..=0.92)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+                ui.label(
+                    RichText::new(format!("{}%", (app.settings.wallpaper_dim * 100.0).round() as u32))
+                        .size(12.0)
+                        .color(palette.secondary),
+                );
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Message text size").size(13.0).color(palette.text));
+            for (lbl, sz) in [("Small", 12.0f32), ("Normal", 13.5), ("Large", 15.5)] {
+                let sel = (app.settings.font_size_px - sz).abs() < 0.25;
+                if ui.selectable_label(sel, lbl).clicked() {
+                    app.settings.font_size_px = sz;
+                    app.dirty = true;
+                }
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut app.settings.font_size_px, 11.5..=17.5)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
+            ui.label(
+                RichText::new(format!("{:.1} px", app.settings.font_size_px))
+                    .size(12.0)
+                    .color(palette.secondary),
+            );
+        });
         toggle_row(
             ui,
             palette,
@@ -876,6 +930,24 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.settings.close_to_tray,
             &mut app.dirty,
         );
+        #[cfg(not(target_os = "android"))]
+        {
+            let prev = app.settings.start_on_login;
+            toggle_row(
+                ui,
+                palette,
+                "Launch Obsidian Chat on login",
+                "Automatically start Obsidian Chat in the background when you sign in to your computer.",
+                &mut app.settings.start_on_login,
+                &mut app.dirty,
+            );
+            if app.settings.start_on_login != prev {
+                if let Err(err) = crate::desktop_services::set_start_on_login(app.settings.start_on_login) {
+                    app.settings.start_on_login = prev;
+                    app.push_toast("Startup Setting Failed", err, "System");
+                }
+            }
+        }
     });
 }
 

@@ -827,7 +827,7 @@ pub fn click_ripple(ctx: &egui::Context, id: egui::Id, clicked: bool) -> Option<
     let started: f64 = ctx.data(|d| d.get_temp(key))?;
     let elapsed = (now - started) as f32;
     const DUR: f32 = 0.24;
-    if elapsed >= 0.0 && elapsed < DUR {
+    if (0.0..DUR).contains(&elapsed) {
         ctx.request_repaint();
         Some((elapsed / DUR).clamp(0.0, 1.0))
     } else {
