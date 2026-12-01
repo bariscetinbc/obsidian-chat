@@ -10,6 +10,14 @@ use crate::theme::{
     toggle_switch,
 };
 
+fn responsive_modal_size(ctx: &egui::Context, max_w: f32, max_h: f32) -> egui::Vec2 {
+    let r = ctx.content_rect();
+    vec2(
+        (r.width() - 24.0).clamp(260.0, max_w),
+        (r.height() - 64.0).clamp(240.0, max_h),
+    )
+}
+
 pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_link_device_modal(app, ctx, palette);
     show_phone_dialog(app, ctx, palette);
@@ -52,7 +60,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(430.0, 440.0))
+        .fixed_size(responsive_modal_size(ctx, 430.0, 440.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -406,7 +414,7 @@ fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(400.0, 240.0))
+        .fixed_size(responsive_modal_size(ctx, 400.0, 240.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -435,7 +443,7 @@ fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                     ui.label(RichText::new("Phone number").size(11.5).color(palette.dim));
                     ui.add(
                         TextEdit::singleline(&mut app.phone_dialog.phone_number)
-                            .desired_width(275.0)
+                            .desired_width((ui.available_width() - 6.0).clamp(110.0, 275.0))
                             .hint_text("555 019 8822"),
                     );
                 });
@@ -515,7 +523,7 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(modal_size)
+        .fixed_size(responsive_modal_size(ctx, modal_size.x, modal_size.y))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -1015,7 +1023,7 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(480.0, 470.0))
+        .fixed_size(responsive_modal_size(ctx, 480.0, 470.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -1160,7 +1168,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(520.0, 400.0))
+        .fixed_size(responsive_modal_size(ctx, 520.0, 400.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -3062,7 +3070,7 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(380.0, 420.0))
+        .fixed_size(responsive_modal_size(ctx, 380.0, 420.0))
         .frame(
             Frame::new()
                 .fill(palette.panel)
@@ -3225,7 +3233,7 @@ fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(520.0, 480.0))
+        .fixed_size(responsive_modal_size(ctx, 520.0, 480.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -3396,7 +3404,7 @@ fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette:
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(500.0, 460.0))
+        .fixed_size(responsive_modal_size(ctx, 500.0, 460.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)
@@ -3556,7 +3564,7 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(380.0, 420.0))
+        .fixed_size(responsive_modal_size(ctx, 380.0, 420.0))
         .frame(
             Frame::new()
                 .fill(palette.overlay)

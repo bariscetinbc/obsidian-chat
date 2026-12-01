@@ -35,6 +35,7 @@ fn main() -> eframe::Result {
     }
 
     let screenshot_path = parse_screenshot_arg();
+    let mobile_preview = std::env::args().any(|a| a == "--mobile");
 
     // On Linux, when X11 / XWayland (`DISPLAY`) is available, run via X11 + GDK_BACKEND=x11:
     // 1. Enables native embedded in-window child WebViews (`wry::build_as_child`) for Teams,
@@ -59,8 +60,16 @@ fn main() -> eframe::Result {
         .with_title("Obsidian Chat")
         .with_app_id(obsidian_chat::desktop_services::LINUX_APP_ID)
         .with_icon(obsidian_chat::theme::window_icon_data())
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([760.0, 520.0]);
+        .with_inner_size(if mobile_preview {
+            [412.0, 860.0]
+        } else {
+            [1180.0, 760.0]
+        })
+        .with_min_inner_size(if mobile_preview {
+            [360.0, 640.0]
+        } else {
+            [760.0, 520.0]
+        });
 
     if screenshot_path.is_some() {
         viewport = viewport.with_active(false);

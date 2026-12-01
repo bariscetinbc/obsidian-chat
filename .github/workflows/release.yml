@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.5.0)"
+        description: "Release tag (e.g. v1.5.1)"
         required: true
-        default: "v1.5.0"
+        default: "v1.5.1"
 
 permissions:
   contents: write
@@ -380,6 +380,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-linux, build-windows, build-macos, build-android]
+    if: always() && (needs.build-linux.result == 'success' || needs.build-android.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -11,6 +11,12 @@ use crate::theme::{
 };
 
 pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    if is_mobile {
+        show_mobile(app, ui, palette);
+        return;
+    }
+
     // Left Settings Navigation Sidebar (ZapZap SettingsSidebar in Obsidian Dark)
     egui::Panel::left("settings-nav-sidebar")
         .resizable(false)
@@ -229,6 +235,137 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         SettingsSection::DiagnosticsAbout => page_diagnostics_about(app, ui, palette),
                     }
                 });
+        });
+}
+
+fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    Frame::new()
+        .fill(palette.window)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            if !app.mobile_settings_in_detail {
+                ui.label(
+                    RichText::new("Settings")
+                        .size(21.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new("Accounts, appearance, notifications & privacy")
+                        .size(12.0)
+                        .color(palette.secondary),
+                );
+                ui.add_space(12.0);
+
+                ScrollArea::vertical()
+                    .id_salt("mobile-settings-menu")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for section in SettingsSection::all() {
+                            if cfg!(target_os = "android")
+                                && *section == SettingsSection::SystemTray
+                            {
+                                continue;
+                            }
+                            let card = Frame::new()
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.outline_strong))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (ic_r, _) =
+                                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                                        ui.painter().circle_filled(
+                                            ic_r.center(),
+                                            16.0,
+                                            palette.accent_dim,
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            ic_r.shrink(8.0),
+                                            section_icon(*section),
+                                            palette.accent,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.label(
+                                                RichText::new(section.title())
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(section.subtitle())
+                                                    .size(11.5)
+                                                    .color(palette.secondary),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (ar, _) = ui.allocate_exact_size(
+                                                    vec2(16.0, 16.0),
+                                                    Sense::hover(),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    ar,
+                                                    Icon::ArrowRight,
+                                                    palette.dim,
+                                                );
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if card.clicked() {
+                                app.set_settings_section(*section);
+                                app.mobile_settings_in_detail = true;
+                            }
+                        }
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, palette, Icon::ArrowLeft, 30.0, false, "All Settings")
+                        .clicked()
+                    {
+                        app.mobile_settings_in_detail = false;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(app.settings_section.title())
+                            .size(18.5)
+                            .strong()
+                            .color(palette.text),
+                    );
+                });
+                ui.add_space(10.0);
+
+                let section = app.settings_section;
+                ScrollArea::vertical()
+                    .id_salt(("mobile-settings-page", section as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        match section {
+                            SettingsSection::Accounts => page_accounts(app, ui, palette),
+                            SettingsSection::Appearance => page_appearance(app, ui, palette),
+                            SettingsSection::Notifications => page_notifications(app, ui, palette),
+                            SettingsSection::SystemTray => page_system_tray(app, ui, palette),
+                            SettingsSection::PrivacyDownloads => {
+                                page_privacy_downloads(app, ui, palette);
+                            }
+                            SettingsSection::DiagnosticsAbout => {
+                                page_diagnostics_about(app, ui, palette);
+                            }
+                        }
+                    });
+            }
         });
 }
 

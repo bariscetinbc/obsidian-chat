@@ -90,12 +90,36 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         .as_deref()
         .and_then(|p| app.avatar_texture(ui.ctx(), p));
 
-    // Smoothly animated right-side Contact / Group Info drawer (slides open/closed!)
-    let info_open_t = ui.ctx().animate_bool_with_time(
-        egui::Id::unique("contact-info-drawer-w"),
-        app.contact_info_open,
-        0.20,
-    );
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+
+    // On mobile, Contact Info takes the full screen instead of squeezing the chat pane.
+    if is_mobile && app.contact_info_open {
+        let drawer_chat = app
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .cloned();
+        if let Some(chat_snap) = &drawer_chat {
+            egui::CentralPanel::no_frame()
+                .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
+                .show(ui, |ui| {
+                    show_contact_info_panel(app, ui, palette, chat_snap, header_avatar_tex.as_ref());
+                });
+        } else {
+            app.contact_info_open = false;
+        }
+        return;
+    }
+
+    // Smoothly animated right-side Contact / Group Info drawer (desktop only; slides open/closed!)
+    let info_open_t = if is_mobile {
+        0.0
+    } else {
+        ui.ctx().animate_bool_with_time(
+            egui::Id::unique("contact-info-drawer-w"),
+            app.contact_info_open,
+            0.20,
+        )
+    };
     if info_open_t > 0.02 {
         let drawer_w = (info_open_t * 288.0).max(16.0);
         let drawer_chat = if drawer_w >= 160.0 {
@@ -140,27 +164,22 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             );
 
             ui.horizontal(|ui| {
-                let is_mobile =
-                    cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
                 if is_mobile {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("< Chats")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(palette.accent),
-                            )
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, palette.outline_strong))
-                            .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::ArrowLeft,
+                        32.0,
+                        false,
+                        "Back to Inbox",
+                    )
+                    .clicked()
                     {
                         app.mobile_show_conversation = false;
+                        app.contact_info_open = false;
                         app.chat_anim_start = app.last_time_sec;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                 } else if !app.settings.show_chat_sidebar {
                     if icon_button(
                         ui,
@@ -199,14 +218,20 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
                 ui.add_space(6.0);
 
+                let right_cluster_w = if is_mobile { 74.0 } else { 180.0 };
+                let header_name_max_w = (ui.available_width() - right_cluster_w).max(80.0);
                 let name_resp = ui
                     .vertical(|ui| {
+                        ui.set_max_width(header_name_max_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new(&chat_meta.name)
-                                .size(14.5)
-                                .strong()
-                                .color(palette.text),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&chat_meta.name)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(palette.text),
+                            )
+                            .truncate(),
                         );
                         let status_line = chat_meta
                             .typing_text
@@ -221,7 +246,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else {
                             palette.secondary
                         };
-                        ui.label(RichText::new(status_line).size(11.0).color(sub_col));
+                        ui.add(
+                            egui::Label::new(RichText::new(status_line).size(11.0).color(sub_col))
+                                .truncate(),
+                        );
                     })
                     .response
                     .interact(Sense::click());
@@ -322,32 +350,34 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         }
                     });
 
-                    if icon_button(
-                        ui,
-                        palette,
-                        Icon::Info,
-                        28.0,
-                        app.contact_info_open,
-                        "Contact info",
-                    )
-                    .clicked()
-                    {
-                        app.contact_info_open = !app.contact_info_open;
-                        if app.contact_info_open {
-                            app.fetch_active_contact_details();
+                    if !is_mobile {
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Info,
+                            28.0,
+                            app.contact_info_open,
+                            "Contact info",
+                        )
+                        .clicked()
+                        {
+                            app.contact_info_open = !app.contact_info_open;
+                            if app.contact_info_open {
+                                app.fetch_active_contact_details();
+                            }
                         }
-                    }
 
-                    if icon_button(ui, palette, Icon::PhoneCall, 28.0, false, "Start voice call")
-                        .clicked()
-                    {
-                        app.push_toast("Voice Call", format!("Calling {}…", chat_meta.name), "Calls");
-                    }
+                        if icon_button(ui, palette, Icon::PhoneCall, 28.0, false, "Start voice call")
+                            .clicked()
+                        {
+                            app.push_toast("Voice Call", format!("Calling {}…", chat_meta.name), "Calls");
+                        }
 
-                    if icon_button(ui, palette, Icon::VideoCall, 28.0, false, "Start video call")
-                        .clicked()
-                    {
-                        app.push_toast("Video Call", format!("Starting video with {}…", chat_meta.name), "Calls");
+                        if icon_button(ui, palette, Icon::VideoCall, 28.0, false, "Start video call")
+                            .clicked()
+                        {
+                            app.push_toast("Video Call", format!("Starting video with {}…", chat_meta.name), "Calls");
+                        }
                     }
 
                     if icon_button(
@@ -686,11 +716,42 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
                                 }
                             }
-                            ui.label(
-                                RichText::new("Tip: drag & drop files here or press Ctrl+V for images")
-                                    .size(11.0)
-                                    .color(palette.dim),
-                            );
+                            if is_mobile {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Quick Replies (/)").size(12.0).color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.quick_replies_open = !app.quick_replies_open;
+                                    app.attach_menu_open = false;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Format (Aa)").size(12.0).color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.format_bar_open = !app.format_bar_open;
+                                    app.attach_menu_open = false;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Tip: drag & drop files here or press Ctrl+V for images")
+                                        .size(11.0)
+                                        .color(palette.dim),
+                                );
+                            }
                             if icon_button(ui, palette, Icon::Close, 20.0, false, "Close").clicked() {
                                 app.attach_menu_open = false;
                             }
@@ -1793,49 +1854,51 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 }
                             }
 
-                            if icon_button(
-                                ui,
-                                palette,
-                                Icon::Compose,
-                                28.0,
-                                app.quick_replies_open,
-                                "Quick-reply snippets (or type /)",
-                            )
-                            .clicked()
-                            {
-                                app.quick_replies_open = !app.quick_replies_open;
-                                app.emoji_picker_open = false;
-                                app.gif_picker_open = false;
-                                app.attach_menu_open = false;
-                                app.format_bar_open = false;
-                            }
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Aa").size(11.2).strong().color(
-                                            if app.format_bar_open {
-                                                palette.on_accent
-                                            } else {
-                                                palette.secondary
-                                            },
-                                        ),
-                                    )
-                                    .fill(if app.format_bar_open {
-                                        palette.accent
-                                    } else {
-                                        palette.panel
-                                    })
-                                    .corner_radius(CornerRadius::same(7)),
+                            if !is_mobile {
+                                if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Compose,
+                                    28.0,
+                                    app.quick_replies_open,
+                                    "Quick-reply snippets (or type /)",
                                 )
-                                .on_hover_text("Formatting toolbar (*bold*, _italic_, ~strike~, `code`)")
                                 .clicked()
-                            {
-                                app.format_bar_open = !app.format_bar_open;
-                                app.emoji_picker_open = false;
-                                app.gif_picker_open = false;
-                                app.attach_menu_open = false;
-                                app.quick_replies_open = false;
+                                {
+                                    app.quick_replies_open = !app.quick_replies_open;
+                                    app.emoji_picker_open = false;
+                                    app.gif_picker_open = false;
+                                    app.attach_menu_open = false;
+                                    app.format_bar_open = false;
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Aa").size(11.2).strong().color(
+                                                if app.format_bar_open {
+                                                    palette.on_accent
+                                                } else {
+                                                    palette.secondary
+                                                },
+                                            ),
+                                        )
+                                        .fill(if app.format_bar_open {
+                                            palette.accent
+                                        } else {
+                                            palette.panel
+                                        })
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_text("Formatting toolbar (*bold*, _italic_, ~strike~, `code`)")
+                                    .clicked()
+                                {
+                                    app.format_bar_open = !app.format_bar_open;
+                                    app.emoji_picker_open = false;
+                                    app.gif_picker_open = false;
+                                    app.attach_menu_open = false;
+                                    app.quick_replies_open = false;
+                                }
                             }
 
                             let input_w = (ui.available_width()
@@ -1907,15 +1970,16 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         app.emoji_picker_open = false;
                                         app.quick_replies_open = false;
                                     }
-                                } else if icon_button(
-                                    ui,
-                                    palette,
-                                    Icon::Mic,
-                                    28.0,
-                                    false,
-                                    "Record voice message",
-                                )
-                                .clicked()
+                                } else if !cfg!(target_os = "android")
+                                    && icon_button(
+                                        ui,
+                                        palette,
+                                        Icon::Mic,
+                                        28.0,
+                                        false,
+                                        "Record voice message",
+                                    )
+                                    .clicked()
                                 {
                                     start_voice_rec = true;
                                 }
@@ -2131,7 +2195,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ui.add_space(slide_offset);
                             }
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            let max_bubble_w = (ui.available_width() * 0.62).clamp(240.0, 520.0);
+                            let max_bubble_w = if is_mobile {
+                                (ui.available_width() * 0.82).clamp(200.0, 380.0)
+                            } else {
+                                (ui.available_width() * 0.62).clamp(240.0, 520.0)
+                            };
                             let mut prev_outgoing: Option<bool> = None;
 
                             if let Some(messages) = app
@@ -4170,19 +4238,30 @@ fn show_contact_info_panel(
     Frame::new()
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
+            let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
             ui.horizontal(|ui| {
+                if is_mobile {
+                    if icon_button(ui, palette, Icon::ArrowLeft, 28.0, false, "Back to chat")
+                        .clicked()
+                    {
+                        close_panel = true;
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     RichText::new(if chat.is_group {
                         "Group Info"
                     } else {
                         "Contact Info"
                     })
-                    .size(15.0)
+                    .size(if is_mobile { 17.5 } else { 15.0 })
                     .strong()
                     .color(palette.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, palette, Icon::Close, 26.0, false, "Close info").clicked() {
+                    if !is_mobile
+                        && icon_button(ui, palette, Icon::Close, 26.0, false, "Close info").clicked()
+                    {
                         close_panel = true;
                     }
                     if icon_button(ui, palette, Icon::Refresh, 26.0, false, "Refresh contact info")

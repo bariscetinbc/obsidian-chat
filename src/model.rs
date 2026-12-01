@@ -16,6 +16,15 @@ pub enum MainView {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MobileTab {
+    #[default]
+    Inbox,
+    Starred,
+    Networks,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatFilter {
     #[default]
     All,

@@ -2,6 +2,7 @@ pub mod chats;
 pub mod conversation;
 pub mod grid;
 pub mod login;
+pub mod mobile;
 pub mod modals;
 pub mod rail;
 pub mod settings;
@@ -12,7 +13,7 @@ use std::sync::atomic::Ordering;
 use egui::{Frame, Margin, RichText, Stroke, ViewportCommand};
 
 use crate::app::ObsidianApp;
-use crate::model::MainView;
+use crate::model::{MainView, MobileTab};
 use crate::theme::ThemeMode;
 
 impl eframe::App for ObsidianApp {
@@ -136,8 +137,10 @@ impl eframe::App for ObsidianApp {
                 .show(ui, |_ui| {});
         }
 
-        // Optional Top Menu Bar (ZapZap View -> Show Menu Bar)
-        if self.settings.show_menu_bar {
+        let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
+
+        // Optional Top Menu Bar (desktop only; hidden on mobile/Android for clean Beeper-style chrome)
+        if !is_mobile && self.settings.show_menu_bar {
             egui::Panel::top("top-menu-bar")
                 .resizable(false)
                 .show_separator_line(false)
@@ -245,32 +248,61 @@ impl eframe::App for ObsidianApp {
                 });
         }
 
-        // Far-left multi-account & quick-action rail
-        if self.settings.show_account_rail {
+        // Far-left multi-account & quick-action rail (desktop only; mobile uses bottom nav + top pills)
+        if !is_mobile && self.settings.show_account_rail {
             rail::show(self, ui, &palette);
         }
 
         // Main Workspace Area with smooth cubic-out menu & view transition animations
         let view_ease = self.anim_progress(&ctx, self.view_anim_start, 0.18);
-        let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
-        match self.view {
-            MainView::Chats => {
-                let is_webapp = self
-                    .active_account()
-                    .is_some_and(|a| a.provider.is_web_app());
-                if is_webapp {
-                    teams::show(self, ui, &palette);
-                } else if is_mobile {
-                    let has_chats = self
-                        .active_account()
-                        .is_some_and(|a| !a.chats.is_empty())
-                        && !matches!(
-                            self.link_status(self.active_account_id),
-                            crate::live::LiveLinkStatus::LoggedOut
-                        );
-                    if has_chats && !self.mobile_show_conversation {
-                        chats::show_mobile_full(self, ui, &palette);
+        if is_mobile {
+            let in_chat = self.mobile_tab == MobileTab::Inbox && self.mobile_show_conversation;
+            if !in_chat {
+                mobile::show_bottom_nav(self, ui, &palette);
+            }
+            match self.mobile_tab {
+                MobileTab::Inbox => {
+                    if self.mobile_show_conversation {
+                        let is_webapp = self
+                            .active_account()
+                            .is_some_and(|a| a.provider.is_web_app());
+                        if is_webapp {
+                            teams::show(self, ui, &palette);
+                        } else {
+                            egui::CentralPanel::no_frame()
+                                .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
+                                .show(ui, |ui| {
+                                    ui.multiply_opacity(0.30 + 0.70 * view_ease);
+                                    conversation::show(self, ui, &palette);
+                                });
+                        }
                     } else {
+                        mobile::show_inbox(self, ui, &palette);
+                    }
+                }
+                MobileTab::Starred => mobile::show_starred(self, ui, &palette),
+                MobileTab::Networks => mobile::show_networks(self, ui, &palette),
+                MobileTab::Settings => {
+                    egui::CentralPanel::no_frame()
+                        .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            ui.multiply_opacity(0.25 + 0.75 * view_ease);
+                            settings::show(self, ui, &palette);
+                        });
+                }
+            }
+        } else {
+            match self.view {
+                MainView::Chats => {
+                    let is_webapp = self
+                        .active_account()
+                        .is_some_and(|a| a.provider.is_web_app());
+                    if is_webapp {
+                        teams::show(self, ui, &palette);
+                    } else {
+                        if self.settings.show_chat_sidebar {
+                            chats::show(self, ui, &palette);
+                        }
                         egui::CentralPanel::no_frame()
                             .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
                             .show(ui, |ui| {
@@ -278,76 +310,66 @@ impl eframe::App for ObsidianApp {
                                 conversation::show(self, ui, &palette);
                             });
                     }
-                } else {
-                    if self.settings.show_chat_sidebar {
-                        chats::show(self, ui, &palette);
-                    }
+                }
+                MainView::Calls => {
                     egui::CentralPanel::no_frame()
-                        .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
+                        .frame(Frame::new().fill(palette.window).inner_margin(Margin::symmetric(28, 22)))
                         .show(ui, |ui| {
-                            ui.multiply_opacity(0.30 + 0.70 * view_ease);
-                            conversation::show(self, ui, &palette);
+                            ui.multiply_opacity(0.25 + 0.75 * view_ease);
+                            ui.add_space((1.0 - view_ease) * 12.0);
+                            ui.label(
+                                RichText::new("Calls")
+                                    .size(21.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.label(
+                                RichText::new("Voice and video call history for the active linked account.")
+                                    .size(12.5)
+                                    .color(palette.secondary),
+                            );
+                            ui.add_space(32.0);
+                            Frame::new()
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.outline_strong))
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(Margin::same(22))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("No recent calls yet")
+                                                .size(14.5)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Incoming and missed calls from your linked WhatsApp device will appear here.",
+                                            )
+                                            .size(12.0)
+                                            .color(palette.secondary),
+                                        );
+                                    });
+                                });
                         });
                 }
-            }
-            MainView::Calls => {
-                egui::CentralPanel::no_frame()
-                    .frame(Frame::new().fill(palette.window).inner_margin(Margin::symmetric(28, 22)))
-                    .show(ui, |ui| {
-                        ui.multiply_opacity(0.25 + 0.75 * view_ease);
-                        ui.add_space((1.0 - view_ease) * 12.0);
-                        ui.label(
-                            RichText::new("Calls")
-                                .size(21.0)
-                                .strong()
-                                .color(palette.text),
-                        );
-                        ui.label(
-                            RichText::new("Voice and video call history for the active linked account.")
-                                .size(12.5)
-                                .color(palette.secondary),
-                        );
-                        ui.add_space(32.0);
-                        Frame::new()
-                            .fill(palette.panel)
-                            .stroke(Stroke::new(1.0, palette.outline_strong))
-                            .corner_radius(egui::CornerRadius::same(12))
-                            .inner_margin(Margin::same(22))
-                            .show(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new("No recent calls yet")
-                                            .size(14.5)
-                                            .strong()
-                                            .color(palette.text),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Incoming and missed calls from your linked WhatsApp device will appear here.",
-                                        )
-                                        .size(12.0)
-                                        .color(palette.secondary),
-                                    );
-                                });
-                            });
-                    });
-            }
-            MainView::AccountsGrid => {
-                egui::CentralPanel::no_frame()
-                    .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
-                    .show(ui, |ui| {
-                        ui.multiply_opacity(0.25 + 0.75 * view_ease);
-                        ui.add_space((1.0 - view_ease) * 12.0);
-                        grid::show(self, ui, &palette);
-                    });
-            }
-            MainView::Settings => {
-                egui::CentralPanel::no_frame()
-                    .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
-                    .show(ui, |ui| {
-                        ui.multiply_opacity(0.25 + 0.75 * view_ease);
-                        settings::show(self, ui, &palette);
-                    });
+                MainView::AccountsGrid => {
+                    egui::CentralPanel::no_frame()
+                        .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            ui.multiply_opacity(0.25 + 0.75 * view_ease);
+                            ui.add_space((1.0 - view_ease) * 12.0);
+                            grid::show(self, ui, &palette);
+                        });
+                }
+                MainView::Settings => {
+                    egui::CentralPanel::no_frame()
+                        .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            ui.multiply_opacity(0.25 + 0.75 * view_ease);
+                            settings::show(self, ui, &palette);
+                        });
+                }
             }
         }
 

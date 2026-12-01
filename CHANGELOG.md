@@ -2,6 +2,17 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.5.1
+
+### What's New
+- **Beeper-Style Mobile & Android Redesign (Local On-Device, Zero Matrix Server)**:
+  - **Bottom Tab Bar**: Thumb-friendly navigation across **Inbox**, **Starred**, **Networks**, and **Settings** with live combined unread badges.
+  - **Unified Multi-Account Inbox**: Browse conversations across all WhatsApp accounts in one feed with colored account badges, swipeable network filter pills (`All`, per-account pills, `+ Add`), search, folder chips, and a floating new-message button.
+  - **Mobile Conversation & Full-Screen Info**: Streamlined mobile chat header with back navigation, clean truncation, full-screen Contact/Group Info, and tidy `+` menu tools (`Quick Replies`, `Aa Formatting`).
+  - **Two-Level Mobile Settings & Screen-Fitted Modals**: Touch-friendly mobile Settings menu paired with responsive modals sized automatically for phone screens.
+
+---
+
 ## v1.5.0
 
 ### What's New

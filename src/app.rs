@@ -21,7 +21,7 @@ use crate::live::{
 use crate::model::{
     Account, AccountProvider, AppSettings, Chat, ChatFilter, DeliveryStatus, DocAttachment,
     DownloadItem, LogEntry, MainView, MediaDownloadSpec, MediaKind, Message, MessageReminder,
-    NotificationTone, PersistedState, QuotedReply, ScheduledMessage, SettingsSection,
+    MobileTab, NotificationTone, PersistedState, QuotedReply, ScheduledMessage, SettingsSection,
     ToastNotification, default_teams_url, initial_state, now_hhmm,
 };
 use crate::teams::{TeamsManager, TeamsStatus, normalize_teams_url};
@@ -259,6 +259,9 @@ pub struct ObsidianApp {
     pub pair_use_phone_mode: bool,
     pub pending_pair_phone: HashMap<u64, String>,
     pub mobile_show_conversation: bool,
+    pub mobile_tab: MobileTab,
+    pub mobile_inbox_account: Option<u64>,
+    pub mobile_settings_in_detail: bool,
     pub dragging_account_id: Option<u64>,
     pub dragging_account_start_y: f32,
 
@@ -577,6 +580,9 @@ impl ObsidianApp {
             pair_use_phone_mode: cfg!(target_os = "android"),
             pending_pair_phone: HashMap::new(),
             mobile_show_conversation: false,
+            mobile_tab: MobileTab::Inbox,
+            mobile_inbox_account: None,
+            mobile_settings_in_detail: false,
             dragging_account_id: None,
             dragging_account_start_y: 0.0,
 
@@ -5018,6 +5024,16 @@ impl ObsidianApp {
         self.emoji_picker_open = false;
         self.attach_menu_open = false;
         self.dirty = true;
+    }
+
+    pub fn open_mobile_chat(&mut self, account_id: u64, chat_id: u64) {
+        self.active_account_id = account_id;
+        self.view = MainView::Chats;
+        self.mobile_tab = MobileTab::Inbox;
+        self.contact_info_open = false;
+        self.select_chat(chat_id);
+        self.mobile_show_conversation = true;
+        self.chat_anim_start = self.last_time_sec;
     }
 
     pub fn send_draft(&mut self) {
