@@ -42,6 +42,48 @@ impl ThemeMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentPreset {
+    #[default]
+    Emerald,
+    OceanBlue,
+    Violet,
+    Amber,
+    Rose,
+}
+
+impl AccentPreset {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Emerald,
+            Self::OceanBlue,
+            Self::Violet,
+            Self::Amber,
+            Self::Rose,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Emerald => "Emerald",
+            Self::OceanBlue => "Ocean Blue",
+            Self::Violet => "Violet",
+            Self::Amber => "Amber",
+            Self::Rose => "Rose",
+        }
+    }
+
+    pub fn swatch(self) -> Color32 {
+        match self {
+            Self::Emerald => Color32::from_rgb(0x00, 0xa8, 0x84),
+            Self::OceanBlue => Color32::from_rgb(0x2b, 0x95, 0xf6),
+            Self::Violet => Color32::from_rgb(0x9b, 0x6b, 0xff),
+            Self::Amber => Color32::from_rgb(0xf5, 0xa6, 0x23),
+            Self::Rose => Color32::from_rgb(0xf4, 0x5d, 0x85),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BubbleStyle {
     #[default]
     Classic,
@@ -120,6 +162,50 @@ impl Palette {
         }
 
         p
+    }
+
+    pub fn with_accent(mut self, preset: AccentPreset) -> Self {
+        if preset == AccentPreset::Emerald {
+            return self;
+        }
+        let accent = preset.swatch();
+        self.accent = accent;
+        if self.dark {
+            self.accent_dim = Color32::from_rgb(
+                (accent.r() as f32 * 0.16) as u8,
+                (accent.g() as f32 * 0.16) as u8,
+                (accent.b() as f32 * 0.16) as u8,
+            );
+            self.bubble_out = Color32::from_rgb(
+                (accent.r() as f32 * 0.24) as u8,
+                (accent.g() as f32 * 0.24) as u8,
+                (accent.b() as f32 * 0.24) as u8,
+            );
+            self.bubble_out_border = Color32::from_rgb(
+                (accent.r() as f32 * 0.36) as u8,
+                (accent.g() as f32 * 0.36) as u8,
+                (accent.b() as f32 * 0.36) as u8,
+            );
+            self.on_accent = Color32::from_rgb(0x05, 0x09, 0x0d);
+        } else {
+            self.accent_dim = Color32::from_rgb(
+                255 - ((255 - accent.r()) as f32 * 0.18) as u8,
+                255 - ((255 - accent.g()) as f32 * 0.18) as u8,
+                255 - ((255 - accent.b()) as f32 * 0.18) as u8,
+            );
+            self.bubble_out = Color32::from_rgb(
+                255 - ((255 - accent.r()) as f32 * 0.22) as u8,
+                255 - ((255 - accent.g()) as f32 * 0.22) as u8,
+                255 - ((255 - accent.b()) as f32 * 0.22) as u8,
+            );
+            self.bubble_out_border = Color32::from_rgb(
+                255 - ((255 - accent.r()) as f32 * 0.32) as u8,
+                255 - ((255 - accent.g()) as f32 * 0.32) as u8,
+                255 - ((255 - accent.b()) as f32 * 0.32) as u8,
+            );
+            self.on_accent = Color32::WHITE;
+        }
+        self
     }
 
     pub fn obsidian() -> Self {

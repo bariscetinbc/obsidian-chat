@@ -303,12 +303,41 @@ enum EmbeddedBackend {
     },
 }
 
+/// Parses standard unread badge counts from web-app document titles such as
+/// `"(3) Microsoft Teams"`, `"[12] Slack"`, `"• (2) Discord"`, `"(99+) Messenger"`, or `"* Slack"`.
+pub fn parse_unread_from_title(title: &str) -> usize {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    // Check `(N)` / `(N+)` or `[N]` / `[N+]` patterns anywhere near the start
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(start) = trimmed.find(open) {
+            let after = &trimmed[start + 1..];
+            if let Some(end) = after.find(close) {
+                let inner = after[..end].trim().trim_end_matches('+');
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = inner.parse::<usize>() {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    // Slack / Discord / Telegram dot/asterisk unread markers like `"* Slack"` or `"• Discord"`
+    if trimmed.starts_with("* ") || trimmed.starts_with("• ") || trimmed.starts_with("● ") {
+        return 1;
+    }
+    0
+}
+
 #[cfg(not(target_os = "android"))]
 struct EmbeddedSlot {
     backend: EmbeddedBackend,
     last_bounds: Option<(i32, i32, u32, u32)>,
     visible: bool,
     current_url: String,
+    unread_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -541,6 +570,8 @@ fn try_spawn_linux_chromium(
 
     let ready = Arc::new(AtomicBool::new(false));
     let ready_rx = Arc::clone(&ready);
+    let unread_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unread_rx = Arc::clone(&unread_count);
     let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
     let _ = std::thread::Builder::new()
         .name("obsidian-chromium-rx".to_owned())
@@ -551,6 +582,8 @@ fn try_spawn_linux_chromium(
                     ready_rx.store(true, Ordering::Relaxed);
                 } else if let Some(u) = line.strip_prefix("URL ") {
                     let _ = url_tx.send(u.trim().to_owned());
+                } else if let Some(t) = line.strip_prefix("TITLE ") {
+                    unread_rx.store(parse_unread_from_title(t), Ordering::Relaxed);
                 }
             }
         });
@@ -565,6 +598,7 @@ fn try_spawn_linux_chromium(
         last_bounds: Some(bounds),
         visible: true,
         current_url: url.to_owned(),
+        unread_count,
     })
 }
 
@@ -687,6 +721,27 @@ impl TeamsManager {
         None
     }
 
+    pub fn unread_count(&self, account_id: u64) -> usize {
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = self.embedded.get(&account_id) {
+            return slot.unread_count.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = account_id;
+        0
+    }
+
+    pub fn total_unread(&self) -> usize {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.embedded
+                .values()
+                .map(|s| s.unread_count.load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        }
+        #[cfg(target_os = "android")]
+        0
+    }
+
     /// Synchronizes pure built-in in-window WebViews with the active egui canvas rect.
     /// On Linux with Qt6WebEngine installed, embeds full Chromium (native WebRTC for
     /// Microsoft Teams voice/video calls!). Falls back cleanly to built-in wry WebKitGTK.
@@ -799,6 +854,8 @@ impl TeamsManager {
 
             let mut web_ctx = wry::WebContext::new(Some(profile_dir));
             let nav_tx = self.pending_nav_tx.clone();
+            let wry_unread = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wry_unread_cb = std::sync::Arc::clone(&wry_unread);
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_bounds(wry_rect)
                 .with_visible(true)
@@ -806,6 +863,12 @@ impl TeamsManager {
                 .with_clipboard(true)
                 .with_background_color((6, 11, 14, 255))
                 .with_initialization_script(DARK_INIT_JS)
+                .with_document_title_changed_handler(move |title| {
+                    wry_unread_cb.store(
+                        parse_unread_from_title(&title),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                })
                 .with_new_window_req_handler(move |popup_url, _features| {
                     if popup_url.starts_with("http://") || popup_url.starts_with("https://") {
                         let _ = nav_tx.send((account_id, popup_url));
@@ -870,6 +933,7 @@ impl TeamsManager {
                             last_bounds: Some((x, y, w, h)),
                             visible: true,
                             current_url: url,
+                            unread_count: wry_unread,
                         },
                     );
                     self.active_visible_id = Some(account_id);
@@ -1019,5 +1083,20 @@ impl TeamsManager {
 impl Drop for TeamsManager {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_webapp_unread_titles() {
+        assert_eq!(parse_unread_from_title("(3) Microsoft Teams"), 3);
+        assert_eq!(parse_unread_from_title("[12] Slack"), 12);
+        assert_eq!(parse_unread_from_title("(99+) Messenger"), 99);
+        assert_eq!(parse_unread_from_title("• (2) Discord"), 2);
+        assert_eq!(parse_unread_from_title("* Slack"), 1);
+        assert_eq!(parse_unread_from_title("Microsoft Teams"), 0);
     }
 }

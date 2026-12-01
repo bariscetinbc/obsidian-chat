@@ -4,7 +4,7 @@ use chrono::Local;
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
-use crate::theme::{BubbleStyle, ThemeMode};
+use crate::theme::{AccentPreset, BubbleStyle, ThemeMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MainView {
@@ -105,13 +105,43 @@ impl FloatingPanelMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickReplySnippet {
+    pub shortcut: String,
+    pub text: String,
+}
+
+fn default_quick_replies() -> Vec<QuickReplySnippet> {
+    vec![
+        QuickReplySnippet {
+            shortcut: "brb".to_owned(),
+            text: "Be right back in a few minutes!".to_owned(),
+        },
+        QuickReplySnippet {
+            shortcut: "call".to_owned(),
+            text: "Can we jump on a quick call?".to_owned(),
+        },
+        QuickReplySnippet {
+            shortcut: "thanks".to_owned(),
+            text: "Thanks so much! 🙏".to_owned(),
+        },
+        QuickReplySnippet {
+            shortcut: "omw".to_owned(),
+            text: "On my way! 🚀".to_owned(),
+        },
+    ]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     // Appearance
     pub theme: ThemeMode,
+    pub accent: AccentPreset,
     pub darkness_depth: f32,
     pub bubble_style: BubbleStyle,
+    pub show_chat_doodle: bool,
+    pub compact_density: bool,
     pub show_account_rail: bool,
     pub show_chat_sidebar: bool,
     pub show_menu_bar: bool,
@@ -144,15 +174,24 @@ pub struct AppSettings {
     pub webview_proxy_url: String,
     pub app_lock_enabled: bool,
     pub app_lock_pin: String,
+    pub app_lock_timeout_mins: u32,
+    pub privacy_blur: bool,
     pub send_read_receipts: bool,
+
+    // Composer Quick Replies & Custom Chat Folders
+    pub quick_replies: Vec<QuickReplySnippet>,
+    pub custom_folders: Vec<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Obsidian,
+            accent: AccentPreset::Emerald,
             darkness_depth: 0.72,
             bubble_style: BubbleStyle::Classic,
+            show_chat_doodle: true,
+            compact_density: false,
             show_account_rail: true,
             show_chat_sidebar: true,
             show_menu_bar: false,
@@ -181,7 +220,12 @@ impl Default for AppSettings {
             webview_proxy_url: String::new(),
             app_lock_enabled: false,
             app_lock_pin: "1234".to_owned(),
+            app_lock_timeout_mins: 0,
+            privacy_blur: false,
             send_read_receipts: true,
+
+            quick_replies: default_quick_replies(),
+            custom_folders: Vec::new(),
         }
     }
 }
@@ -269,6 +313,29 @@ pub struct MediaDownloadSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedLocation {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedContact {
+    pub name: String,
+    #[serde(default)]
+    pub phone: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedPoll {
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub id: u64,
     #[serde(default)]
@@ -295,6 +362,12 @@ pub struct Message {
     pub media_path: Option<String>,
     #[serde(default)]
     pub media_spec: Option<MediaDownloadSpec>,
+    #[serde(default)]
+    pub location: Option<SharedLocation>,
+    #[serde(default)]
+    pub contact_card: Option<SharedContact>,
+    #[serde(default)]
+    pub poll: Option<SharedPoll>,
     #[serde(default)]
     pub delivered_by: Vec<String>,
     #[serde(default)]
@@ -343,8 +416,16 @@ pub struct Chat {
     pub is_group: bool,
     pub pinned: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub muted_until_secs: Option<i64>,
     pub archived: bool,
     pub favorite: bool,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub pinned_message_id: Option<u64>,
     pub unread_count: usize,
     pub typing_text: Option<String>,
     pub avatar_seed: u32,
@@ -571,6 +652,38 @@ pub fn app_data_dir() -> std::path::PathBuf {
     base.join("obsidian-chat")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationTone {
+    #[default]
+    Default,
+    Chime,
+    Ping,
+    Soft,
+    Silent,
+}
+
+impl NotificationTone {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Default,
+            Self::Chime,
+            Self::Ping,
+            Self::Soft,
+            Self::Silent,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Chime => "Chime",
+            Self::Ping => "Ping",
+            Self::Soft => "Soft",
+            Self::Silent => "Silent",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
     pub id: u64,
@@ -586,6 +699,8 @@ pub struct Account {
     pub color_rgb: [u8; 3],
     pub enabled: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub notify_sound: NotificationTone,
     #[serde(default)]
     pub live_synced: bool,
     #[serde(default)]
@@ -626,10 +741,13 @@ pub struct DownloadItem {
 
 #[derive(Clone, Debug)]
 pub struct ToastNotification {
+    pub id: u64,
     pub title: String,
     pub body: String,
     pub account_name: String,
     pub created_at: f64,
+    pub reply_target: Option<(u64, u64)>,
+    pub reply_draft: String,
 }
 
 #[derive(Clone, Debug)]
@@ -640,11 +758,37 @@ pub struct LogEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScheduledMessage {
+    pub id: u64,
+    pub account_id: u64,
+    pub chat_id: u64,
+    pub chat_name: String,
+    pub body: String,
+    pub send_at_secs: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MessageReminder {
+    pub id: u64,
+    pub account_id: u64,
+    pub chat_id: u64,
+    pub msg_id: u64,
+    pub chat_name: String,
+    pub sender: String,
+    pub preview: String,
+    pub remind_at_secs: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedState {
     pub settings: AppSettings,
     pub accounts: Vec<Account>,
     pub active_account_id: u64,
     pub downloads: Vec<DownloadItem>,
+    #[serde(default)]
+    pub scheduled_messages: Vec<ScheduledMessage>,
+    #[serde(default)]
+    pub reminders: Vec<MessageReminder>,
 }
 
 pub fn now_hhmm() -> String {
@@ -664,6 +808,7 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x22, 0xc5, 0x5e],
             enabled: true,
             muted: false,
+            notify_sound: NotificationTone::Default,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
@@ -681,6 +826,7 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x58, 0x45, 0xd8],
             enabled: true,
             muted: false,
+            notify_sound: NotificationTone::Default,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
@@ -698,6 +844,7 @@ pub fn initial_state() -> PersistedState {
             color_rgb: [0x62, 0x64, 0xa7],
             enabled: true,
             muted: false,
+            notify_sound: NotificationTone::Default,
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
@@ -711,5 +858,7 @@ pub fn initial_state() -> PersistedState {
         accounts,
         active_account_id: 1,
         downloads: Vec::new(),
+        scheduled_messages: Vec::new(),
+        reminders: Vec::new(),
     }
 }

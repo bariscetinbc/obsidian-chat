@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use chrono::TimeZone;
 
 use crate::desktop_services::{
-    AudioPlayer, TrayAction, TrayManager, UpdateCheckState, check_github_updates_async,
-    classify_file, format_window_title, pick_file_async, play_notification_sound,
+    AudioPlayer, DesktopNotificationHub, LinkPreview, NotificationReplyEvent, TrayAction,
+    TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async, classify_file,
+    fetch_link_preview_sync, format_window_title, pick_file_async, play_notification_tone,
     read_clipboard_image_png, send_os_notification,
 };
 use crate::live::{
@@ -18,8 +19,9 @@ use crate::live::{
 };
 use crate::model::{
     Account, AccountProvider, AppSettings, Chat, ChatFilter, DeliveryStatus, DocAttachment,
-    DownloadItem, LogEntry, MainView, MediaDownloadSpec, MediaKind, Message, PersistedState,
-    QuotedReply, SettingsSection, ToastNotification, default_teams_url, initial_state, now_hhmm,
+    DownloadItem, LogEntry, MainView, MediaDownloadSpec, MediaKind, Message, MessageReminder,
+    NotificationTone, PersistedState, QuotedReply, ScheduledMessage, SettingsSection,
+    ToastNotification, default_teams_url, initial_state, now_hhmm,
 };
 use crate::teams::{TeamsManager, TeamsStatus, normalize_teams_url};
 use crate::theme::Palette;
@@ -151,6 +153,8 @@ pub struct ObsidianApp {
     pub accounts: Vec<Account>,
     pub active_account_id: u64,
     pub downloads: Vec<DownloadItem>,
+    pub scheduled_messages: Vec<ScheduledMessage>,
+    pub reminders: Vec<MessageReminder>,
 
     pub view: MainView,
     pub settings_section: SettingsSection,
@@ -172,12 +176,37 @@ pub struct ObsidianApp {
     pub voice_progress: f32,
     pub voice_speed: f32,
     pub audio_player: AudioPlayer,
+    pub voice_recorder: VoiceRecorder,
+    pub recorded_voice_preview: Option<(PathBuf, u32, Vec<u8>)>,
+    pub quick_replies_open: bool,
+    pub new_snippet_shortcut: String,
+    pub new_snippet_text: String,
+    pub schedule_picker_open: bool,
+    pub schedule_custom_time: String,
+    pub starred_view_open: bool,
+    pub starred_query: String,
+    pub unified_inbox_open: bool,
+    pub active_custom_folder: Option<String>,
+    pub folder_creator_open: bool,
+    pub new_folder_input: String,
+    pub format_bar_open: bool,
+    pub multi_select_mode: bool,
+    pub selected_msg_ids: HashSet<u64>,
+    pub multi_forward_msgs: Vec<u64>,
+    pub backup_restore_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    pub link_previews: HashMap<String, Option<LinkPreview>>,
+    link_preview_inflight: HashSet<String>,
+    link_preview_tx: Option<std::sync::mpsc::Sender<(String, Option<LinkPreview>)>>,
+    link_preview_rx: Option<std::sync::mpsc::Receiver<(String, Option<LinkPreview>)>>,
     recent_self_reactions: Vec<(String, String, Instant)>,
 
     // Global Ctrl+K quick switcher & automatic GitHub update checker
     pub quick_switcher_open: bool,
     pub quick_switcher_query: String,
     pub quick_switcher_selected: usize,
+    pub quick_switcher_messages_only: bool,
+    pub scroll_to_msg_id: Option<u64>,
+    pub highlight_msg: Option<(u64, Instant)>,
     pub update_state: UpdateCheckState,
     pub update_rx: Option<std::sync::mpsc::Receiver<UpdateCheckState>>,
     pub update_notify_up_to_date: bool,
@@ -185,6 +214,7 @@ pub struct ObsidianApp {
 
     // Desktop system tray & background mode
     pub tray: Option<TrayManager>,
+    pub notif_hub: Option<DesktopNotificationHub>,
     pub force_quit: bool,
     pub window_focused: bool,
     pub last_window_title: String,
@@ -224,6 +254,7 @@ pub struct ObsidianApp {
     pub locked: bool,
     pub lock_pin_input: String,
     pub lock_error: Option<String>,
+    pub last_activity_at: Instant,
 
     // View & menu animation timestamps (seconds from egui input time)
     pub view_anim_start: f64,
@@ -232,6 +263,7 @@ pub struct ObsidianApp {
     pub chat_anim_start: f64,
     pub chat_slide_dir: f32,
     pub contact_info_open: bool,
+    pub contact_info_tab: u8,
     pub avatar_textures: HashMap<String, Option<egui::TextureHandle>>,
     pub media_textures: HashMap<String, Option<egui::TextureHandle>>,
     img_req_tx: Option<std::sync::mpsc::Sender<ImageDecodeJob>>,
@@ -239,7 +271,12 @@ pub struct ObsidianApp {
     img_inflight: HashSet<(bool, String)>,
 
     // Cached theme/zoom so we don't rebuild egui visuals on every frame
-    pub last_applied_palette_key: Option<(crate::theme::ThemeMode, u16, bool)>,
+    pub last_applied_palette_key: Option<(
+        crate::theme::ThemeMode,
+        crate::theme::AccentPreset,
+        u16,
+        bool,
+    )>,
     pub last_applied_zoom: f32,
 
     // Background async state saver (debounced, atomic write, zero UI stalls)
@@ -413,6 +450,8 @@ impl ObsidianApp {
             accounts: persisted.accounts,
             active_account_id: persisted.active_account_id,
             downloads: persisted.downloads,
+            scheduled_messages: persisted.scheduled_messages,
+            reminders: persisted.reminders,
 
             view: MainView::Chats,
             settings_section: SettingsSection::Appearance,
@@ -433,11 +472,36 @@ impl ObsidianApp {
             voice_progress: 0.0,
             voice_speed: 1.0,
             audio_player: AudioPlayer::default(),
+            voice_recorder: VoiceRecorder::default(),
+            recorded_voice_preview: None,
+            quick_replies_open: false,
+            new_snippet_shortcut: String::new(),
+            new_snippet_text: String::new(),
+            schedule_picker_open: false,
+            schedule_custom_time: "09:00".to_owned(),
+            starred_view_open: false,
+            starred_query: String::new(),
+            unified_inbox_open: false,
+            active_custom_folder: None,
+            folder_creator_open: false,
+            new_folder_input: String::new(),
+            format_bar_open: false,
+            multi_select_mode: false,
+            selected_msg_ids: HashSet::new(),
+            multi_forward_msgs: Vec::new(),
+            backup_restore_rx: None,
+            link_previews: HashMap::new(),
+            link_preview_inflight: HashSet::new(),
+            link_preview_tx: None,
+            link_preview_rx: None,
             recent_self_reactions: Vec::new(),
 
             quick_switcher_open: false,
             quick_switcher_query: String::new(),
             quick_switcher_selected: 0,
+            quick_switcher_messages_only: false,
+            scroll_to_msg_id: None,
+            highlight_msg: None,
             update_state: if is_screenshot {
                 UpdateCheckState::Idle
             } else {
@@ -456,6 +520,7 @@ impl ObsidianApp {
             } else {
                 None
             },
+            notif_hub: None,
             force_quit: false,
             window_focused: true,
             last_window_title: "Obsidian Chat".to_owned(),
@@ -496,6 +561,7 @@ impl ObsidianApp {
             locked,
             lock_pin_input: String::new(),
             lock_error: None,
+            last_activity_at: Instant::now(),
 
             view_anim_start: -10.0,
             settings_anim_start: -10.0,
@@ -503,6 +569,7 @@ impl ObsidianApp {
             chat_anim_start: -10.0,
             chat_slide_dir: 1.0,
             contact_info_open: false,
+            contact_info_tab: 0,
             avatar_textures: HashMap::new(),
             media_textures: HashMap::new(),
             img_req_tx,
@@ -1811,6 +1878,9 @@ impl ObsidianApp {
                         media_caption: lm.media_caption,
                         media_path: lm.media_path,
                         media_spec: lm.media_spec,
+                        location: lm.location,
+                        contact_card: lm.contact_card,
+                        poll: lm.poll,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
                         reactions: lm.reactions,
@@ -1894,6 +1964,9 @@ impl ObsidianApp {
                         media_caption: lm.media_caption,
                         media_path: lm.media_path,
                         media_spec: lm.media_spec,
+                        location: lm.location,
+                        contact_card: lm.contact_card,
+                        poll: lm.poll,
                         delivered_by: lm.delivered_by,
                         read_by: lm.read_by,
                         reactions: lm.reactions,
@@ -1935,8 +2008,12 @@ impl ObsidianApp {
                     is_group: item.is_group,
                     pinned: item.pinned,
                     muted: item.muted,
+                    muted_until_secs: None,
                     archived: item.archived,
                     favorite: false,
+                    notes: String::new(),
+                    folders: Vec::new(),
+                    pinned_message_id: None,
                     unread_count: item.unread_count,
                     typing_text: None,
                     avatar_seed: seed,
@@ -1972,7 +2049,7 @@ impl ObsidianApp {
         let new_msg_id = self.alloc_id();
         let is_active_account = self.active_account_id == account_id;
         let my_digits = self.account_own_digits(account_id);
-        let mut notify_info: Option<(String, String, String)> = None;
+        let mut notify_info: Option<(u64, u64, String, String, String)> = None;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if !acc.live_synced {
@@ -2060,8 +2137,12 @@ impl ObsidianApp {
                         is_group,
                         pinned: false,
                         muted: false,
+                        muted_until_secs: None,
                         archived: false,
                         favorite: false,
+                        notes: String::new(),
+                        folders: Vec::new(),
+                        pinned_message_id: None,
                         unread_count: 0,
                         typing_text: None,
                         avatar_seed: seed,
@@ -2147,7 +2228,7 @@ impl ObsidianApp {
             if !lm.outgoing && !is_open_chat {
                 chat.unread_count += 1;
                 if is_recent_msg && !acc_muted && !chat.muted {
-                    notify_info = Some((chat.name.clone(), preview_text, acc_name));
+                    notify_info = Some((account_id, chat.id, chat.name.clone(), preview_text, acc_name));
                 }
             }
             chat.typing_text = None;
@@ -2189,6 +2270,9 @@ impl ObsidianApp {
                 media_caption: lm.media_caption,
                 media_path: lm.media_path,
                 media_spec: lm.media_spec,
+                location: lm.location,
+                contact_card: lm.contact_card,
+                poll: lm.poll,
                 delivered_by: lm.delivered_by,
                 read_by: lm.read_by,
                 reactions: lm.reactions,
@@ -2224,8 +2308,8 @@ impl ObsidianApp {
             }
         }
 
-        if let Some((title, body, acc_name)) = notify_info {
-            self.notify_incoming_message(&title, &body, &acc_name);
+        if let Some((acc_id, cid, title, body, acc_name)) = notify_info {
+            self.notify_incoming_message(acc_id, cid, &title, &body, &acc_name);
         }
         self.dirty = true;
     }
@@ -2240,6 +2324,7 @@ impl ObsidianApp {
             self.settings.darkness_depth,
             system_dark,
         )
+        .with_accent(self.settings.accent)
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -2264,11 +2349,38 @@ impl ObsidianApp {
         body: impl Into<String>,
         account: impl Into<String>,
     ) {
+        let id = self.alloc_id();
         self.toasts.push(ToastNotification {
+            id,
             title: title.into(),
             body: body.into(),
             account_name: account.into(),
             created_at: self.last_time_sec,
+            reply_target: None,
+            reply_draft: String::new(),
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn push_message_toast(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        account: impl Into<String>,
+        account_id: u64,
+        chat_id: u64,
+    ) {
+        let id = self.alloc_id();
+        self.toasts.push(ToastNotification {
+            id,
+            title: title.into(),
+            body: body.into(),
+            account_name: account.into(),
+            created_at: self.last_time_sec,
+            reply_target: Some((account_id, chat_id)),
+            reply_draft: String::new(),
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -2316,6 +2428,8 @@ impl ObsidianApp {
             accounts: self.accounts.clone(),
             active_account_id: self.active_account_id,
             downloads: self.downloads.clone(),
+            scheduled_messages: self.scheduled_messages.clone(),
+            reminders: self.reminders.clone(),
         };
         if let Some(tx) = &self.save_tx {
             let _ = tx.send((path, state, journal_seq));
@@ -2339,6 +2453,8 @@ impl ObsidianApp {
             accounts: self.accounts.clone(),
             active_account_id: self.active_account_id,
             downloads: self.downloads.clone(),
+            scheduled_messages: self.scheduled_messages.clone(),
+            reminders: self.reminders.clone(),
         };
         if write_state_atomic(&path, &state) && journal_seq > 0 {
             prune_live_journal_up_to(journal_seq);
@@ -2604,7 +2720,14 @@ impl ObsidianApp {
             .unwrap_or(12.0)
     }
 
-    pub fn notify_incoming_message(&mut self, sender: &str, preview: &str, acc_name: &str) {
+    pub fn notify_incoming_message(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        sender: &str,
+        preview: &str,
+        acc_name: &str,
+    ) {
         if !self.settings.notifications_enabled || self.settings.global_mute {
             return;
         }
@@ -2624,11 +2747,477 @@ impl ObsidianApp {
         } else {
             "New message".to_owned()
         };
-        self.push_toast(title.clone(), body.clone(), acc_name.to_owned());
-        send_os_notification(title, body);
-        if self.settings.notification_sound {
-            play_notification_sound();
+        let placeholder = format!("Reply to {sender}…");
+        self.push_message_toast(
+            title.clone(),
+            body.clone(),
+            acc_name.to_owned(),
+            account_id,
+            chat_id,
+        );
+        if let Some(hub) = &self.notif_hub {
+            hub.notify(title, body, Some((account_id, chat_id)), placeholder);
+        } else {
+            send_os_notification(title, body);
         }
+        if self.settings.notification_sound {
+            let tone = self
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .map(|a| a.notify_sound)
+                .unwrap_or_default();
+            play_notification_tone(tone);
+        }
+    }
+
+    /// Sends a reply directly to any account/chat (e.g. from a desktop or in-app notification)
+    /// without switching away from the user's current chat or web app.
+    pub fn send_quick_reply(&mut self, account_id: u64, chat_id: u64, raw_text: &str) {
+        let text = raw_text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let msg_id = self.alloc_id();
+        let now_secs = chrono::Utc::now().timestamp();
+        let time = now_hhmm();
+        let is_live = self.link_status(account_id).is_connected();
+        let mut target_jid: Option<String> = None;
+
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                target_jid = chat.wa_jid.clone();
+                chat.unread_count = 0;
+                chat.messages.push(Message {
+                    id: msg_id,
+                    wa_id: None,
+                    sender: "You".to_owned(),
+                    sender_jid: None,
+                    outgoing: true,
+                    timestamp_secs: now_secs,
+                    timestamp: time.clone(),
+                    date_header: None,
+                    body: text.clone(),
+                    status: DeliveryStatus::Sent,
+                    edited: false,
+                    starred: false,
+                    reply_to: None,
+                    attachment: None,
+                    voice_note: None,
+                    media_caption: None,
+                    media_path: None,
+                    media_spec: None,
+                    location: None,
+                    contact_card: None,
+                    poll: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    reactions: vec![],
+                });
+                chat.last_timestamp_secs = now_secs;
+                chat.last_time = time;
+                rebuild_date_headers(&mut chat.messages);
+            }
+            acc.chats.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_timestamp_secs.cmp(&a.last_timestamp_secs))
+            });
+        }
+
+        if is_live {
+            if let (Some(jid), Some(live)) = (target_jid, &self.live) {
+                live.send(LiveCommand::SendText {
+                    account_id,
+                    local_msg_id: msg_id,
+                    jid,
+                    text,
+                    reply_to: None,
+                });
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn schedule_draft(&mut self, chat_id: u64, send_at_secs: i64) {
+        let account_id = self.active_account_id;
+        let extracted = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+            .and_then(|c| {
+                let body = c.draft.trim().to_owned();
+                if body.is_empty() {
+                    None
+                } else {
+                    c.draft.clear();
+                    Some((c.name.clone(), body))
+                }
+            });
+        let Some((chat_name, body)) = extracted else {
+            return;
+        };
+        let id = self.alloc_id();
+        self.scheduled_messages.push(ScheduledMessage {
+            id,
+            account_id,
+            chat_id,
+            chat_name: chat_name.clone(),
+            body,
+            send_at_secs,
+        });
+        let when_str = chrono::Local
+            .timestamp_opt(send_at_secs, 0)
+            .single()
+            .map(|dt| dt.format("%H:%M (%b %d)").to_string())
+            .unwrap_or_else(|| "scheduled time".to_owned());
+        self.push_toast(
+            "Message Scheduled",
+            format!("Will send to {chat_name} at {when_str}"),
+            "Schedule",
+        );
+        self.schedule_picker_open = false;
+        self.dirty = true;
+    }
+
+    pub fn send_scheduled_now(&mut self, sched_id: u64) {
+        if let Some(pos) = self.scheduled_messages.iter().position(|s| s.id == sched_id) {
+            let sm = self.scheduled_messages.remove(pos);
+            self.send_quick_reply(sm.account_id, sm.chat_id, &sm.body);
+            self.dirty = true;
+        }
+    }
+
+    pub fn cancel_scheduled(&mut self, sched_id: u64) {
+        let before = self.scheduled_messages.len();
+        self.scheduled_messages.retain(|s| s.id != sched_id);
+        if self.scheduled_messages.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    pub fn add_message_reminder(&mut self, chat_id: u64, msg_id: u64, remind_at_secs: i64) {
+        let account_id = self.active_account_id;
+        let info = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .and_then(|c| {
+                let m = c.messages.iter().find(|m| m.id == msg_id)?;
+                let prev = if !m.body.trim().is_empty() {
+                    m.body.replace('\n', " ").chars().take(72).collect()
+                } else if let Some(att) = &m.attachment {
+                    format!("File: {}", att.filename)
+                } else if m.voice_note.is_some() {
+                    "Voice message".to_owned()
+                } else if let Some(cap) = &m.media_caption {
+                    cap.clone()
+                } else {
+                    "Message".to_owned()
+                };
+                Some((c.name.clone(), m.sender.clone(), prev))
+            });
+        let Some((chat_name, sender, preview)) = info else {
+            return;
+        };
+        let id = self.alloc_id();
+        self.reminders.retain(|r| !(r.account_id == account_id && r.chat_id == chat_id && r.msg_id == msg_id));
+        self.reminders.push(MessageReminder {
+            id,
+            account_id,
+            chat_id,
+            msg_id,
+            chat_name: chat_name.clone(),
+            sender,
+            preview,
+            remind_at_secs,
+        });
+        let when_str = chrono::Local
+            .timestamp_opt(remind_at_secs, 0)
+            .single()
+            .map(|dt| dt.format("%H:%M (%b %d)").to_string())
+            .unwrap_or_else(|| "later".to_owned());
+        self.push_toast(
+            "Reminder Set",
+            format!("Will remind you about {chat_name} at {when_str}"),
+            "Reminder",
+        );
+        self.dirty = true;
+    }
+
+    pub fn copy_selected_messages_text(&self, chat_id: u64) -> String {
+        let Some(chat) = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+        else {
+            return String::new();
+        };
+        let mut lines = Vec::new();
+        for m in &chat.messages {
+            if self.selected_msg_ids.contains(&m.id) && !m.body.trim().is_empty() {
+                lines.push(format!("[{}] {}: {}", m.timestamp, m.sender, m.body));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn star_selected_messages(&mut self, chat_id: u64) {
+        let selected = self.selected_msg_ids.clone();
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            for m in &mut chat.messages {
+                if selected.contains(&m.id) {
+                    m.starred = true;
+                }
+            }
+        }
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+        self.dirty = true;
+        self.push_toast("Starred", "Selected messages added to Starred Messages.", "Chat");
+    }
+
+    pub fn delete_selected_messages_for_me(&mut self, chat_id: u64) {
+        let ids: Vec<u64> = self.selected_msg_ids.iter().copied().collect();
+        for mid in ids {
+            self.delete_message(chat_id, mid, false);
+        }
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+    }
+
+    pub fn forward_selected_messages(&mut self, source_chat_id: u64, target_chat_id: u64) {
+        let ids: Vec<u64> = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == source_chat_id))
+            .map(|c| {
+                c.messages
+                    .iter()
+                    .filter(|m| self.multi_forward_msgs.contains(&m.id))
+                    .map(|m| m.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for mid in ids {
+            self.forward_target = Some((source_chat_id, mid));
+            self.forward_message_to_chat(target_chat_id);
+        }
+        self.forward_target = None;
+        self.multi_forward_msgs.clear();
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+    }
+
+    pub fn request_link_preview(&mut self, ctx: &egui::Context, url: &str) -> Option<LinkPreview> {
+        if let Some(cached) = self.link_previews.get(url) {
+            return cached.clone();
+        }
+        if self.screenshot_path.is_some()
+            || self.link_preview_inflight.contains(url)
+            || self.link_preview_inflight.len() >= 6
+        {
+            return None;
+        }
+        if self.link_preview_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.link_preview_tx = Some(tx);
+            self.link_preview_rx = Some(rx);
+        }
+        let tx = self.link_preview_tx.clone()?;
+        let url_owned = url.to_owned();
+        self.link_preview_inflight.insert(url_owned.clone());
+        let wake_ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("obsidian-link-preview".to_owned())
+            .spawn(move || {
+                let prev = fetch_link_preview_sync(&url_owned);
+                let _ = tx.send((url_owned, prev));
+                wake_ctx.request_repaint();
+            });
+        None
+    }
+
+    pub fn mark_all_accounts_read(&mut self) {
+        let mut cleared = 0usize;
+        for acc in &mut self.accounts {
+            for c in &mut acc.chats {
+                if c.unread_count > 0 {
+                    c.unread_count = 0;
+                    cleared += 1;
+                }
+            }
+        }
+        if cleared > 0 {
+            self.dirty = true;
+            self.push_toast("All Caught Up", format!("Marked {cleared} chat(s) as read."), "Inbox");
+        }
+    }
+
+    pub fn export_backup(&mut self) {
+        let state = PersistedState {
+            settings: self.settings.clone(),
+            accounts: self.accounts.clone(),
+            active_account_id: self.active_account_id,
+            downloads: self.downloads.clone(),
+            scheduled_messages: self.scheduled_messages.clone(),
+            reminders: self.reminders.clone(),
+        };
+        let raw_dir = self.settings.download_folder.trim();
+        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| crate::model::app_data_dir().join("backups"))
+        } else if !raw_dir.is_empty() {
+            PathBuf::from(raw_dir)
+        } else {
+            crate::model::app_data_dir().join("backups")
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = chrono::Local::now().format("%Y-%m-%d-%H%M");
+        let fname = format!("obsidian-chat-backup-{ts}.json");
+        let full = dir.join(&fname);
+        match serde_json::to_string_pretty(&state) {
+            Ok(json) => match std::fs::write(&full, json.as_bytes()) {
+                Ok(()) => {
+                    self.record_download_at(
+                        &fname,
+                        json.len() as u64,
+                        &full.to_string_lossy(),
+                    );
+                    self.push_toast(
+                        "Backup Exported",
+                        format!("Saved {fname} to your Downloads folder."),
+                        "Backup",
+                    );
+                }
+                Err(e) => {
+                    self.push_toast("Backup Failed", format!("Could not write {fname}: {e}"), "Backup");
+                }
+            },
+            Err(e) => {
+                self.push_toast("Backup Failed", format!("Could not serialize state: {e}"), "Backup");
+            }
+        }
+    }
+
+    pub fn start_restore_backup(&mut self) {
+        self.backup_restore_rx = Some(pick_file_async());
+    }
+
+    pub fn apply_backup_file(&mut self, path: &std::path::Path) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            self.push_toast(
+                "Restore Failed",
+                "Could not read the selected backup file.",
+                "Backup",
+            );
+            return;
+        };
+        match serde_json::from_str::<PersistedState>(&raw) {
+            Ok(restored) => {
+                self.settings = restored.settings;
+                self.accounts = restored.accounts;
+                self.active_account_id = restored.active_account_id;
+                self.downloads = restored.downloads;
+                self.scheduled_messages = restored.scheduled_messages;
+                self.reminders = restored.reminders;
+                self.last_applied_palette_key = None;
+                self.dirty = true;
+                self.flush_save_sync();
+                self.push_toast(
+                    "Backup Restored",
+                    "Settings, quick replies, reminders, and local chat archive restored.",
+                    "Backup",
+                );
+            }
+            Err(e) => {
+                self.push_toast(
+                    "Invalid Backup File",
+                    format!("Selected file is not a valid Obsidian Chat backup ({e})."),
+                    "Backup",
+                );
+            }
+        }
+    }
+
+    pub fn mute_chat_for(&mut self, chat_id: u64, duration_secs: Option<i64>) {
+        let now = chrono::Utc::now().timestamp();
+        let until = duration_secs.map(|d| now + d);
+        let mut chat_name = None;
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            chat.muted = true;
+            chat.muted_until_secs = until;
+            chat_name = Some(chat.name.clone());
+            self.dirty = true;
+        }
+        if let Some(name) = chat_name {
+            let dur_label = match duration_secs {
+                Some(d) if d <= 3600 => "for 1 hour",
+                Some(d) if d <= 8 * 3600 => "for 8 hours",
+                Some(_) => "for 1 week",
+                None => "permanently",
+            };
+            self.push_toast("Chat Muted", format!("Muted {name} {dur_label}."), "Mute");
+        }
+    }
+
+    pub fn unmute_chat(&mut self, chat_id: u64) {
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            chat.muted = false;
+            chat.muted_until_secs = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_chat_folder(&mut self, chat_id: u64, folder: &str) {
+        if let Some(chat) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            if let Some(pos) = chat.folders.iter().position(|f| f == folder) {
+                chat.folders.remove(pos);
+            } else {
+                chat.folders.push(folder.to_owned());
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn create_custom_folder(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .settings
+            .custom_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            self.settings.custom_folders.push(trimmed.to_owned());
+            self.dirty = true;
+        }
+        self.folder_creator_open = false;
+        self.new_folder_input.clear();
+    }
+
+    pub fn delete_custom_folder(&mut self, name: &str) {
+        self.settings.custom_folders.retain(|f| f != name);
+        if self.active_custom_folder.as_deref() == Some(name) {
+            self.active_custom_folder = None;
+        }
+        for acc in &mut self.accounts {
+            for c in &mut acc.chats {
+                c.folders.retain(|f| f != name);
+            }
+        }
+        self.dirty = true;
     }
 
     fn in_quiet_hours(&self) -> bool {
@@ -2810,6 +3399,9 @@ impl ObsidianApp {
                 },
                 media_path: Some(cached_str),
                 media_spec: None,
+                location: None,
+                contact_card: None,
+                poll: None,
                 delivered_by: Vec::new(),
                 read_by: Vec::new(),
                 reactions: vec![],
@@ -2932,6 +3524,164 @@ impl ObsidianApp {
         self.quick_switcher_query.clear();
     }
 
+    pub fn jump_to_account_chat_msg(&mut self, account_id: u64, chat_id: u64, msg_id: u64) {
+        self.jump_to_account_chat(account_id, Some(chat_id));
+        self.scroll_to_msg_id = Some(msg_id);
+        self.highlight_msg = Some((msg_id, Instant::now()));
+    }
+
+    pub fn lock_now(&mut self) {
+        self.locked = true;
+        self.lock_pin_input.clear();
+        self.lock_error = None;
+        self.quick_switcher_open = false;
+        self.teams.hide_all();
+    }
+
+    pub fn start_voice_recording(&mut self) {
+        self.audio_player.stop();
+        self.playing_voice_id = None;
+        if let Some((old_path, _, _)) = self.recorded_voice_preview.take() {
+            let _ = std::fs::remove_file(old_path);
+        }
+        match self.voice_recorder.start() {
+            Ok(()) => {
+                self.emoji_picker_open = false;
+                self.attach_menu_open = false;
+                self.quick_replies_open = false;
+            }
+            Err(err) => {
+                self.push_toast("Voice Recording Unavailable", err, "Audio");
+            }
+        }
+    }
+
+    pub fn stop_voice_recording(&mut self) {
+        if let Some(rec) = self.voice_recorder.stop() {
+            self.recorded_voice_preview = Some(rec);
+        } else {
+            self.push_toast(
+                "Recording Too Short",
+                "No audio was captured. Please try again.".to_owned(),
+                "Audio",
+            );
+        }
+    }
+
+    pub fn cancel_voice_recording(&mut self) {
+        self.voice_recorder.cancel();
+        self.audio_player.stop();
+        self.playing_voice_id = None;
+        if let Some((old_path, _, _)) = self.recorded_voice_preview.take() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    pub fn toggle_preview_voice_recording(&mut self) {
+        if self.playing_voice_id == Some(u64::MAX) {
+            self.audio_player.stop();
+            self.playing_voice_id = None;
+            return;
+        }
+        if let Some((path, _, _)) = &self.recorded_voice_preview {
+            if self.audio_player.play(path) {
+                self.playing_voice_id = Some(u64::MAX);
+                self.voice_progress = 0.0;
+            }
+        }
+    }
+
+    pub fn send_voice_recording(&mut self) {
+        let rec = if self.voice_recorder.is_recording() {
+            self.voice_recorder.stop()
+        } else {
+            self.recorded_voice_preview.take()
+        };
+        self.audio_player.stop();
+        self.playing_voice_id = None;
+        let Some((path, duration_secs, bars)) = rec else {
+            self.push_toast(
+                "Recording Empty",
+                "Could not capture voice audio to send.".to_owned(),
+                "Audio",
+            );
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let account_id = self.active_account_id;
+        let is_live = self.link_status(account_id).is_connected();
+        let target_info = self.active_account().and_then(|a| {
+            let cid = a.active_chat_id?;
+            let c = a.chats.iter().find(|c| c.id == cid)?;
+            Some((cid, c.wa_jid.clone()))
+        });
+        let Some((chat_id, target_jid)) = target_info else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+
+        let msg_id = self.alloc_id();
+        let now_secs = chrono::Utc::now().timestamp();
+        let time = now_hhmm();
+        let saved_path = path.to_string_lossy().to_string();
+        if let Some(acc) = self.active_account_mut() {
+            if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                chat.messages.push(Message {
+                    id: msg_id,
+                    wa_id: None,
+                    sender: "You".to_owned(),
+                    sender_jid: None,
+                    outgoing: true,
+                    timestamp_secs: now_secs,
+                    timestamp: time.clone(),
+                    date_header: None,
+                    body: String::new(),
+                    status: DeliveryStatus::Sent,
+                    edited: false,
+                    starred: false,
+                    reply_to: None,
+                    attachment: None,
+                    voice_note: Some(crate::model::VoiceNote {
+                        duration_secs: duration_secs.max(1),
+                        bars: bars.clone(),
+                    }),
+                    media_caption: None,
+                    media_path: Some(saved_path),
+                    media_spec: None,
+                    location: None,
+                    contact_card: None,
+                    poll: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    reactions: vec![],
+                });
+                chat.last_timestamp_secs = now_secs;
+                chat.last_time = time;
+                rebuild_date_headers(&mut chat.messages);
+            }
+            acc.chats.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_timestamp_secs.cmp(&a.last_timestamp_secs))
+            });
+        }
+        if is_live {
+            if let (Some(jid), Some(live)) = (target_jid, &self.live) {
+                live.send(LiveCommand::SendVoiceNote {
+                    account_id,
+                    local_msg_id: msg_id,
+                    jid,
+                    bytes,
+                    duration_secs: duration_secs.max(1),
+                    waveform: bars,
+                });
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
         self.window_focused = ctx.input(|i| i.focused);
 
@@ -2973,6 +3723,32 @@ impl ObsidianApp {
                 }
             }
             ctx.request_repaint();
+        }
+
+        // 0b. Drain fetched link previews & backup restore file-picker result
+        if let Some(rx) = &self.link_preview_rx {
+            let mut got = false;
+            while let Ok((url, prev)) = rx.try_recv() {
+                self.link_preview_inflight.remove(&url);
+                self.link_previews.insert(url, prev);
+                got = true;
+            }
+            if got {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(rx) = &self.backup_restore_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.backup_restore_rx = None;
+                    self.apply_backup_file(&path);
+                    ctx.request_repaint();
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.backup_restore_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         // 1. Poll async native file picker
@@ -3034,8 +3810,14 @@ impl ObsidianApp {
             }
         }
 
-        // 3. Keep system tray lifecycle in sync with Settings -> Show tray icon
+        // 3. Keep system tray & interactive desktop notification hub alive
         if self.screenshot_path.is_none() {
+            if self.notif_hub.is_none() {
+                let wake_ctx = ctx.clone();
+                self.notif_hub = Some(DesktopNotificationHub::spawn(Some(Arc::new(move || {
+                    wake_ctx.request_repaint();
+                }))));
+            }
             if self.settings.show_tray_icon && self.tray.is_none() {
                 self.tray = Some(TrayManager::start());
             } else if !self.settings.show_tray_icon && self.tray.is_some() {
@@ -3043,8 +3825,129 @@ impl ObsidianApp {
             }
         }
 
-        // 4. Sync window title & system tray unread badge
-        let total_unread: usize = self.accounts.iter().map(|a| a.unread_total()).sum();
+        let notif_events = self
+            .notif_hub
+            .as_ref()
+            .map(DesktopNotificationHub::poll_events)
+            .unwrap_or_default();
+        for ev in notif_events {
+            match ev {
+                NotificationReplyEvent::InlineReply {
+                    account_id,
+                    chat_id,
+                    text,
+                } => {
+                    self.send_quick_reply(account_id, chat_id, &text);
+                    ctx.request_repaint();
+                }
+                NotificationReplyEvent::OpenChat {
+                    account_id,
+                    chat_id,
+                } => {
+                    self.jump_to_account_chat(account_id, Some(chat_id));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // 3b. Fire due scheduled messages and due message reminders
+        if self.screenshot_path.is_none() {
+            let now_ts = chrono::Utc::now().timestamp();
+            if !self.scheduled_messages.is_empty() {
+                let mut due = Vec::new();
+                self.scheduled_messages.retain(|sm| {
+                    if sm.send_at_secs <= now_ts {
+                        due.push(sm.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for sm in due {
+                    self.send_quick_reply(sm.account_id, sm.chat_id, &sm.body);
+                    self.push_toast(
+                        "Scheduled Message Sent",
+                        format!("Sent to {}", sm.chat_name),
+                        "Schedule",
+                    );
+                    self.dirty = true;
+                    ctx.request_repaint();
+                }
+            }
+            if !self.reminders.is_empty() {
+                let mut due_rem = Vec::new();
+                self.reminders.retain(|rm| {
+                    if rm.remind_at_secs <= now_ts {
+                        due_rem.push(rm.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for rm in due_rem {
+                    let title = format!("Reminder · {}", rm.chat_name);
+                    let body = format!("{}: {}", rm.sender, rm.preview);
+                    self.push_message_toast(
+                        title.clone(),
+                        body.clone(),
+                        "Reminder",
+                        rm.account_id,
+                        rm.chat_id,
+                    );
+                    if let Some(hub) = &self.notif_hub {
+                        hub.notify(
+                            title,
+                            body,
+                            Some((rm.account_id, rm.chat_id)),
+                            format!("Reply to {}…", rm.chat_name),
+                        );
+                    } else {
+                        send_os_notification(title, body);
+                    }
+                    if self.settings.notification_sound && !self.settings.global_mute {
+                        let tone = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == rm.account_id)
+                            .map(|a| a.notify_sound)
+                            .unwrap_or_default();
+                        play_notification_tone(tone);
+                    }
+                    self.dirty = true;
+                    ctx.request_repaint();
+                }
+            }
+            if !self.scheduled_messages.is_empty() || !self.reminders.is_empty() {
+                ctx.request_repaint_after(Duration::from_secs(10));
+            }
+            // Auto-unmute chats whose timed mute duration has expired
+            let mut any_timed_mute = false;
+            for acc in &mut self.accounts {
+                for c in &mut acc.chats {
+                    if let Some(until) = c.muted_until_secs {
+                        if until <= now_ts {
+                            c.muted = false;
+                            c.muted_until_secs = None;
+                            self.dirty = true;
+                        } else if c.muted {
+                            any_timed_mute = true;
+                        } else {
+                            c.muted_until_secs = None;
+                        }
+                    }
+                }
+            }
+            if any_timed_mute {
+                ctx.request_repaint_after(Duration::from_secs(30));
+            }
+        }
+
+        // 4. Sync window title & system tray unread badge (WhatsApp + embedded web apps)
+        let total_unread: usize = self.accounts.iter().map(|a| a.unread_total()).sum::<usize>()
+            + self.teams.total_unread();
         let want_title = format_window_title(total_unread);
         if want_title != self.last_window_title {
             self.last_window_title = want_title.clone();
@@ -3521,6 +4424,9 @@ impl ObsidianApp {
         self.audio_player.stop();
         self.playing_voice_id = None;
         self.voice_progress = 0.0;
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+        self.schedule_picker_open = false;
         let mut mark_read_req: Option<(u64, String, Vec<String>)> = None;
         let mut details_req: Option<(u64, String, Option<String>, bool)> = None;
         let mut chat_changed = false;
@@ -3675,6 +4581,9 @@ impl ObsidianApp {
                     media_caption: None,
                     media_path: None,
                     media_spec: None,
+                    location: None,
+                    contact_card: None,
+                    poll: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
                     reactions: vec![],
@@ -3954,6 +4863,9 @@ impl ObsidianApp {
                                 .then(|| media_caption.unwrap_or_else(|| "Photo".to_owned())),
                             media_path: Some(p.to_owned()),
                             media_spec: None,
+                            location: None,
+                            contact_card: None,
+                            poll: None,
                             delivered_by: Vec::new(),
                             read_by: Vec::new(),
                             reactions: vec![],
@@ -4020,6 +4932,9 @@ impl ObsidianApp {
                     media_caption: None,
                     media_path: None,
                     media_spec: None,
+                    location: None,
+                    contact_card: None,
+                    poll: None,
                     delivered_by: Vec::new(),
                     read_by: Vec::new(),
                     reactions: vec![],
@@ -4256,6 +5171,9 @@ impl ObsidianApp {
                         media_caption: None,
                         media_path: None,
                         media_spec: None,
+                        location: None,
+                        contact_card: None,
+                        poll: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
                         reactions: vec![],
@@ -4286,6 +5204,9 @@ impl ObsidianApp {
                         media_caption: None,
                         media_path: None,
                         media_spec: None,
+                        location: None,
+                        contact_card: None,
+                        poll: None,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
                         reactions: vec![],
@@ -4325,8 +5246,12 @@ impl ObsidianApp {
                         is_group: false,
                         pinned: false,
                         muted: false,
+                        muted_until_secs: None,
                         archived: false,
                         favorite: false,
+                        notes: String::new(),
+                        folders: Vec::new(),
+                        pinned_message_id: None,
                         unread_count: 0,
                         typing_text: None,
                         avatar_seed: (chat_id % 7) as u32,
@@ -4469,6 +5394,7 @@ impl ObsidianApp {
                 color_rgb,
                 enabled: self.account_form.enabled,
                 muted: self.account_form.muted,
+                notify_sound: NotificationTone::Default,
                 live_synced: false,
                 contact_names: HashMap::new(),
                 lid_pn_map: HashMap::new(),

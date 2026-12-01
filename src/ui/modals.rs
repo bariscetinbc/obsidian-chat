@@ -18,6 +18,8 @@ pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_shortcuts_dialog(app, ctx, palette);
     show_floating_monitor(app, ctx, palette);
     show_quick_switcher(app, ctx, palette);
+    show_starred_messages_modal(app, ctx, palette);
+    show_unified_inbox_modal(app, ctx, palette);
     show_image_lightbox(app, ctx, palette);
     show_message_info_modal(app, ctx, palette);
     show_forward_modal(app, ctx, palette);
@@ -1258,34 +1260,68 @@ fn show_floating_monitor(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
 
 fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     let now = app.last_time_sec;
-    app.toasts.retain(|t| now - t.created_at < 4.5);
+    // Keep replyable message toasts open longer (and never auto-dismiss while typing a reply!)
+    app.toasts.retain(|t| {
+        if !t.reply_draft.is_empty() {
+            return true;
+        }
+        let ttl = if t.reply_target.is_some() { 8.0 } else { 4.5 };
+        now - t.created_at < ttl
+    });
     if app.toasts.is_empty() {
         return;
     }
+
+    let mut send_reply: Option<(u64, u64, u64, String)> = None;
+    let mut open_chat: Option<(u64, u64, u64)> = None;
+    let mut dismiss_id: Option<u64> = None;
 
     egui::Area::new(egui::Id::unique("obsidian-toasts"))
         .order(egui::Order::Foreground)
         .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            for toast in &app.toasts {
-                Frame::new()
+            for toast in &mut app.toasts {
+                let tid = toast.id;
+                let reply_target = toast.reply_target;
+                let card = Frame::new()
                     .fill(palette.overlay)
                     .stroke(Stroke::new(1.0, palette.accent))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width(300.0);
+                        ui.set_max_width(320.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&toast.title)
-                                    .size(12.8)
-                                    .strong()
-                                    .color(palette.text),
-                            );
+                            let title_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&toast.title)
+                                            .size(12.8)
+                                            .strong()
+                                            .color(palette.text),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                            if let Some((aid, cid)) = reply_target {
+                                if title_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if title_resp.clicked() {
+                                    open_chat = Some((tid, aid, cid));
+                                }
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if ui
+                                        .small_button(
+                                            RichText::new("×").size(11.0).color(palette.dim),
+                                        )
+                                        .on_hover_text("Dismiss")
+                                        .clicked()
+                                    {
+                                        dismiss_id = Some(tid);
+                                    }
                                     ui.label(
                                         RichText::new(&toast.account_name)
                                             .size(10.5)
@@ -1295,15 +1331,66 @@ fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
                             );
                         });
                         if app.settings.notify_show_preview {
-                            ui.label(
-                                RichText::new(&toast.body)
-                                    .size(12.0)
-                                    .color(palette.secondary),
+                            let prev_w = (ui.available_width() - 4.0).max(160.0);
+                            let (pr, _) = ui.allocate_exact_size(vec2(prev_w, 18.0), Sense::hover());
+                            crate::emoji::paint_singleline_with_emoji(
+                                ui.painter(),
+                                ui.ctx(),
+                                pr.min,
+                                prev_w,
+                                &toast.body,
+                                FontId::proportional(12.0),
+                                palette.secondary,
                             );
                         }
+                        if let Some((aid, cid)) = reply_target {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let input_w = (ui.available_width() - 56.0).max(120.0);
+                                let resp = ui.add(
+                                    TextEdit::singleline(&mut toast.reply_draft)
+                                        .desired_width(input_w)
+                                        .hint_text("Quick reply…"),
+                                );
+                                if resp.has_focus() {
+                                    toast.created_at = now;
+                                }
+                                let enter_send = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let btn_send = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Reply")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(palette.on_accent),
+                                        )
+                                        .fill(palette.accent)
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked();
+                                if (enter_send || btn_send) && !toast.reply_draft.trim().is_empty() {
+                                    send_reply = Some((tid, aid, cid, toast.reply_draft.clone()));
+                                }
+                            });
+                        }
                     });
+                if card.response.hovered() && reply_target.is_some() {
+                    toast.created_at = now;
+                }
             }
         });
+
+    if let Some((tid, aid, cid, text)) = send_reply {
+        app.send_quick_reply(aid, cid, &text);
+        app.toasts.retain(|t| t.id != tid);
+    } else if let Some((tid, aid, cid)) = open_chat {
+        app.jump_to_account_chat(aid, Some(cid));
+        app.toasts.retain(|t| t.id != tid);
+    } else if let Some(tid) = dismiss_id {
+        app.toasts.retain(|t| t.id != tid);
+    }
 }
 
 fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
@@ -1324,14 +1411,14 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(
                     rect.center(),
-                    vec2(340.0, 240.0),
+                    vec2(340.0, 410.0),
                 )),
                 |ui| {
                     Frame::new()
                         .fill(palette.panel)
                         .stroke(Stroke::new(1.2, palette.outline_strong))
                         .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::same(24))
+                        .inner_margin(Margin::same(22))
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 let (ic, _) =
@@ -1346,31 +1433,78 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                                         .color(palette.text),
                                 );
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Enter passcode to unlock (default: {})",
-                                        app.settings.app_lock_pin
-                                    ))
-                                    .size(12.0)
-                                    .color(palette.secondary),
+                                    RichText::new("Enter your passcode to unlock")
+                                        .size(12.0)
+                                        .color(palette.secondary),
                                 );
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 let resp = ui.add(
                                     TextEdit::singleline(&mut app.lock_pin_input)
                                         .password(true)
-                                        .desired_width(180.0)
+                                        .desired_width(196.0)
                                         .hint_text("Passcode"),
                                 );
-                                let submit = (resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                if !resp.has_focus() {
+                                    resp.request_focus();
+                                }
+                                ui.add_space(10.0);
+
+                                // Tactile numeric keypad for quick mouse / touch PIN entry
+                                let keypad = [
+                                    ["1", "2", "3"],
+                                    ["4", "5", "6"],
+                                    ["7", "8", "9"],
+                                    ["C", "0", "⌫"],
+                                ];
+                                for row_keys in keypad {
+                                    ui.horizontal(|ui| {
+                                        let row_w = 3.0 * 58.0 + 2.0 * 8.0;
+                                        let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                        ui.add_space(pad);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        for k in row_keys {
+                                            if ui
+                                                .add_sized(
+                                                    vec2(58.0, 34.0),
+                                                    egui::Button::new(
+                                                        RichText::new(k)
+                                                            .size(14.0)
+                                                            .strong()
+                                                            .color(palette.text),
+                                                    )
+                                                    .fill(palette.surface)
+                                                    .stroke(Stroke::new(1.0, palette.outline))
+                                                    .corner_radius(CornerRadius::same(8)),
+                                                )
+                                                .clicked()
+                                            {
+                                                app.lock_error = None;
+                                                match k {
+                                                    "C" => app.lock_pin_input.clear(),
+                                                    "⌫" => {
+                                                        app.lock_pin_input.pop();
+                                                    }
+                                                    digit => app.lock_pin_input.push_str(digit),
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+
+                                ui.add_space(4.0);
+                                let submit = ui.input(|i| i.key_pressed(egui::Key::Enter))
                                     || ui
-                                        .add(
+                                        .add_sized(
+                                            vec2(190.0, 34.0),
                                             egui::Button::new(
                                                 RichText::new("Unlock")
+                                                    .size(13.5)
                                                     .strong()
                                                     .color(palette.on_accent),
                                             )
                                             .fill(palette.accent)
-                                            .corner_radius(CornerRadius::same(8)),
+                                            .corner_radius(CornerRadius::same(9)),
                                         )
                                         .clicked();
                                 if submit {
@@ -1380,11 +1514,14 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                                         app.locked = false;
                                         app.lock_pin_input.clear();
                                         app.lock_error = None;
+                                        app.last_activity_at = std::time::Instant::now();
                                     } else {
+                                        app.lock_pin_input.clear();
                                         app.lock_error = Some("Incorrect passcode".to_owned());
                                     }
                                 }
                                 if let Some(err) = &app.lock_error {
+                                    ui.add_space(4.0);
                                     ui.label(RichText::new(err).size(11.5).color(palette.danger));
                                 }
                             });
@@ -1396,10 +1533,15 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
 
 enum SwitcherAction {
     JumpChat { account_id: u64, chat_id: u64 },
+    JumpMessage { account_id: u64, chat_id: u64, msg_id: u64 },
     JumpAccount { account_id: u64 },
     AddAccount,
     AccountsGrid,
     OpenSettings,
+    LockWindow,
+    TogglePrivacyBlur,
+    OpenStarred,
+    OpenUnifiedInbox,
     ToggleTheme,
     ToggleDnd,
     CheckUpdates,
@@ -1413,7 +1555,7 @@ struct SwitcherEntry {
     action: SwitcherAction,
 }
 
-/// Spotlight-style `Ctrl+K` Global Quick Switcher across all accounts, chats, messages, and commands.
+/// Spotlight-style `Ctrl+K` Global Search & Quick Switcher across all accounts, chats, messages, and commands.
 fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.quick_switcher_open {
         return;
@@ -1421,48 +1563,53 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
 
     let screen = ctx.content_rect();
     let q = app.quick_switcher_query.trim().to_lowercase();
+    let msgs_only = app.quick_switcher_messages_only;
     let mut entries: Vec<SwitcherEntry> = Vec::new();
 
-    // 1. Matching chats across ALL accounts
-    for acc in &app.accounts {
-        let acc_col = acc.color();
-        for chat in &acc.chats {
-            let name_match = q.is_empty()
-                || chat.name.to_lowercase().contains(&q)
-                || chat.phone.to_lowercase().contains(&q)
-                || acc.name.to_lowercase().contains(&q);
-            if name_match {
-                let preview = chat.last_preview();
-                let sub = if preview.is_empty() {
-                    format!("{} · {}", acc.name, acc.provider.short_label())
-                } else {
-                    format!("{} · {}", acc.name, preview)
-                };
-                let badge = if chat.unread_count > 0 {
-                    format!("{} unread", chat.unread_count)
-                } else {
-                    chat.last_time.clone()
-                };
-                entries.push(SwitcherEntry {
-                    title: chat.name.clone(),
-                    subtitle: sub,
-                    badge,
-                    dot_color: acc_col,
-                    action: SwitcherAction::JumpChat {
-                        account_id: acc.id,
-                        chat_id: chat.id,
-                    },
-                });
+    // 1. Matching chats across ALL accounts (when in All mode)
+    if !msgs_only {
+        for acc in &app.accounts {
+            let acc_col = acc.color();
+            for chat in &acc.chats {
+                let name_match = q.is_empty()
+                    || chat.name.to_lowercase().contains(&q)
+                    || chat.phone.to_lowercase().contains(&q)
+                    || acc.name.to_lowercase().contains(&q);
+                if name_match {
+                    let preview = chat.last_preview();
+                    let sub = if preview.is_empty() {
+                        format!("{} · {}", acc.name, acc.provider.short_label())
+                    } else {
+                        format!("{} · {}", acc.name, preview)
+                    };
+                    let badge = if chat.unread_count > 0 {
+                        format!("{} unread", chat.unread_count)
+                    } else {
+                        chat.last_time.clone()
+                    };
+                    entries.push(SwitcherEntry {
+                        title: chat.name.clone(),
+                        subtitle: sub,
+                        badge,
+                        dot_color: acc_col,
+                        action: SwitcherAction::JumpChat {
+                            account_id: acc.id,
+                            chat_id: chat.id,
+                        },
+                    });
+                }
             }
         }
     }
 
-    // 2. Matching message contents across ALL accounts (when query has >= 2 chars)
-    if q.len() >= 2 {
+    // 2. Global message search across ALL chats & accounts with exact jump-to-message!
+    let min_msg_len = if msgs_only { 1 } else { 2 };
+    if q.len() >= min_msg_len {
         let mut msg_hits = 0usize;
         'acc_loop: for acc in &app.accounts {
             let acc_col = acc.color();
             for chat in &acc.chats {
+                let mut per_chat_hits = 0usize;
                 for m in chat.messages.iter().rev() {
                     let body_l = m.body.to_lowercase();
                     let file_l = m
@@ -1472,7 +1619,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         .unwrap_or_default();
                     if body_l.contains(&q) || file_l.contains(&q) {
                         let snippet: String = if !m.body.is_empty() {
-                            m.body.chars().take(72).collect()
+                            m.body.replace('\n', " ").chars().take(78).collect()
                         } else {
                             m.attachment
                                 .as_ref()
@@ -1484,89 +1631,118 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             subtitle: format!("{} · {}", acc.name, snippet),
                             badge: m.timestamp.clone(),
                             dot_color: acc_col,
-                            action: SwitcherAction::JumpChat {
+                            action: SwitcherAction::JumpMessage {
                                 account_id: acc.id,
                                 chat_id: chat.id,
+                                msg_id: m.id,
                             },
                         });
                         msg_hits += 1;
-                        if msg_hits >= 16 {
+                        per_chat_hits += 1;
+                        if msg_hits >= 40 {
                             break 'acc_loop;
                         }
-                        break; // at most 1 latest hit per chat to keep list scannable
+                        if per_chat_hits >= 5 {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Matching accounts
-    for acc in &app.accounts {
-        if q.is_empty()
-            || acc.name.to_lowercase().contains(&q)
-            || acc.provider.label().to_lowercase().contains(&q)
-        {
-            entries.push(SwitcherEntry {
-                title: format!("Switch to {}", acc.name),
-                subtitle: acc.provider.label().to_owned(),
-                badge: "Account".to_owned(),
-                dot_color: acc.color(),
-                action: SwitcherAction::JumpAccount { account_id: acc.id },
-            });
+    // 3. Matching accounts & quick commands (when in All mode)
+    if !msgs_only {
+        for acc in &app.accounts {
+            if q.is_empty()
+                || acc.name.to_lowercase().contains(&q)
+                || acc.provider.label().to_lowercase().contains(&q)
+            {
+                entries.push(SwitcherEntry {
+                    title: format!("Switch to {}", acc.name),
+                    subtitle: acc.provider.label().to_owned(),
+                    badge: "Account".to_owned(),
+                    dot_color: acc.color(),
+                    action: SwitcherAction::JumpAccount { account_id: acc.id },
+                });
+            }
         }
-    }
 
-    // 4. Quick commands
-    let commands = [
-        (
-            "Add New Account",
-            "WhatsApp, Teams, Telegram, Discord, Slack, iMessage & more",
-            "Ctrl+U",
-            SwitcherAction::AddAccount,
-        ),
-        (
-            "Accounts Overview Grid",
-            "Monitor all isolated accounts side-by-side",
-            "View",
-            SwitcherAction::AccountsGrid,
-        ),
-        (
-            "Open Settings",
-            "Appearance, Notifications, Tray, Downloads & About",
-            "Ctrl+P",
-            SwitcherAction::OpenSettings,
-        ),
-        (
-            "Cycle Theme (Obsidian / OLED / Daylight)",
-            "Switch color mode immediately",
-            "Theme",
-            SwitcherAction::ToggleTheme,
-        ),
-        (
-            "Toggle Do Not Disturb",
-            "Silence or restore notifications and sounds",
-            "DND",
-            SwitcherAction::ToggleDnd,
-        ),
-        (
-            "Check for Updates on GitHub",
-            "Check bariscetinbc/obsidian-chat for new releases",
-            "Update",
-            SwitcherAction::CheckUpdates,
-        ),
-    ];
-    for (title, sub, badge, action) in commands {
-        if q.is_empty()
-            || title.to_lowercase().contains(&q)
-            || sub.to_lowercase().contains(&q)
-        {
-            entries.push(SwitcherEntry {
-                title: title.to_owned(),
-                subtitle: sub.to_owned(),
-                badge: badge.to_owned(),
-                dot_color: palette.accent,
-                action,
-            });
+        let commands = [
+            (
+                "Add New Account",
+                "WhatsApp, Teams, Telegram, Discord, Slack, iMessage & more",
+                "Ctrl+U",
+                SwitcherAction::AddAccount,
+            ),
+            (
+                "Accounts Overview Grid",
+                "Monitor all isolated accounts side-by-side",
+                "View",
+                SwitcherAction::AccountsGrid,
+            ),
+            (
+                "Open Settings",
+                "Appearance, Notifications, Tray, Downloads & About",
+                "Ctrl+P",
+                SwitcherAction::OpenSettings,
+            ),
+            (
+                "Lock Obsidian Chat Now",
+                "Hide all chats and web apps behind your passcode",
+                "Ctrl+L",
+                SwitcherAction::LockWindow,
+            ),
+            (
+                "Toggle Privacy Blur Mode",
+                "Obscure chat names and messages until hovered",
+                "Ctrl+B",
+                SwitcherAction::TogglePrivacyBlur,
+            ),
+            (
+                "All Starred Messages",
+                "Browse and jump to every starred message across chats",
+                "Starred",
+                SwitcherAction::OpenStarred,
+            ),
+            (
+                "Unified Unread Inbox",
+                "View unread chats from all WhatsApp accounts in one list",
+                "Ctrl+I",
+                SwitcherAction::OpenUnifiedInbox,
+            ),
+            (
+                "Cycle Theme (Obsidian / OLED / Daylight)",
+                "Switch color mode immediately",
+                "Theme",
+                SwitcherAction::ToggleTheme,
+            ),
+            (
+                "Toggle Do Not Disturb",
+                "Silence or restore notifications and sounds",
+                "DND",
+                SwitcherAction::ToggleDnd,
+            ),
+            (
+                "Check for Updates on GitHub",
+                "Check bariscetinbc/obsidian-chat for new releases",
+                "Update",
+                SwitcherAction::CheckUpdates,
+            ),
+        ];
+        for (title, sub, badge, action) in commands {
+            if q.is_empty()
+                || title.to_lowercase().contains(&q)
+                || sub.to_lowercase().contains(&q)
+            {
+                entries.push(SwitcherEntry {
+                    title: title.to_owned(),
+                    subtitle: sub.to_owned(),
+                    badge: badge.to_owned(),
+                    dot_color: palette.accent,
+                    action,
+                });
+            }
         }
     }
 
@@ -1649,13 +1825,51 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                     .color(palette.dim),
                             );
                         });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for (is_msg_tab, label) in [(false, "All"), (true, "Messages")] {
+                                let active = app.quick_switcher_messages_only == is_msg_tab;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(if active {
+                                                    palette.on_accent
+                                                } else {
+                                                    palette.secondary
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            palette.accent
+                                        } else {
+                                            palette.surface
+                                        })
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.quick_switcher_messages_only = is_msg_tab;
+                                    app.quick_switcher_selected = 0;
+                                }
+                            }
+                            if app.quick_switcher_messages_only && q.is_empty() {
+                                ui.label(
+                                    RichText::new("Type any word to search across all chats")
+                                        .size(11.0)
+                                        .color(palette.dim),
+                                );
+                            }
+                        });
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
 
                         ScrollArea::vertical()
                             .id_salt("quick-switcher-results")
-                            .max_height((card_h - 90.0).max(120.0))
+                            .max_height((card_h - 118.0).max(120.0))
                             .show(ui, |ui| {
                                 if entries.is_empty() {
                                     ui.add_space(20.0);
@@ -1765,12 +1979,29 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     account_id,
                     chat_id,
                 } => app.jump_to_account_chat(account_id, Some(chat_id)),
+                SwitcherAction::JumpMessage {
+                    account_id,
+                    chat_id,
+                    msg_id,
+                } => app.jump_to_account_chat_msg(account_id, chat_id, msg_id),
                 SwitcherAction::JumpAccount { account_id } => {
                     app.jump_to_account_chat(account_id, None)
                 }
                 SwitcherAction::AddAccount => app.open_new_account_modal(),
                 SwitcherAction::AccountsGrid => app.set_view(MainView::AccountsGrid),
                 SwitcherAction::OpenSettings => app.set_view(MainView::Settings),
+                SwitcherAction::LockWindow => app.lock_now(),
+                SwitcherAction::TogglePrivacyBlur => {
+                    app.settings.privacy_blur = !app.settings.privacy_blur;
+                    app.dirty = true;
+                }
+                SwitcherAction::OpenStarred => {
+                    app.starred_view_open = true;
+                    app.starred_query.clear();
+                }
+                SwitcherAction::OpenUnifiedInbox => {
+                    app.unified_inbox_open = true;
+                }
                 SwitcherAction::ToggleTheme => {
                     app.settings.theme = match app.settings.theme {
                         crate::theme::ThemeMode::Obsidian => crate::theme::ThemeMode::PitchOled,
@@ -2622,20 +2853,24 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
     let Some((src_chat_id, src_msg_id)) = app.forward_target else {
         return;
     };
-    let preview: String = app
-        .active_account()
-        .and_then(|a| a.chats.iter().find(|c| c.id == src_chat_id))
-        .and_then(|c| c.messages.iter().find(|m| m.id == src_msg_id))
-        .map(|m| {
-            if !m.body.trim().is_empty() {
-                m.body.chars().take(80).collect()
-            } else if let Some(cap) = &m.media_caption {
-                format!("Media: {cap}")
-            } else {
-                "Media message".to_owned()
-            }
-        })
-        .unwrap_or_else(|| "Message".to_owned());
+    let batch_count = app.multi_forward_msgs.len();
+    let preview: String = if batch_count > 1 {
+        format!("Forwarding {batch_count} selected messages")
+    } else {
+        app.active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == src_chat_id))
+            .and_then(|c| c.messages.iter().find(|m| m.id == src_msg_id))
+            .map(|m| {
+                if !m.body.trim().is_empty() {
+                    m.body.chars().take(80).collect()
+                } else if let Some(cap) = &m.media_caption {
+                    format!("Media: {cap}")
+                } else {
+                    "Media message".to_owned()
+                }
+            })
+            .unwrap_or_else(|| "Message".to_owned())
+    };
 
     let query = app.forward_query.trim().to_lowercase();
     let targets: Vec<(u64, String, bool)> = app
@@ -2745,10 +2980,372 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
         });
 
     if let Some(target_cid) = chosen_chat {
-        app.forward_message_to_chat(target_cid);
+        if app.multi_forward_msgs.len() > 1 {
+            app.forward_selected_messages(src_chat_id, target_cid);
+        } else {
+            app.multi_forward_msgs.clear();
+            app.forward_message_to_chat(target_cid);
+        }
     } else if close_now {
         app.forward_target = None;
+        app.multi_forward_msgs.clear();
         app.forward_query.clear();
+    }
+}
+
+/// Dedicated All Starred Messages browser across every chat and account with jump-to-message.
+fn show_starred_messages_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    if !app.starred_view_open {
+        return;
+    }
+
+    let q = app.starred_query.trim().to_lowercase();
+    let mut items: Vec<(u64, u64, u64, String, String, String, String, String)> = Vec::new();
+    for acc in &app.accounts {
+        for chat in &acc.chats {
+            for m in chat.messages.iter().rev() {
+                if !m.starred {
+                    continue;
+                }
+                let text = if !m.body.trim().is_empty() {
+                    m.body.replace('\n', " ")
+                } else if let Some(att) = &m.attachment {
+                    format!("File: {}", att.filename)
+                } else if m.voice_note.is_some() {
+                    "Voice message".to_owned()
+                } else if let Some(cap) = &m.media_caption {
+                    cap.clone()
+                } else {
+                    "Media message".to_owned()
+                };
+                if !q.is_empty()
+                    && !text.to_lowercase().contains(&q)
+                    && !chat.name.to_lowercase().contains(&q)
+                    && !m.sender.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                items.push((
+                    acc.id,
+                    chat.id,
+                    m.id,
+                    acc.name.clone(),
+                    chat.name.clone(),
+                    m.sender.clone(),
+                    m.timestamp.clone(),
+                    text,
+                ));
+            }
+        }
+    }
+
+    let mut open = true;
+    let mut jump_to: Option<(u64, u64, u64)> = None;
+    let mut unstar_target: Option<(u64, u64, u64)> = None;
+
+    Window::new("All Starred Messages")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(520.0, 480.0))
+        .frame(
+            Frame::new()
+                .fill(palette.overlay)
+                .stroke(Stroke::new(1.2, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut app.starred_query)
+                        .desired_width(ui.available_width())
+                        .hint_text("Filter starred messages by text, sender, or chat…"),
+                );
+            });
+            ui.add_space(10.0);
+
+            ScrollArea::vertical()
+                .id_salt("starred-messages-scroll")
+                .max_height(390.0)
+                .show(ui, |ui| {
+                    if items.is_empty() {
+                        ui.add_space(36.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("No starred messages yet")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Right-click any message and choose Star message to save it here.")
+                                    .size(12.0)
+                                    .color(palette.secondary),
+                            );
+                        });
+                    } else {
+                        for (aid, cid, mid, acc_name, chat_name, sender, ts, body) in &items {
+                            let row = Frame::new()
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{sender}  in  {chat_name}"))
+                                                .size(12.2)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("Unstar")
+                                                            .size(10.5)
+                                                            .color(palette.secondary),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    unstar_target = Some((*aid, *cid, *mid));
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("{acc_name} · {ts}"))
+                                                        .size(10.5)
+                                                        .color(palette.accent),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    let prev_w = (ui.available_width() - 4.0).max(160.0);
+                                    let (pr, _) = ui.allocate_exact_size(vec2(prev_w, 18.0), Sense::hover());
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
+                                        pr.min,
+                                        prev_w,
+                                        body,
+                                        FontId::proportional(12.2),
+                                        palette.secondary,
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if row.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if row.clicked() {
+                                jump_to = Some((*aid, *cid, *mid));
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+        });
+
+    if !open {
+        app.starred_view_open = false;
+    }
+    if let Some((aid, cid, mid)) = unstar_target {
+        if let Some(m) = app
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == aid)
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == cid))
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
+        {
+            m.starred = false;
+            app.dirty = true;
+        }
+    }
+    if let Some((aid, cid, mid)) = jump_to {
+        app.starred_view_open = false;
+        app.jump_to_account_chat_msg(aid, cid, mid);
+    }
+}
+
+/// Unified Unread Inbox showing all unread conversations across every WhatsApp account in one list.
+fn show_unified_inbox_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    if !app.unified_inbox_open {
+        return;
+    }
+
+    let mut rows: Vec<(u64, u64, String, Color32, String, String, String, usize, i64)> = Vec::new();
+    for acc in &app.accounts {
+        let col = acc.color();
+        for chat in &acc.chats {
+            if chat.unread_count > 0 && !chat.archived {
+                rows.push((
+                    acc.id,
+                    chat.id,
+                    acc.name.clone(),
+                    col,
+                    chat.name.clone(),
+                    chat.last_preview(),
+                    chat.last_time.clone(),
+                    chat.unread_count,
+                    chat.last_timestamp_secs,
+                ));
+            }
+        }
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.8));
+
+    let mut open = true;
+    let mut jump_target: Option<(u64, u64)> = None;
+    let mut mark_all = false;
+
+    Window::new("Unified Unread Inbox")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(500.0, 460.0))
+        .frame(
+            Frame::new()
+                .fill(palette.overlay)
+                .stroke(Stroke::new(1.2, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} unread conversation(s) across all accounts", rows.len()))
+                        .size(12.2)
+                        .color(palette.secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !rows.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Mark All Read")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                    {
+                        mark_all = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            ScrollArea::vertical()
+                .id_salt("unified-inbox-scroll")
+                .max_height(380.0)
+                .show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("You're all caught up!")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Unread messages from all your WhatsApp accounts will appear here.")
+                                    .size(12.0)
+                                    .color(palette.secondary),
+                            );
+                        });
+                    } else {
+                        for (aid, cid, acc_name, acc_col, chat_name, preview, tm, cnt, _) in &rows {
+                            let row = Frame::new()
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (dr, _) =
+                                            ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                        ui.painter().circle_filled(dr.center(), 4.5, *acc_col);
+                                        ui.label(
+                                            RichText::new(chat_name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(acc_name)
+                                                .size(10.5)
+                                                .color(palette.dim),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                Frame::new()
+                                                    .fill(palette.accent)
+                                                    .corner_radius(CornerRadius::same(9))
+                                                    .inner_margin(Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(cnt.to_string())
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(palette.on_accent),
+                                                        );
+                                                    });
+                                                ui.label(
+                                                    RichText::new(tm)
+                                                        .size(10.5)
+                                                        .color(palette.secondary),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                    let prev_w = (ui.available_width() - 4.0).max(160.0);
+                                    let (pr, _) = ui.allocate_exact_size(vec2(prev_w, 18.0), Sense::hover());
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
+                                        pr.min,
+                                        prev_w,
+                                        preview,
+                                        FontId::proportional(12.0),
+                                        palette.secondary,
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if row.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if row.clicked() {
+                                jump_target = Some((*aid, *cid));
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+        });
+
+    if !open {
+        app.unified_inbox_open = false;
+    }
+    if mark_all {
+        app.mark_all_accounts_read();
+    }
+    if let Some((aid, cid)) = jump_target {
+        app.unified_inbox_open = false;
+        app.jump_to_account_chat(aid, Some(cid));
     }
 }
 

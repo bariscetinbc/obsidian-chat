@@ -97,6 +97,7 @@ impl eframe::App for ObsidianApp {
             .unwrap_or(true);
         let palette_key = (
             self.settings.theme,
+            self.settings.accent,
             (self.settings.darkness_depth * 1000.0).round() as u16,
             sys_dark,
         );
@@ -398,6 +399,8 @@ impl eframe::App for ObsidianApp {
         // is open so native child windows never obscure menus or dialogs.
         let overlay_blocking = self.locked
             || self.quick_switcher_open
+            || self.starred_view_open
+            || self.unified_inbox_open
             || self.shortcuts_open
             || self.downloads_open
             || self.phone_dialog.open
@@ -424,6 +427,29 @@ impl eframe::App for ObsidianApp {
         #[cfg(target_os = "linux")]
         if self.screenshot_path.is_none() && self.teams.is_wry_visible() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        // Track user activity and auto-lock after configured inactivity period
+        let had_user_activity = ctx.input(|i| {
+            i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                || !i.events.iter().all(|e| matches!(e, egui::Event::WindowFocused(_)))
+        });
+        if had_user_activity && !self.locked {
+            self.last_activity_at = std::time::Instant::now();
+        }
+        if self.settings.app_lock_enabled
+            && self.settings.app_lock_timeout_mins > 0
+            && !self.locked
+            && self.screenshot_path.is_none()
+        {
+            let timeout_secs = u64::from(self.settings.app_lock_timeout_mins) * 60;
+            if self.last_activity_at.elapsed().as_secs() >= timeout_secs {
+                self.lock_now();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs(15));
+            }
         }
 
         // Persist user changes cleanly
@@ -477,12 +503,16 @@ impl eframe::App for ObsidianApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.voice_recorder.cancel();
         self.teams.close_all();
         self.flush_save_sync();
     }
 }
 
 fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
+    if app.locked {
+        return;
+    }
     let (ctrl, alt) = ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -496,6 +526,11 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         } else if app.quick_switcher_open {
             app.quick_switcher_open = false;
             app.quick_switcher_query.clear();
+        } else if app.starred_view_open {
+            app.starred_view_open = false;
+            app.starred_query.clear();
+        } else if app.unified_inbox_open {
+            app.unified_inbox_open = false;
         } else if app.phone_dialog.open {
             app.phone_dialog.open = false;
         } else if app.account_form.open {
@@ -516,6 +551,15 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             }
         } else if app.replying_to.is_some() {
             app.replying_to = None;
+        } else if app.multi_select_mode {
+            app.multi_select_mode = false;
+            app.selected_msg_ids.clear();
+        } else if app.schedule_picker_open {
+            app.schedule_picker_open = false;
+        } else if app.quick_replies_open {
+            app.quick_replies_open = false;
+        } else if app.voice_recorder.is_recording() || app.recorded_voice_preview.is_some() {
+            app.cancel_voice_recording();
         } else if app.conv_search_open {
             app.conv_search_open = false;
             app.conv_search_query.clear();
@@ -566,6 +610,16 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F)) && app.view == MainView::Chats {
             app.conv_search_open = !app.conv_search_open;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            app.lock_now();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            app.settings.privacy_blur = !app.settings.privacy_blur;
+            app.dirty = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::I)) {
+            app.unified_inbox_open = !app.unified_inbox_open;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
             app.shortcuts_open = !app.shortcuts_open;

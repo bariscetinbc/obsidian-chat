@@ -26,7 +26,7 @@ use whatsapp_rust::{
 
 use crate::model::{
     DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, QuotedReply,
-    VoiceNote,
+    SharedContact, SharedLocation, SharedPoll, VoiceNote,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +92,12 @@ pub struct LiveMessageData {
     pub voice_note: Option<VoiceNote>,
     #[serde(default)]
     pub reply_to: Option<QuotedReply>,
+    #[serde(default)]
+    pub location: Option<SharedLocation>,
+    #[serde(default)]
+    pub contact_card: Option<SharedContact>,
+    #[serde(default)]
+    pub poll: Option<SharedPoll>,
     #[serde(default)]
     pub delivered_by: Vec<String>,
     #[serde(default)]
@@ -419,6 +425,14 @@ pub enum LiveCommand {
         mimetype: String,
         caption: Option<String>,
         is_image: bool,
+    },
+    SendVoiceNote {
+        account_id: u64,
+        local_msg_id: u64,
+        jid: String,
+        bytes: Vec<u8>,
+        duration_secs: u32,
+        waveform: Vec<u8>,
     },
     DownloadMedia {
         account_id: u64,
@@ -938,6 +952,100 @@ impl LiveManager {
                                                             wa_id: None,
                                                             ok: false,
                                                             error: Some(format!("Upload failed: {err}")),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: None,
+                                                    ok: false,
+                                                    error: Some(format!("Invalid recipient JID: {err}")),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SendVoiceNote {
+                                account_id,
+                                local_msg_id,
+                                jid,
+                                bytes,
+                                duration_secs,
+                                waveform,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let parsed: Result<Jid, _> = jid.parse();
+                                        match parsed {
+                                            Ok(target) => {
+                                                let file_len = bytes.len() as u64;
+                                                match client
+                                                    .upload(bytes, MediaType::Audio, UploadOptions::default())
+                                                    .await
+                                                {
+                                                    Ok(up) => {
+                                                        let mut am = wa::message::AudioMessage::default();
+                                                        am.url = Some(up.url);
+                                                        am.direct_path = Some(up.direct_path);
+                                                        am.media_key = Some(up.media_key.to_vec());
+                                                        am.file_sha256 = Some(up.file_sha256.to_vec());
+                                                        am.file_enc_sha256 =
+                                                            Some(up.file_enc_sha256.to_vec());
+                                                        am.file_length = Some(up.file_length.max(file_len));
+                                                        am.media_key_timestamp =
+                                                            Some(up.media_key_timestamp);
+                                                        am.mimetype =
+                                                            Some("audio/ogg; codecs=opus".to_owned());
+                                                        am.ptt = Some(true);
+                                                        am.seconds = Some(duration_secs.max(1));
+                                                        if !waveform.is_empty() {
+                                                            am.waveform = Some(waveform);
+                                                        }
+                                                        let mut wa_msg = wa::Message::default();
+                                                        wa_msg.audio_message = MessageField::some(am);
+                                                        match client.send_message(target, wa_msg).await {
+                                                            Ok(res) => emit(
+                                                                &tx,
+                                                                &wk,
+                                                                LiveEvent::MessageSent {
+                                                                    account_id,
+                                                                    local_msg_id,
+                                                                    wa_id: Some(res.message_id.to_string()),
+                                                                    ok: true,
+                                                                    error: None,
+                                                                },
+                                                            ),
+                                                            Err(err) => emit(
+                                                                &tx,
+                                                                &wk,
+                                                                LiveEvent::MessageSent {
+                                                                    account_id,
+                                                                    local_msg_id,
+                                                                    wa_id: None,
+                                                                    ok: false,
+                                                                    error: Some(err.to_string()),
+                                                                },
+                                                            ),
+                                                        }
+                                                    }
+                                                    Err(err) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::MessageSent {
+                                                            account_id,
+                                                            local_msg_id,
+                                                            wa_id: None,
+                                                            ok: false,
+                                                            error: Some(format!("Voice upload failed: {err}")),
                                                         },
                                                     ),
                                                 }
@@ -2138,6 +2246,7 @@ impl EventHandler for BridgeEventHandler {
                             let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
                             let reply_to =
                                 extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
+                            let (location, contact_card, poll) = extract_wa_rich_cards(wa_msg);
                             let mut reaction_counts: Vec<(String, usize)> = Vec::new();
                             for r in &info.reactions {
                                 if let Some(em) = r.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2176,6 +2285,9 @@ impl EventHandler for BridgeEventHandler {
                                 attachment: extracted.attachment,
                                 voice_note: extracted.voice_note,
                                 reply_to,
+                                location,
+                                contact_card,
+                                poll,
                                 delivered_by,
                                 read_by,
                                 reactions,
@@ -2436,6 +2548,7 @@ impl EventHandler for BridgeEventHandler {
                         .map(|j| j.to_non_ad().to_string())
                         .filter(|s| s != &sender_jid_str);
                     let reply_to = extract_wa_quoted_reply(&inbound.message, &chat_name, None);
+                    let (location, contact_card, poll) = extract_wa_rich_cards(&inbound.message);
                     let live_msg = LiveMessageData {
                         wa_id,
                         sender,
@@ -2456,6 +2569,9 @@ impl EventHandler for BridgeEventHandler {
                         attachment: extracted.attachment,
                         voice_note: extracted.voice_note,
                         reply_to,
+                        location,
+                        contact_card,
+                        poll,
                         delivered_by: Vec::new(),
                         read_by: Vec::new(),
                         reactions: Vec::new(),
@@ -2748,6 +2864,87 @@ fn extract_wa_quoted_reply(
         wa_id: ctx_info.stanza_id.clone(),
         participant,
     })
+}
+
+fn extract_vcard_phone(vcard: &str) -> Option<String> {
+    for line in vcard.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("TEL") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let phone = val.trim();
+                if !phone.is_empty() {
+                    return Some(phone.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_wa_rich_cards(
+    msg: &wa::Message,
+) -> (Option<SharedLocation>, Option<SharedContact>, Option<SharedPoll>) {
+    let base = msg.get_base_message();
+
+    let location = if let Some(loc) = base.location_message.as_option() {
+        match (loc.degrees_latitude, loc.degrees_longitude) {
+            (Some(lat), Some(lon)) => Some(SharedLocation {
+                lat,
+                lon,
+                name: loc.name.clone().filter(|s| !s.trim().is_empty()),
+                address: loc.address.clone().filter(|s| !s.trim().is_empty()),
+            }),
+            _ => None,
+        }
+    } else if let Some(loc) = base.live_location_message.as_option() {
+        match (loc.degrees_latitude, loc.degrees_longitude) {
+            (Some(lat), Some(lon)) => Some(SharedLocation {
+                lat,
+                lon,
+                name: loc
+                    .caption
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Some("Live Location".to_owned())),
+                address: None,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let contact_card = base.contact_message.as_option().map(|c| {
+        let name = c
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Contact".to_owned());
+        let phone = c.vcard.as_deref().and_then(extract_vcard_phone);
+        SharedContact { name, phone }
+    });
+
+    let poll = base
+        .poll_creation_message
+        .as_option()
+        .or_else(|| base.poll_creation_message_v2.as_option())
+        .or_else(|| base.poll_creation_message_v3.as_option())
+        .map(|p| {
+            let question = p
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Poll".to_owned());
+            let options = p
+                .options
+                .iter()
+                .filter_map(|o| o.option_name.clone().filter(|s| !s.trim().is_empty()))
+                .collect();
+            SharedPoll { question, options }
+        });
+
+    (location, contact_card, poll)
 }
 
 fn describe_wa_message(msg: &wa::Message) -> Option<String> {

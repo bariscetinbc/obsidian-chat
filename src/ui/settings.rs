@@ -471,6 +471,30 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     move_req = Some((idx, idx - 1));
                                 }
                             }
+                            ui.label(RichText::new("Tone").size(11.5).color(palette.dim));
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(acc.notify_sound.label())
+                                            .size(11.0)
+                                            .color(palette.text),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Click to cycle notification sound for this account")
+                                .clicked()
+                            {
+                                let all = crate::model::NotificationTone::all();
+                                let cur = all
+                                    .iter()
+                                    .position(|&t| t == acc.notify_sound)
+                                    .unwrap_or(0);
+                                acc.notify_sound = all[(cur + 1) % all.len()];
+                                crate::desktop_services::play_notification_tone(acc.notify_sound);
+                                changed = true;
+                            }
                             ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
                             if toggle_switch(ui, palette, &mut acc.muted).changed() {
                                 changed = true;
@@ -562,6 +586,47 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .color(palette.secondary),
             );
         });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Accent color").size(13.0).color(palette.text));
+            ui.add_space(6.0);
+            for &preset in crate::theme::AccentPreset::all() {
+                let is_sel = app.settings.accent == preset;
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(r.center(), 9.0, preset.swatch());
+                if is_sel {
+                    ui.painter().circle_stroke(
+                        r.center(),
+                        11.5,
+                        Stroke::new(2.0, palette.text),
+                    );
+                }
+                if resp.on_hover_text(preset.label()).clicked() {
+                    app.settings.accent = preset;
+                    app.dirty = true;
+                }
+            }
+        });
+
+        toggle_row(
+            ui,
+            palette,
+            "Show subtle chat wallpaper pattern",
+            "Display the signature dark doodle texture behind chat messages (turn off for a pure solid dark canvas).",
+            &mut app.settings.show_chat_doodle,
+            &mut app.dirty,
+        );
+        toggle_row(
+            ui,
+            palette,
+            "Compact chat list density",
+            "Use tighter row spacing in the sidebar to fit more conversations on smaller screens.",
+            &mut app.settings.compact_density,
+            &mut app.dirty,
+        );
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Bubble style").size(13.0).color(palette.text));
@@ -726,11 +791,40 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.dirty,
         );
         if ui.button("Send Test Notification").clicked() {
-            app.push_toast(
-                "Notifications Active",
-                "Desktop notification banners are enabled for this profile.",
-                "System",
-            );
+            let active_target = app
+                .active_account()
+                .and_then(|a| a.active_chat_id.map(|cid| (a.id, cid, a.name.clone())));
+            if let Some((aid, cid, acc_name)) = active_target {
+                app.push_message_toast(
+                    "Notifications Active",
+                    "Try replying right from this notification!",
+                    acc_name,
+                    aid,
+                    cid,
+                );
+                if let Some(hub) = &app.notif_hub {
+                    hub.notify(
+                        "Obsidian Chat · Notifications Active".to_owned(),
+                        "Desktop notifications with inline reply are ready.".to_owned(),
+                        Some((aid, cid)),
+                        "Type a quick reply…".to_owned(),
+                    );
+                }
+            } else {
+                app.push_toast(
+                    "Notifications Active",
+                    "Desktop notification banners are enabled for this profile.",
+                    "System",
+                );
+                if let Some(hub) = &app.notif_hub {
+                    hub.notify(
+                        "Obsidian Chat · Notifications Active".to_owned(),
+                        "Desktop notification banners are enabled.".to_owned(),
+                        None,
+                        String::new(),
+                    );
+                }
+            }
         }
     });
 
@@ -807,11 +901,59 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             {
                 app.dirty = true;
             }
-            if ui.button("Lock Window Now").clicked() {
-                app.locked = true;
-                app.lock_pin_input.clear();
+            if ui
+                .button("Lock Window Now (Ctrl+L)")
+                .clicked()
+            {
+                app.lock_now();
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Auto-lock after inactivity")
+                    .size(12.5)
+                    .color(palette.secondary),
+            );
+            for (mins, label) in [
+                (0u32, "Off"),
+                (1, "1 min"),
+                (5, "5 min"),
+                (15, "15 min"),
+                (30, "30 min"),
+            ] {
+                let selected = app.settings.app_lock_timeout_mins == mins;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).size(11.5).color(if selected {
+                            palette.on_accent
+                        } else {
+                            palette.text
+                        }))
+                        .fill(if selected {
+                            palette.accent
+                        } else {
+                            palette.surface
+                        })
+                        .stroke(Stroke::new(1.0, palette.outline))
+                        .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    app.settings.app_lock_timeout_mins = mins;
+                    app.last_activity_at = std::time::Instant::now();
+                    app.dirty = true;
+                }
+            }
+        });
+        toggle_row(
+            ui,
+            palette,
+            "Privacy Blur Mode (Ctrl+B)",
+            "Obscure chat names, previews, and messages until you hover over them — ideal when sharing your screen.",
+            &mut app.settings.privacy_blur,
+            &mut app.dirty,
+        );
         toggle_row(
             ui,
             palette,
@@ -820,6 +962,47 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             &mut app.settings.send_read_receipts,
             &mut app.dirty,
         );
+    });
+
+    settings_card(ui, palette, "Backup & Restore", |ui| {
+        ui.label(
+            RichText::new("Export your settings, quick replies, scheduled messages, reminders, and local chat archive into a single file to move to another computer.")
+                .size(12.0)
+                .color(palette.secondary),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Export Backup (.json)")
+                            .size(12.0)
+                            .strong()
+                            .color(palette.on_accent),
+                    )
+                    .fill(palette.accent)
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                app.export_backup();
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Restore from Backup…")
+                            .size(12.0)
+                            .color(palette.text),
+                    )
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.outline_strong))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                app.start_restore_backup();
+            }
+        });
     });
 
     settings_card(ui, palette, "Downloads & Embedded Web Apps Proxy", |ui| {

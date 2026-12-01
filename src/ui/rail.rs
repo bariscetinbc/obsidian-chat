@@ -55,6 +55,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else {
                             app.link_status(a.id).is_connected() || !a.chats.is_empty()
                         };
+                        let unread = if a.provider.is_web_app() {
+                            app.teams.unread_count(a.id)
+                        } else {
+                            a.unread_total()
+                        };
                         (
                             a.id,
                             a.provider,
@@ -62,7 +67,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             a.color(),
                             a.enabled,
                             a.muted,
-                            a.unread_total(),
+                            unread,
                             logged_in,
                         )
                     })
@@ -465,28 +470,41 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
 
                 // Push bottom utilities to the foot of the rail
-                let bottom_cluster_h = 282.0;
+                let bottom_cluster_h = 318.0;
                 let spare = (ui.available_height() - bottom_cluster_h).max(8.0);
                 ui.add_space(spare);
 
-                let starred_lit =
-                    app.view == MainView::Chats && app.chat_filter == ChatFilter::Starred;
+                if icon_button(
+                    ui,
+                    palette,
+                    Icon::Shield,
+                    34.0,
+                    app.settings.privacy_blur,
+                    if app.settings.privacy_blur {
+                        "Privacy Blur ON (Ctrl+B to reveal)"
+                    } else {
+                        "Privacy Blur Mode (Ctrl+B)"
+                    },
+                )
+                .clicked()
+                {
+                    app.settings.privacy_blur = !app.settings.privacy_blur;
+                    app.dirty = true;
+                }
+                ui.add_space(3.0);
+
                 if icon_button(
                     ui,
                     palette,
                     Icon::Star,
                     34.0,
-                    starred_lit,
-                    "Starred messages",
+                    app.starred_view_open,
+                    "All Starred Messages",
                 )
                 .clicked()
                 {
-                    app.set_view(MainView::Chats);
-                    app.chat_filter = if starred_lit {
-                        ChatFilter::All
-                    } else {
-                        ChatFilter::Starred
-                    };
+                    app.starred_view_open = !app.starred_view_open;
+                    app.starred_query.clear();
                 }
                 ui.add_space(3.0);
 

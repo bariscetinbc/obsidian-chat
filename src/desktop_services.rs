@@ -6,7 +6,7 @@
 //! - System Tray icon (Linux `ksni` StatusNotifierItem + Windows/macOS `tray-icon`)
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 /// Canonical FreeDesktop / Wayland `app_id` so KDE Plasma, GNOME, and other Linux taskbars
 /// always resolve the exact Obsidian Messages crystal icon (matching the status-bar tray icon).
@@ -119,6 +119,255 @@ pub fn format_window_title(unread_total: usize) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum NotificationReplyEvent {
+    InlineReply {
+        account_id: u64,
+        chat_id: u64,
+        text: String,
+    },
+    OpenChat {
+        account_id: u64,
+        chat_id: u64,
+    },
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct DesktopNotifyReq {
+    title: String,
+    body: String,
+    reply_target: Option<(u64, u64)>,
+    reply_placeholder: String,
+}
+
+/// Interactive desktop notification hub.
+/// On Linux (KDE Plasma / GNOME / freedesktop.org), sends notifications over D-Bus
+/// `org.freedesktop.Notifications` with native `inline-reply` and `default` open actions
+/// so the user can type and send replies directly from OS notification popups!
+pub struct DesktopNotificationHub {
+    req_tx: mpsc::Sender<DesktopNotifyReq>,
+    evt_rx: mpsc::Receiver<NotificationReplyEvent>,
+}
+
+impl DesktopNotificationHub {
+    pub fn spawn(waker: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<DesktopNotifyReq>();
+        let (evt_tx, evt_rx) = mpsc::channel::<NotificationReplyEvent>();
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::thread::Builder::new()
+                .name("obsidian-dbus-notify".to_owned())
+                .spawn(move || {
+                    run_linux_dbus_notify_loop(req_rx, evt_tx, waker);
+                });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (evt_tx, waker);
+            let _ = std::thread::Builder::new()
+                .name("obsidian-notify-fwd".to_owned())
+                .spawn(move || {
+                    while let Ok(req) = req_rx.recv() {
+                        send_os_notification(req.title, req.body);
+                    }
+                });
+        }
+
+        Self { req_tx, evt_rx }
+    }
+
+    pub fn notify(
+        &self,
+        title: String,
+        body: String,
+        reply_target: Option<(u64, u64)>,
+        reply_placeholder: String,
+    ) {
+        let _ = self.req_tx.send(DesktopNotifyReq {
+            title,
+            body,
+            reply_target,
+            reply_placeholder,
+        });
+    }
+
+    pub fn poll_events(&self) -> Vec<NotificationReplyEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.evt_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_dbus_notify_loop(
+    req_rx: mpsc::Receiver<DesktopNotifyReq>,
+    evt_tx: mpsc::Sender<NotificationReplyEvent>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    use dbus::arg::{RefArg, Variant};
+    use dbus::blocking::Connection;
+    use dbus::message::MatchRule;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let Ok(conn) = Connection::new_session() else {
+        while let Ok(req) = req_rx.recv() {
+            send_os_notification(req.title, req.body);
+        }
+        return;
+    };
+
+    let targets: Arc<Mutex<HashMap<u32, (u64, u64)>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    // Listen for KDE / freedesktop.org inline replies (`NotificationReplied(u32, String)`)
+    let mut reply_rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationReplied");
+    reply_rule.path = Some("/org/freedesktop/Notifications".into());
+    {
+        let targets_c = Arc::clone(&targets);
+        let tx_c = evt_tx.clone();
+        let waker_c = waker.clone();
+        let _ = conn.add_match(reply_rule, move |_: (), _conn, msg| {
+            if let (Some(nid), Some(text)) = msg.get2::<u32, String>() {
+                let target = targets_c.lock().ok().and_then(|mut m| m.remove(&nid));
+                let trimmed = text.trim().to_owned();
+                if let Some((account_id, chat_id)) = target {
+                    if !trimmed.is_empty() {
+                        let _ = tx_c.send(NotificationReplyEvent::InlineReply {
+                            account_id,
+                            chat_id,
+                            text: trimmed,
+                        });
+                        if let Some(w) = &waker_c {
+                            w();
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    // Listen for notification click / "default" open action (`ActionInvoked(u32, String)`)
+    let mut action_rule = MatchRule::new_signal("org.freedesktop.Notifications", "ActionInvoked");
+    action_rule.path = Some("/org/freedesktop/Notifications".into());
+    {
+        let targets_c = Arc::clone(&targets);
+        let tx_c = evt_tx.clone();
+        let waker_c = waker.clone();
+        let _ = conn.add_match(action_rule, move |_: (), _conn, msg| {
+            if let (Some(nid), Some(action)) = msg.get2::<u32, String>() {
+                if action == "default" {
+                    let target = targets_c.lock().ok().and_then(|m| m.get(&nid).copied());
+                    if let Some((account_id, chat_id)) = target {
+                        let _ = tx_c.send(NotificationReplyEvent::OpenChat {
+                            account_id,
+                            chat_id,
+                        });
+                        if let Some(w) = &waker_c {
+                            w();
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    // Clean up closed notification IDs
+    let mut closed_rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationClosed");
+    closed_rule.path = Some("/org/freedesktop/Notifications".into());
+    {
+        let targets_c = Arc::clone(&targets);
+        let _ = conn.add_match(closed_rule, move |_: (), _conn, msg| {
+            if let Some(nid) = msg.get1::<u32>() {
+                if let Ok(mut map) = targets_c.lock() {
+                    map.remove(&nid);
+                }
+            }
+            true
+        });
+    }
+
+    let icon_str = linux_desktop_icon_png_path()
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "obsidian-chat".to_owned());
+
+    loop {
+        let mut disconnected = false;
+        loop {
+            match req_rx.try_recv() {
+                Ok(req) => {
+                    let proxy = conn.with_proxy(
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        Duration::from_millis(1200),
+                    );
+                    let actions: Vec<&str> = if req.reply_target.is_some() {
+                        vec!["default", "Open", "inline-reply", "Reply"]
+                    } else {
+                        vec!["default", "Open"]
+                    };
+                    let mut hints: HashMap<&str, Variant<Box<dyn RefArg>>> = HashMap::new();
+                    hints.insert(
+                        "desktop-entry",
+                        Variant(Box::new("obsidian-chat".to_owned())),
+                    );
+                    hints.insert("category", Variant(Box::new("im.received".to_owned())));
+                    if req.reply_target.is_some() {
+                        hints.insert(
+                            "x-kde-reply-placeholder-text",
+                            Variant(Box::new(req.reply_placeholder.clone())),
+                        );
+                    }
+                    let res: Result<(u32,), dbus::Error> = proxy.method_call(
+                        "org.freedesktop.Notifications",
+                        "Notify",
+                        (
+                            "Obsidian Chat",
+                            0u32,
+                            icon_str.as_str(),
+                            req.title.as_str(),
+                            req.body.as_str(),
+                            actions,
+                            hints,
+                            6000i32,
+                        ),
+                    );
+                    match res {
+                        Ok((nid,)) => {
+                            if let Some(target) = req.reply_target {
+                                if let Ok(mut map) = targets.lock() {
+                                    if map.len() > 64 {
+                                        map.clear();
+                                    }
+                                    map.insert(nid, target);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            send_os_notification(req.title, req.body);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            break;
+        }
+        let _ = conn.process(Duration::from_millis(90));
+    }
+}
+
 /// Fires a native OS notification in a background thread so the UI never blocks.
 pub fn send_os_notification(title: String, body: String) {
     #[cfg(target_os = "android")]
@@ -183,24 +432,47 @@ pub fn send_os_notification(title: String, body: String) {
     }
 }
 
-/// Plays a subtle native OS message chime on a background thread.
-pub fn play_notification_sound() {
+/// Plays a selectable per-account notification sound tone on a background thread.
+pub fn play_notification_tone(tone: crate::model::NotificationTone) {
+    use crate::model::NotificationTone;
+    if matches!(tone, NotificationTone::Silent) {
+        return;
+    }
     #[cfg(target_os = "android")]
-    return;
+    {
+        let _ = tone;
+        return;
+    }
     #[cfg(not(target_os = "android"))]
     {
         let _ = std::thread::Builder::new()
             .name("obsidian-os-sound".to_owned())
-            .spawn(|| {
+            .spawn(move || {
                 #[cfg(target_os = "linux")]
                 {
-                    let sounds = [
-                        "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
-                        "/usr/share/sounds/freedesktop/stereo/message.oga",
-                        "/usr/share/sounds/freedesktop/stereo/bell.oga",
-                        "/usr/share/sounds/ocean/stereo/message-new-instant.oga",
-                        "/usr/share/sounds/Oxygen-Im-New-Mail.ogg",
-                    ];
+                    let sounds: &[&str] = match tone {
+                        NotificationTone::Default => &[
+                            "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
+                            "/usr/share/sounds/freedesktop/stereo/message.oga",
+                            "/usr/share/sounds/ocean/stereo/message-new-instant.oga",
+                        ],
+                        NotificationTone::Chime => &[
+                            "/usr/share/sounds/freedesktop/stereo/complete.oga",
+                            "/usr/share/sounds/ocean/stereo/outcome-success.oga",
+                            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                        ],
+                        NotificationTone::Ping => &[
+                            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                            "/usr/share/sounds/ocean/stereo/bell.oga",
+                            "/usr/share/sounds/freedesktop/stereo/dialog-information.oga",
+                        ],
+                        NotificationTone::Soft => &[
+                            "/usr/share/sounds/freedesktop/stereo/message.oga",
+                            "/usr/share/sounds/freedesktop/stereo/dialog-information.oga",
+                            "/usr/share/sounds/ocean/stereo/message-new-instant.oga",
+                        ],
+                        NotificationTone::Silent => return,
+                    };
                     if let Some(path) = sounds.iter().find(|p| Path::new(p).is_file()) {
                         for player in ["paplay", "pw-play"] {
                             if std::process::Command::new(player)
@@ -216,8 +488,14 @@ pub fn play_notification_sound() {
                             }
                         }
                     }
+                    let event_id = match tone {
+                        NotificationTone::Chime => "complete",
+                        NotificationTone::Ping => "bell",
+                        NotificationTone::Soft => "dialog-information",
+                        _ => "message-new-instant",
+                    };
                     let _ = std::process::Command::new("canberra-gtk-play")
-                        .args(["-i", "message-new-instant"])
+                        .args(["-i", event_id])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -225,8 +503,14 @@ pub fn play_notification_sound() {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    let sound_file = match tone {
+                        NotificationTone::Chime => "/System/Library/Sounds/Hero.aiff",
+                        NotificationTone::Ping => "/System/Library/Sounds/Ping.aiff",
+                        NotificationTone::Soft => "/System/Library/Sounds/Pop.aiff",
+                        _ => "/System/Library/Sounds/Glass.aiff",
+                    };
                     let _ = std::process::Command::new("afplay")
-                        .arg("/System/Library/Sounds/Glass.aiff")
+                        .arg(sound_file)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -234,14 +518,15 @@ pub fn play_notification_sound() {
                 }
                 #[cfg(target_os = "windows")]
                 {
+                    let sys_snd = match tone {
+                        NotificationTone::Chime => "Exclamation",
+                        NotificationTone::Ping => "Beep",
+                        NotificationTone::Soft => "Question",
+                        _ => "Asterisk",
+                    };
+                    let cmd = format!("[System.Media.SystemSounds]::{sys_snd}.Play()");
                     let _ = std::process::Command::new("powershell")
-                        .args([
-                            "-NoProfile",
-                            "-WindowStyle",
-                            "Hidden",
-                            "-Command",
-                            "[System.Media.SystemSounds]::Asterisk.Play()",
-                        ])
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -354,6 +639,234 @@ impl AudioPlayer {
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Records real microphone voice messages as WhatsApp-native OGG Opus files.
+#[derive(Default)]
+pub struct VoiceRecorder {
+    #[cfg(not(target_os = "android"))]
+    child: Option<std::process::Child>,
+    #[cfg(not(target_os = "android"))]
+    output_path: Option<PathBuf>,
+    started_at: Option<std::time::Instant>,
+}
+
+impl VoiceRecorder {
+    pub fn is_recording(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    pub fn elapsed_secs(&self) -> u32 {
+        self.started_at
+            .map(|t| t.elapsed().as_secs() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Generates smooth animated waveform bars while recording.
+    pub fn live_bars(&self) -> Vec<u8> {
+        let elapsed_ms = self
+            .started_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let phase = (elapsed_ms / 110) as usize;
+        (0..28)
+            .map(|i| {
+                let v = (((i + phase) * 37) % 100) as f32 * 0.0628;
+                let amp = (v.sin().abs() * 0.65 + (v * 2.1).cos().abs() * 0.35).clamp(0.18, 0.96);
+                (amp * 92.0) as u8
+            })
+            .collect()
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        self.cancel();
+        #[cfg(target_os = "android")]
+        {
+            Err("Microphone recording is available on desktop builds.".to_owned())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let dir = crate::model::app_data_dir().join("voice_recordings");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not prepare recordings folder: {e}"))?;
+            let ts = chrono::Utc::now().timestamp_millis();
+            let out_path = dir.join(format!("voice_{ts}.ogg"));
+            let out_str = out_path.to_string_lossy().to_string();
+
+            #[cfg(target_os = "linux")]
+            let attempts: &[(&str, Vec<String>)] = &[
+                (
+                    "ffmpeg",
+                    vec![
+                        "-y".into(),
+                        "-loglevel".into(),
+                        "error".into(),
+                        "-f".into(),
+                        "pulse".into(),
+                        "-i".into(),
+                        "default".into(),
+                        "-ac".into(),
+                        "1".into(),
+                        "-ar".into(),
+                        "16000".into(),
+                        "-c:a".into(),
+                        "libopus".into(),
+                        "-b:a".into(),
+                        "24k".into(),
+                        out_str.clone(),
+                    ],
+                ),
+                (
+                    "ffmpeg",
+                    vec![
+                        "-y".into(),
+                        "-loglevel".into(),
+                        "error".into(),
+                        "-f".into(),
+                        "alsa".into(),
+                        "-i".into(),
+                        "default".into(),
+                        "-ac".into(),
+                        "1".into(),
+                        "-ar".into(),
+                        "16000".into(),
+                        "-c:a".into(),
+                        "libopus".into(),
+                        "-b:a".into(),
+                        "24k".into(),
+                        out_str.clone(),
+                    ],
+                ),
+            ];
+            #[cfg(target_os = "macos")]
+            let attempts: &[(&str, Vec<String>)] = &[(
+                "ffmpeg",
+                vec![
+                    "-y".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-f".into(),
+                    "avfoundation".into(),
+                    "-i".into(),
+                    ":0".into(),
+                    "-ac".into(),
+                    "1".into(),
+                    "-ar".into(),
+                    "16000".into(),
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    "24k".into(),
+                    out_str.clone(),
+                ],
+            )];
+            #[cfg(target_os = "windows")]
+            let attempts: &[(&str, Vec<String>)] = &[(
+                "ffmpeg",
+                vec![
+                    "-y".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-f".into(),
+                    "dshow".into(),
+                    "-i".into(),
+                    "audio=default".into(),
+                    "-ac".into(),
+                    "1".into(),
+                    "-ar".into(),
+                    "16000".into(),
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    "24k".into(),
+                    out_str.clone(),
+                ],
+            )];
+
+            for (bin, args) in attempts {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.args(args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
+                    // Verify ffmpeg didn't immediately fail (e.g. bad input device)
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    if matches!(child.try_wait(), Ok(None)) {
+                        self.child = Some(child);
+                        self.output_path = Some(out_path);
+                        self.started_at = Some(std::time::Instant::now());
+                        return Ok(());
+                    }
+                    let _ = child.wait();
+                }
+            }
+            let _ = std::fs::remove_file(&out_path);
+            Err("Could not start microphone recording (make sure ffmpeg and a microphone are available).".to_owned())
+        }
+    }
+
+    /// Gracefully stops recording so OGG Opus headers flush cleanly, returning `(path, duration_secs, bars)`.
+    pub fn stop(&mut self) -> Option<(PathBuf, u32, Vec<u8>)> {
+        let dur = self.elapsed_secs().max(1);
+        let bars = self.live_bars();
+        self.started_at = None;
+        #[cfg(target_os = "android")]
+        {
+            let _ = (dur, bars);
+            None
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(mut ch) = self.child.take() {
+                if let Some(mut stdin) = ch.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(b"q\n");
+                    let _ = stdin.flush();
+                }
+                for _ in 0..24 {
+                    if matches!(ch.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+                if matches!(ch.try_wait(), Ok(None)) {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            }
+            let path = self.output_path.take()?;
+            let ok = std::fs::metadata(&path)
+                .map(|m| m.len() > 128)
+                .unwrap_or(false);
+            if ok {
+                Some((path, dur, bars))
+            } else {
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.started_at = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(mut ch) = self.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            if let Some(path) = self.output_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl Drop for VoiceRecorder {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -851,3 +1364,139 @@ mod tray_imp {
 }
 
 pub use tray_imp::TrayManager;
+
+#[derive(Clone, Debug)]
+pub struct LinkPreview {
+    pub url: String,
+    pub domain: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+fn extract_domain(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn extract_meta_content(html: &str, key: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let needle = key.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<meta") {
+        let tag_start = search_from + rel;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel + 1;
+        let tag_l = &lower[tag_start..tag_end];
+        let tag_orig = &html[tag_start..tag_end];
+        if tag_l.contains(&needle) {
+            if let Some(c_pos) = tag_l.find("content=") {
+                let after = &tag_orig[c_pos + 8..];
+                let quote = after.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &after[1..];
+                    if let Some(end_q) = inner.find(quote) {
+                        let val = decode_html_entities(inner[..end_q].trim());
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+        }
+        search_from = tag_end;
+    }
+    None
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let open_end = lower[start..].find('>')? + start + 1;
+    let close = lower[open_end..].find("</title>")? + open_end;
+    let raw = html[open_end..close].trim();
+    let cleaned = decode_html_entities(&raw.split_whitespace().collect::<Vec<_>>().join(" "));
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Fetches a lightweight OpenGraph / HTML title preview for a shared URL (safe 3s timeout, 96KB cap).
+pub fn fetch_link_preview_sync(url: &str) -> Option<LinkPreview> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return None;
+    }
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(3)))
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 (compatible; ObsidianChat/1.3)")
+        .header("Accept", "text/html,application/xhtml+xml")
+        .call()
+        .ok()?;
+    let ctype = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ctype.is_empty() && !ctype.to_ascii_lowercase().contains("html") {
+        return None;
+    }
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(16384);
+    let _ = resp.body_mut().as_reader().take(96 * 1024).read_to_end(&mut buf);
+    let html = String::from_utf8_lossy(&buf);
+    let title = extract_meta_content(&html, "og:title")
+        .or_else(|| extract_meta_content(&html, "twitter:title"))
+        .or_else(|| extract_html_title(&html))?;
+    let description = extract_meta_content(&html, "og:description")
+        .or_else(|| extract_meta_content(&html, "name=\"description\""))
+        .or_else(|| extract_meta_content(&html, "name='description'"))
+        .map(|d| d.chars().take(140).collect());
+    Some(LinkPreview {
+        url: url.to_owned(),
+        domain: extract_domain(url),
+        title: title.chars().take(90).collect(),
+        description,
+    })
+}
+
+#[cfg(test)]
+mod link_preview_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_og_and_title() {
+        let html = r#"<html><head>
+            <meta property="og:title" content="Obsidian Chat &amp; Notes">
+            <meta property="og:description" content="Fast native messaging.">
+            <title>Fallback</title>
+        </head></html>"#;
+        assert_eq!(
+            extract_meta_content(html, "og:title").as_deref(),
+            Some("Obsidian Chat & Notes")
+        );
+        assert_eq!(
+            extract_meta_content(html, "og:description").as_deref(),
+            Some("Fast native messaging.")
+        );
+        assert_eq!(extract_html_title(html).as_deref(), Some("Fallback"));
+        assert_eq!(extract_domain("https://www.github.com/org/repo"), "github.com");
+    }
+}

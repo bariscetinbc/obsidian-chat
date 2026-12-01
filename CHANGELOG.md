@@ -2,6 +2,22 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v1.4.0
+
+### What's New
+- **Voice Message Recording & Preview**: Click the microphone icon in the chat bar to record native OGG Opus voice notes with a live animated waveform, listen back before sending, or send directly to WhatsApp.
+- **Reply Straight From Notifications**: Answer incoming messages directly from native Linux desktop notification popups or inside Obsidian Chat's floating notification banners without switching chats.
+- **Shared Media, Files & Links Drawer**: Open Contact or Group Info to browse every photo, video, shared document, and link exchanged in that conversation in a clean tabbed view.
+- **Rich Chat Cards & Clickable Links**: Shared URLs render automatic OpenGraph title/description preview cards and open directly on click; shared locations open on a map, shared contacts show **Message** and **Copy Number** cards, and polls display their question and voting options.
+- **Unified Unread Inbox (`Ctrl+I`) & Global Message Search (`Ctrl+K`)**: Browse unread chats across every WhatsApp account together with one-click Mark All Read, or search across all messages with a dedicated **Messages** tab that jumps straight to and highlights the matching message.
+- **Unread Badges for Teams, Slack, Discord & Web Apps**: Embedded web apps automatically surface their live unread counts in the left account rail and main window title, plus a sleek dark right-click menu (Copy, Paste, Open/Copy Link, Back, Forward, Reload).
+- **Scheduled Messages, Reminders & Quick-Reply Snippets**: Schedule messages for later (`Later`), set timed follow-up reminders from any message menu, and insert custom reusable quick replies with `/` or the snippet button.
+- **Custom Chat Folders, Timed Mute & Pinned Message Banner**: Organize chats into custom sidebar folders (`Clients`, `Projects`, etc.), mute noisy chats for `1 hour`, `8 hours`, `1 week`, or `Always` with automatic unmute, and pin key messages to the top banner of any chat.
+- **Privacy Blur Mode (`Ctrl+B`), Upgraded App Lock & Per-Account Sounds**: Blur chat names and messages until hovered for screen sharing, unlock App Lock with a tactile PIN keypad plus configurable inactivity auto-lock and `Ctrl+L`, and assign distinct alert tones per account.
+- **Notes, Formatting Toolbar, Custom Accents, Multi-Select & Backup/Restore**: Keep private notes and view activity/contributor stats inside Contact Info, format messages with a one-click `*bold* / _italic_ / ~strike~ / \`code\`` toolbar, choose from 5 accent colors with toggleable chat wallpaper and compact sidebar density, multi-select messages for bulk copy/forward/star/delete, and export/restore everything in a single `.json` backup.
+
+---
+
 ## v1.3.0
 
 ### What's New

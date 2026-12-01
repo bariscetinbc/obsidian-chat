@@ -233,6 +233,25 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         })
                         .unwrap_or((0, 0, 0, 0, 0));
 
+                    let custom_folders_snap: Vec<(String, usize)> = app
+                        .settings
+                        .custom_folders
+                        .iter()
+                        .map(|f| {
+                            let cnt = app
+                                .active_account()
+                                .map(|a| {
+                                    a.chats
+                                        .iter()
+                                        .filter(|c| !c.archived && c.folders.iter().any(|cf| cf == f))
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            (f.clone(), cnt)
+                        })
+                        .collect();
+                    let mut delete_folder: Option<String> = None;
+
                     ScrollArea::horizontal()
                         .id_salt("chat-filter-chips")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -248,31 +267,113 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     (ChatFilter::Archived, Some(arch_n)),
                                 ];
                                 for (filter, cnt) in chips {
+                                    let active = app.active_custom_folder.is_none()
+                                        && app.chat_filter == filter;
                                     if pill_chip(
                                         ui,
                                         palette,
                                         filter.label(),
                                         cnt,
-                                        app.chat_filter == filter,
+                                        active,
                                     )
                                     .clicked()
                                     {
                                         app.chat_filter = filter;
+                                        app.active_custom_folder = None;
                                     }
+                                }
+                                for (fname, cnt) in &custom_folders_snap {
+                                    let active = app.active_custom_folder.as_deref() == Some(fname.as_str());
+                                    let resp = pill_chip(
+                                        ui,
+                                        palette,
+                                        fname,
+                                        Some(*cnt),
+                                        active,
+                                    );
+                                    if resp.clicked() {
+                                        app.active_custom_folder = if active {
+                                            None
+                                        } else {
+                                            Some(fname.clone())
+                                        };
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui
+                                            .button(
+                                                RichText::new("Delete folder")
+                                                    .color(palette.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_folder = Some(fname.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("+ Folder")
+                                                .size(11.0)
+                                                .color(palette.accent),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline))
+                                        .corner_radius(CornerRadius::same(12)),
+                                    )
+                                    .on_hover_text("Create a custom chat folder tab")
+                                    .clicked()
+                                {
+                                    app.folder_creator_open = !app.folder_creator_open;
                                 }
                             });
                         });
+                    if let Some(df) = delete_folder {
+                        app.delete_custom_folder(&df);
+                    }
+                    if app.folder_creator_open {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                TextEdit::singleline(&mut app.new_folder_input)
+                                    .desired_width((ui.available_width() - 56.0).max(90.0))
+                                    .hint_text("Folder name (e.g. Clients)…"),
+                            );
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Add")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                                || enter
+                            {
+                                let name = app.new_folder_input.clone();
+                                app.create_custom_folder(&name);
+                            }
+                        });
+                    }
                 });
 
             // Compact Dense Chat Rows (matching ZapFast picture-2.png density)
             let mut clicked_chat: Option<u64> = None;
             let mut toggle_pin: Option<u64> = None;
-            let mut toggle_mute: Option<u64> = None;
+            let mut mute_action: Option<(u64, bool, Option<i64>)> = None;
             let mut toggle_archive: Option<u64> = None;
             let mut toggle_unread: Option<u64> = None;
+            let mut toggle_folder: Option<(u64, String)> = None;
 
             let query = app.chat_search.trim().to_lowercase();
             let active_chat_id = app.active_account().and_then(|a| a.active_chat_id);
+            let active_folder = app.active_custom_folder.clone();
+            let custom_folders = app.settings.custom_folders.clone();
 
             struct RowSnap {
                 id: u64,
@@ -282,10 +383,13 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 avatar_path: Option<String>,
                 last_time: String,
                 preview: String,
+                has_draft: bool,
                 is_typing: bool,
                 pinned: bool,
                 muted: bool,
+                muted_until_secs: Option<i64>,
                 archived: bool,
+                folders: Vec<String>,
                 unread_count: usize,
                 out_status: Option<DeliveryStatus>,
             }
@@ -302,14 +406,20 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .map(|acc| {
                         acc.chats
                             .iter()
-                            .filter(|c| match app.chat_filter {
-                                ChatFilter::All => !c.archived,
-                                ChatFilter::Unread => !c.archived && c.unread_count > 0,
-                                ChatFilter::Private => !c.archived && !c.is_group,
-                                ChatFilter::Favorites => !c.archived && c.favorite,
-                                ChatFilter::Groups => !c.archived && c.is_group,
-                                ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
-                                ChatFilter::Archived => c.archived,
+                            .filter(|c| {
+                                if let Some(ref f) = active_folder {
+                                    !c.archived && c.folders.iter().any(|cf| cf == f)
+                                } else {
+                                    match app.chat_filter {
+                                        ChatFilter::All => !c.archived,
+                                        ChatFilter::Unread => !c.archived && c.unread_count > 0,
+                                        ChatFilter::Private => !c.archived && !c.is_group,
+                                        ChatFilter::Favorites => !c.archived && c.favorite,
+                                        ChatFilter::Groups => !c.archived && c.is_group,
+                                        ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
+                                        ChatFilter::Archived => c.archived,
+                                    }
+                                }
                             })
                             .filter(|c| {
                                 query.is_empty()
@@ -324,11 +434,18 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 avatar_seed: c.avatar_seed,
                                 avatar_path: c.avatar_path.clone(),
                                 last_time: c.last_time.clone(),
-                                preview: c.last_preview(),
+                                preview: if !c.draft.trim().is_empty() {
+                                    format!("Draft: {}", c.draft.trim().replace('\n', " "))
+                                } else {
+                                    c.last_preview()
+                                },
+                                has_draft: !c.draft.trim().is_empty(),
                                 is_typing: c.typing_text.is_some(),
                                 pinned: c.pinned,
                                 muted: c.muted,
+                                muted_until_secs: c.muted_until_secs,
                                 archived: c.archived,
+                                folders: c.folders.clone(),
                                 unread_count: c.unread_count,
                                 out_status: c.last_outgoing_status(),
                             })
@@ -365,14 +482,17 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     );
                 });
             } else {
+                let compact = app.settings.compact_density;
+                let row_h = if compact { 44.0 } else { 56.0 };
+                let base_av_r = if compact { 15.5 } else { 19.0 };
                 ScrollArea::vertical()
                     .id_salt("chat-list-scroll")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 56.0, rows.len(), |ui, row_range| {
+                    .show_rows(ui, row_h, rows.len(), |ui, row_range| {
                         Frame::new()
                             .inner_margin(Margin::symmetric(6, 0))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
                                 for row in &rows[row_range] {
                                     let avatar_tex = row
                                         .avatar_path
@@ -381,7 +501,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     let selected = active_chat_id == Some(row.id);
                                     let width = ui.available_width();
                                     let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(width, row_h), Sense::click());
                                     if selected {
                                         selected_row_rect = Some(rect);
                                     }
@@ -437,8 +557,11 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
 
                                     // Real circular WhatsApp profile photo (or monogram fallback) with subtle hover pop
-                                    let av_r = 19.0 + hover_t * 0.9 - press_t * 0.8;
-                                    let av_c = pos2(draw_rect.left() + 26.0, draw_rect.center().y);
+                                    let av_r = base_av_r + hover_t * 0.9 - press_t * 0.8;
+                                    let av_c = pos2(
+                                        draw_rect.left() + if compact { 22.0 } else { 26.0 },
+                                        draw_rect.center().y,
+                                    );
                                     if let Some(tex) = &avatar_tex {
                                         let img_rect = egui::Rect::from_center_size(
                                             av_c,
@@ -464,8 +587,10 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         );
                                     }
 
-                                    let text_left = rect.left() + 53.0;
+                                    let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
                                     let right_pad = rect.right() - 10.0;
+                                    let top_y = rect.top() + if compact { 5.0 } else { 10.0 };
+                                    let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
 
                                     // Top row: Name + Timestamp
                                     let time_color = if row.unread_count > 0 && !row.muted {
@@ -480,21 +605,34 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
                                     let time_x = right_pad - time_galley.size().x;
                                     ui.painter().galley(
-                                        pos2(time_x, rect.top() + 11.0),
+                                        pos2(time_x, top_y + 1.0),
                                         time_galley,
                                         time_color,
                                     );
 
                                     let name_max_w = (time_x - text_left - 6.0).max(40.0);
-                                    crate::emoji::paint_singleline_with_emoji(
-                                        ui.painter(),
-                                        ui.ctx(),
-                                        pos2(text_left, rect.top() + 10.0),
-                                        name_max_w,
-                                        &row.name,
-                                        FontId::proportional(13.5),
-                                        palette.text,
-                                    );
+                                    let blur_row = app.settings.privacy_blur && !resp.hovered();
+                                    if blur_row {
+                                        let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                pos2(text_left, top_y + 2.0),
+                                                vec2(mask_w, 12.0),
+                                            ),
+                                            CornerRadius::same(6),
+                                            palette.surface_hover,
+                                        );
+                                    } else {
+                                        crate::emoji::paint_singleline_with_emoji(
+                                            ui.painter(),
+                                            ui.ctx(),
+                                            pos2(text_left, top_y),
+                                            name_max_w,
+                                            &row.name,
+                                            FontId::proportional(if compact { 12.8 } else { 13.5 }),
+                                            palette.text,
+                                        );
+                                    }
 
                                     // Bottom row: Status ticks / preview + right badges
                                     let mut badge_right = right_pad;
@@ -570,20 +708,32 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
 
                                     let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
-                                    let prev_color = if row.is_typing {
+                                    let prev_color = if row.is_typing || row.has_draft {
                                         palette.accent
                                     } else {
                                         palette.secondary
                                     };
-                                    crate::emoji::paint_singleline_with_emoji(
-                                        ui.painter(),
-                                        ui.ctx(),
-                                        pos2(preview_x, rect.bottom() - 23.0),
-                                        prev_max_w,
-                                        &row.preview,
-                                        FontId::proportional(11.8),
-                                        prev_color,
-                                    );
+                                    if blur_row {
+                                        let mask_w = (prev_max_w * 0.78).clamp(54.0, 160.0);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                pos2(preview_x, bot_y + 2.0),
+                                                vec2(mask_w, 10.0),
+                                            ),
+                                            CornerRadius::same(5),
+                                            palette.surface,
+                                        );
+                                    } else {
+                                        crate::emoji::paint_singleline_with_emoji(
+                                            ui.painter(),
+                                            ui.ctx(),
+                                            pos2(preview_x, bot_y),
+                                            prev_max_w,
+                                            &row.preview,
+                                            FontId::proportional(if compact { 11.2 } else { 11.8 }),
+                                            prev_color,
+                                        );
+                                    }
                                 }
 
                                 if resp.clicked() {
@@ -597,16 +747,53 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         toggle_pin = Some(row.id);
                                         ui.close();
                                     }
-                                    if ui
-                                        .button(if row.muted {
-                                            "Unmute notifications"
-                                        } else {
-                                            "Mute notifications"
-                                        })
-                                        .clicked()
-                                    {
-                                        toggle_mute = Some(row.id);
-                                        ui.close();
+                                    if row.muted {
+                                        if ui.button("Unmute notifications").clicked() {
+                                            mute_action = Some((row.id, false, None));
+                                            ui.close();
+                                        }
+                                        if let Some(until) = row.muted_until_secs {
+                                            let rem_mins =
+                                                ((until - chrono::Utc::now().timestamp()) / 60).max(1);
+                                            let rem_txt = if rem_mins >= 60 * 24 {
+                                                format!("Muted · {}d left", rem_mins / (60 * 24))
+                                            } else if rem_mins >= 60 {
+                                                format!("Muted · {}h left", rem_mins / 60)
+                                            } else {
+                                                format!("Muted · {rem_mins}m left")
+                                            };
+                                            ui.label(RichText::new(rem_txt).size(10.5).color(palette.dim));
+                                        }
+                                    } else {
+                                        ui.menu_button("Mute notifications…", |ui| {
+                                            for (lbl, dur) in [
+                                                ("For 1 hour", Some(3600i64)),
+                                                ("For 8 hours", Some(8 * 3600)),
+                                                ("For 1 week", Some(7 * 24 * 3600)),
+                                                ("Always", None),
+                                            ] {
+                                                if ui.button(lbl).clicked() {
+                                                    mute_action = Some((row.id, true, dur));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if !custom_folders.is_empty() {
+                                        ui.menu_button("Folders…", |ui| {
+                                            for f in &custom_folders {
+                                                let has = row.folders.iter().any(|rf| rf == f);
+                                                let lbl = if has {
+                                                    format!("✓ {f}")
+                                                } else {
+                                                    format!("   {f}")
+                                                };
+                                                if ui.button(lbl).clicked() {
+                                                    toggle_folder = Some((row.id, f.clone()));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                     }
                                     if ui
                                         .button(if row.unread_count > 0 {
@@ -663,14 +850,15 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             }
-            if let Some(id) = toggle_mute {
-                if let Some(chat) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
-                {
-                    chat.muted = !chat.muted;
-                    app.dirty = true;
+            if let Some((id, should_mute, dur)) = mute_action {
+                if should_mute {
+                    app.mute_chat_for(id, dur);
+                } else {
+                    app.unmute_chat(id);
                 }
+            }
+            if let Some((id, fname)) = toggle_folder {
+                app.toggle_chat_folder(id, &fname);
             }
             if let Some(id) = toggle_unread {
                 if let Some(chat) = app

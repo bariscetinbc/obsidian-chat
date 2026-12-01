@@ -1,13 +1,18 @@
 #include <QApplication>
+#include <QClipboard>
 #include <QColor>
+#include <QContextMenuEvent>
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
+#include <QMenu>
 #include <QNetworkProxy>
 #include <QPalette>
 #include <QSocketNotifier>
 #include <QString>
 #include <QTimer>
 #include <QUrl>
+#include <QWebEngineContextMenuRequest>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
@@ -27,6 +32,51 @@
 #include <string>
 #include <sys/prctl.h>
 #include <unistd.h>
+
+// Custom QWebEngineView with a clean obsidian-dark right-click context menu
+// (Copy, Paste, Copy Link, Open Link in Browser, Back, Forward, Reload).
+class EmbeddedChromiumView : public QWebEngineView {
+public:
+    explicit EmbeddedChromiumView(QWidget* parent = nullptr) : QWebEngineView(parent) {}
+
+protected:
+    void contextMenuEvent(QContextMenuEvent* event) override {
+        auto* req = lastContextMenuRequest();
+        QMenu menu(this);
+        menu.setStyleSheet(
+            "QMenu { background-color: #0d141a; color: #e8edf0; border: 1px solid #23313b; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 18px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1b252d; color: #00a884; }"
+            "QMenu::separator { height: 1px; background: #1e2d37; margin: 4px 8px; }"
+        );
+        if (req) {
+            if (!req->selectedText().isEmpty()) {
+                menu.addAction("Copy", [this]() { triggerPageAction(QWebEnginePage::Copy); });
+            }
+            if (req->isContentEditable()) {
+                menu.addAction("Paste", [this]() { triggerPageAction(QWebEnginePage::Paste); });
+                menu.addAction("Select All", [this]() { triggerPageAction(QWebEnginePage::SelectAll); });
+            }
+            if (req->linkUrl().isValid()) {
+                QUrl link = req->linkUrl();
+                if (!menu.isEmpty()) menu.addSeparator();
+                menu.addAction("Open Link in Browser", [link]() {
+                    QDesktopServices::openUrl(link);
+                });
+                menu.addAction("Copy Link Address", [link]() {
+                    if (auto* cb = QApplication::clipboard()) {
+                        cb->setText(link.toString());
+                    }
+                });
+            }
+        }
+        if (!menu.isEmpty()) menu.addSeparator();
+        menu.addAction("Back", this, &QWebEngineView::back);
+        menu.addAction("Forward", this, &QWebEngineView::forward);
+        menu.addAction("Reload", this, &QWebEngineView::reload);
+        menu.exec(event->globalPos());
+    }
+};
 
 // Custom QWebEnginePage that keeps popups/OAuth inside the same embedded view
 // (zero separate popup windows!) and handles navigation cleanly.
@@ -205,7 +255,7 @@ int main(int argc, char** argv) {
 #endif
 
     QWindow* foreignParent = QWindow::fromWinId(parentXid);
-    auto* view = new QWebEngineView();
+    auto* view = new EmbeddedChromiumView();
     view->setPage(page);
     // CRITICAL on KDE Plasma / KWin XWayland: BypassWindowManagerHint + FramelessWindowHint
     // guarantees KWin NEVER decorates or creates a ghost top-level frame window before
@@ -248,6 +298,14 @@ int main(int argc, char** argv) {
         if (u.isValid() && !u.toString().isEmpty()) {
             std::cout << "URL " << u.toString().toStdString() << std::endl;
         }
+    });
+
+    QObject::connect(view, &QWebEngineView::titleChanged, [](const QString& title) {
+        std::string clean = title.toStdString();
+        for (char& ch : clean) {
+            if (ch == '\r' || ch == '\n') ch = ' ';
+        }
+        std::cout << "TITLE " << clean << std::endl;
     });
 
     applyBounds(initX, initY, initW, initH);
