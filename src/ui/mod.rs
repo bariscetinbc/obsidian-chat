@@ -478,6 +478,7 @@ impl eframe::App for ObsidianApp {
             || self.location_modal_open
             || self.new_group_modal_open
             || self.status_modal_open
+            || self.scheduled_modal_open
             || self.pending_encrypted_backup_path.is_some()
             || self.screenshot_path.is_some()
             || egui::Popup::is_any_open(&ctx);
@@ -584,7 +585,13 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
     if app.locked {
         return;
     }
-    let (ctrl, alt) = ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
+    let (ctrl, alt, shift) = ctx.input(|i| {
+        (
+            i.modifiers.command || i.modifiers.ctrl,
+            i.modifiers.alt,
+            i.modifiers.shift,
+        )
+    });
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if app.message_info_target.is_some() {
@@ -622,6 +629,8 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.new_group_modal_open = false;
         } else if app.status_modal_open {
             app.status_modal_open = false;
+        } else if app.scheduled_modal_open {
+            app.scheduled_modal_open = false;
         } else if app.pending_encrypted_backup_path.is_some() {
             app.pending_encrypted_backup_path = None;
             app.backup_restore_password_input.clear();
@@ -660,11 +669,15 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
     }
 
     if ctrl && !alt {
+        if shift && ctx.input(|i| i.key_pressed(egui::Key::F)) && app.view == MainView::Chats {
+            app.toggle_focus_mode();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::K)) {
             app.quick_switcher_open = !app.quick_switcher_open;
             if app.quick_switcher_open {
                 app.quick_switcher_query.clear();
                 app.quick_switcher_selected = 0;
+                app.quick_switcher_tab = 0;
             }
         }
         // Only query image clipboard on Ctrl+V when egui did NOT receive a text Paste event,
@@ -696,7 +709,7 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::U)) {
             app.open_new_account_modal();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F)) && app.view == MainView::Chats {
+        if !shift && ctx.input(|i| i.key_pressed(egui::Key::F)) && app.view == MainView::Chats {
             app.conv_search_open = !app.conv_search_open;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::L)) {

@@ -4,6 +4,7 @@ pub mod desktop_services;
 pub mod emoji;
 pub mod live;
 pub mod model;
+pub mod search;
 pub mod teams;
 pub mod theme;
 pub mod ui;

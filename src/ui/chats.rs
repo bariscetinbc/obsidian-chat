@@ -97,11 +97,12 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     if icon_button(
                         ui,
                         palette,
                         Icon::Compose,
-                        28.0,
+                        24.0,
                         false,
                         "Message a phone number (Ctrl+M)",
                     )
@@ -113,7 +114,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         ui,
                         palette,
                         Icon::Users,
-                        28.0,
+                        24.0,
                         false,
                         "Create a new WhatsApp group",
                     )
@@ -124,8 +125,20 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     if icon_button(
                         ui,
                         palette,
+                        Icon::Pin,
+                        24.0,
+                        false,
+                        "Saved Messages (Note to Self)",
+                    )
+                    .clicked()
+                    {
+                        app.open_or_create_saved_messages();
+                    }
+                    if icon_button(
+                        ui,
+                        palette,
                         Icon::SidebarToggle,
-                        28.0,
+                        24.0,
                         false,
                         "Hide chat list",
                     )
@@ -133,6 +146,25 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     {
                         app.settings.show_chat_sidebar = false;
                         app.dirty = true;
+                    }
+                    let sched_cnt = app.scheduled_messages.len() + app.reminders.len();
+                    if sched_cnt > 0
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("⏰ {sched_cnt}"))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(palette.accent),
+                                )
+                                .fill(palette.accent_dim)
+                                .stroke(Stroke::new(1.0, palette.accent))
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_text("Scheduled messages & reminders")
+                            .clicked()
+                    {
+                        app.scheduled_modal_open = true;
                     }
                 });
             });
@@ -175,27 +207,47 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         let (ic_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         paint_icon(ui.painter(), ic_rect, Icon::Search, palette.dim);
                         ui.add_space(3.0);
+                        let is_empty = app.chat_search.is_empty();
                         ui.add(
                             TextEdit::singleline(&mut app.chat_search)
                                 .frame(Frame::NONE)
                                 .hint_text(RichText::new("Search").size(13.0).color(palette.dim))
-                                .desired_width(ui.available_width() - 18.0),
+                                .desired_width(
+                                    (ui.available_width() - if is_empty { 52.0 } else { 20.0 })
+                                        .max(60.0),
+                                ),
                         );
-                        if !app.chat_search.is_empty() {
+                        if !is_empty {
                             let (clr_r, clr_resp) =
                                 ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
                             paint_icon(ui.painter(), clr_r, Icon::Close, palette.secondary);
                             if clr_resp.clicked() {
                                 app.chat_search.clear();
                             }
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Ctrl+K").size(9.8).color(palette.dim),
+                                )
+                                .fill(palette.panel)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_text("Open Global Search across all accounts (Ctrl+K)")
+                            .clicked()
+                        {
+                            app.quick_switcher_open = true;
+                            app.quick_switcher_query.clear();
+                            app.quick_switcher_selected = 0;
+                            app.quick_switcher_tab = 0;
                         }
                     });
                 });
 
             ui.add_space(8.0);
 
-            // ZapFast Filter Chips Row (picture-2.png: All / Unread / Private / Favorites / Groups)
-            let (unread_n, priv_n, fav_n, grp_n, arch_n) = app
+            // ZapFast Filter Chips Row (All / Unread / Private / Favorites / Groups / Drafts / Archived)
+            let (unread_n, priv_n, fav_n, grp_n, drafts_n, arch_n) = app
                 .active_account()
                 .map(|a| {
                     (
@@ -209,10 +261,14 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .count(),
                         a.chats.iter().filter(|c| !c.archived && c.favorite).count(),
                         a.chats.iter().filter(|c| !c.archived && c.is_group).count(),
+                        a.chats
+                            .iter()
+                            .filter(|c| !c.archived && !c.draft.trim().is_empty())
+                            .count(),
                         a.chats.iter().filter(|c| c.archived).count(),
                     )
                 })
-                .unwrap_or((0, 0, 0, 0, 0));
+                .unwrap_or((0, 0, 0, 0, 0, 0));
 
             let custom_folders_snap: Vec<(String, usize)> = app
                 .settings
@@ -245,6 +301,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             (ChatFilter::Private, Some(priv_n)),
                             (ChatFilter::Favorites, Some(fav_n)),
                             (ChatFilter::Groups, Some(grp_n)),
+                            (ChatFilter::Drafts, Some(drafts_n)),
                             (ChatFilter::Archived, Some(arch_n)),
                         ];
                         for (filter, cnt) in chips {
@@ -291,6 +348,27 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 });
             if let Some(df) = delete_folder {
                 app.delete_custom_folder(&df);
+            }
+            if app.chat_filter == ChatFilter::Unread && unread_n > 0 {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Mark all read")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.accent_dim)
+                            .stroke(Stroke::new(1.0, palette.accent))
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        app.mark_all_chats_read_active_account();
+                    }
+                });
             }
             if app.folder_creator_open {
                 ui.add_space(4.0);
@@ -360,6 +438,43 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         crate::live::LiveLinkStatus::LoggedOut
     );
 
+    let parsed_q = crate::search::parse_query(&app.chat_search);
+    let mut msg_hits: Vec<(u64, u64, String, String, String)> = Vec::new();
+    if !is_logged_out && query.chars().count() >= 2 {
+        if let Some(acc) = app.active_account() {
+            'chat_search_loop: for c in &acc.chats {
+                for m in c.messages.iter().rev() {
+                    if crate::search::message_matches(
+                        m,
+                        &parsed_q,
+                        crate::search::SearchFilterKind::All,
+                    ) {
+                        let snippet: String = if !m.body.trim().is_empty() {
+                            m.body.replace('\n', " ").chars().take(54).collect()
+                        } else if let Some(att) = &m.attachment {
+                            format!("File: {}", att.filename)
+                        } else if m.voice_note.is_some() {
+                            "Voice message".to_owned()
+                        } else {
+                            "Media message".to_owned()
+                        };
+                        msg_hits.push((
+                            c.id,
+                            m.id,
+                            c.display_name().to_owned(),
+                            m.timestamp.clone(),
+                            snippet,
+                        ));
+                        if msg_hits.len() >= 12 {
+                            break 'chat_search_loop;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut jump_msg_hit: Option<(u64, u64)> = None;
+
     let mut rows: Vec<RowSnap> = if is_logged_out {
         Vec::new()
     } else {
@@ -378,19 +493,21 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ChatFilter::Favorites => !c.archived && c.favorite,
                                 ChatFilter::Groups => !c.archived && c.is_group,
                                 ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
+                                ChatFilter::Drafts => !c.archived && !c.draft.trim().is_empty(),
                                 ChatFilter::Archived => c.archived,
                             }
                         }
                     })
                     .filter(|c| {
                         query.is_empty()
+                            || c.display_name().to_lowercase().contains(&query)
                             || c.name.to_lowercase().contains(&query)
                             || c.last_preview().to_lowercase().contains(&query)
                             || c.phone.to_lowercase().contains(&query)
                     })
                     .map(|c| RowSnap {
                         id: c.id,
-                        name: c.name.clone(),
+                        name: c.display_name().to_owned(),
                         initials: c.initials.clone(),
                         avatar_seed: c.avatar_seed,
                         avatar_path: c.avatar_path.clone(),
@@ -419,7 +536,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
     let mut selected_row_rect: Option<egui::Rect> = None;
 
-    if rows.is_empty() {
+    if rows.is_empty() && msg_hits.is_empty() {
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -443,366 +560,455 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             );
         });
     } else {
-        let compact = app.settings.compact_density;
-        let row_h = if compact { 44.0 } else { 56.0 };
-        let base_av_r = if compact { 15.5 } else { 19.0 };
-        ScrollArea::vertical()
-            .id_salt("chat-list-scroll")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, rows.len(), |ui, row_range| {
-                Frame::new()
-                    .inner_margin(Margin::symmetric(6, 0))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
-                        for row in &rows[row_range] {
-                            let avatar_tex = row
-                                .avatar_path
-                                .as_deref()
-                                .and_then(|p| app.avatar_texture(ui.ctx(), p));
-                            let selected = active_chat_id == Some(row.id);
-                            let width = ui.available_width();
-                            let (rect, resp) =
-                                ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                            if selected {
-                                selected_row_rect = Some(rect);
-                            }
-
-                            if ui.is_rect_visible(rect) {
-                                let ctx = ui.ctx();
-                                let hover_t = ctx.animate_bool_with_time(
-                                    resp.id.with("hover"),
-                                    resp.hovered(),
-                                    0.13,
-                                );
-                                let sel_t =
-                                    ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
-                                let press_t = ctx.animate_bool_with_time(
-                                    resp.id.with("press"),
-                                    resp.is_pointer_button_down_on(),
-                                    0.08,
-                                );
-                                let ripple = click_ripple(ctx, resp.id, resp.clicked());
-
-                                let draw_rect = rect.shrink2(vec2(press_t * 2.0, press_t * 1.0));
-                                let bg = lerp_color(
-                                    lerp_color(
-                                        Color32::TRANSPARENT,
-                                        palette.surface_hover,
-                                        hover_t,
-                                    ),
-                                    palette.surface_active,
-                                    sel_t,
-                                );
-                                if bg.a() > 0 {
-                                    ui.painter()
-                                        .rect_filled(draw_rect, CornerRadius::same(10), bg);
-                                }
-                                if let Some(rt) = ripple {
-                                    let ease = 1.0 - (1.0 - rt).powi(3);
-                                    let alpha = ((1.0 - ease) * 115.0) as u8;
-                                    let ring_col = Color32::from_rgba_unmultiplied(
-                                        palette.accent.r(),
-                                        palette.accent.g(),
-                                        palette.accent.b(),
-                                        alpha,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        CornerRadius::same(10),
-                                        Stroke::new(1.4, ring_col),
-                                        egui::StrokeKind::Inside,
-                                    );
+        if !rows.is_empty() {
+            let compact = app.settings.compact_density;
+            let row_h = if compact { 44.0 } else { 56.0 };
+            let base_av_r = if compact { 15.5 } else { 19.0 };
+            ScrollArea::vertical()
+                .id_salt("chat-list-scroll")
+                .auto_shrink([false, !msg_hits.is_empty()])
+                .max_height(if msg_hits.is_empty() {
+                    ui.available_height().max(120.0)
+                } else {
+                    (ui.available_height() * 0.56).max(110.0)
+                })
+                .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(6, 0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
+                            for row in &rows[row_range] {
+                                let avatar_tex = row
+                                    .avatar_path
+                                    .as_deref()
+                                    .and_then(|p| app.avatar_texture(ui.ctx(), p));
+                                let selected = active_chat_id == Some(row.id);
+                                let width = ui.available_width();
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+                                if selected {
+                                    selected_row_rect = Some(rect);
                                 }
 
-                                // Real circular WhatsApp profile photo (or monogram fallback) with subtle hover pop
-                                let av_r = base_av_r + hover_t * 0.9 - press_t * 0.8;
-                                let av_c = pos2(
-                                    draw_rect.left() + if compact { 22.0 } else { 26.0 },
-                                    draw_rect.center().y,
-                                );
-                                if let Some(tex) = &avatar_tex {
-                                    let img_rect = egui::Rect::from_center_size(
-                                        av_c,
-                                        vec2(av_r * 2.0, av_r * 2.0),
+                                if ui.is_rect_visible(rect) {
+                                    let ctx = ui.ctx();
+                                    let hover_t = ctx.animate_bool_with_time(
+                                        resp.id.with("hover"),
+                                        resp.hovered(),
+                                        0.13,
                                     );
-                                    ui.painter().image(
-                                        tex.id(),
-                                        img_rect,
-                                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                        Color32::WHITE,
+                                    let sel_t = ctx.animate_bool_with_time(
+                                        resp.id.with("sel"),
+                                        selected,
+                                        0.18,
                                     );
-                                } else {
-                                    paint_avatar(
-                                        ui.painter(),
-                                        av_c,
-                                        av_r,
-                                        row.avatar_seed,
-                                        &row.initials,
-                                        false,
+                                    let press_t = ctx.animate_bool_with_time(
+                                        resp.id.with("press"),
+                                        resp.is_pointer_button_down_on(),
+                                        0.08,
                                     );
-                                }
+                                    let ripple = click_ripple(ctx, resp.id, resp.clicked());
 
-                                let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
-                                let right_pad = rect.right() - 10.0;
-                                let top_y = rect.top() + if compact { 5.0 } else { 10.0 };
-                                let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
-
-                                // Top row: Name + Timestamp
-                                let time_color = if row.unread_count > 0 && !row.muted {
-                                    palette.accent
-                                } else {
-                                    palette.dim
-                                };
-                                let time_galley = ui.painter().layout_no_wrap(
-                                    row.last_time.clone(),
-                                    FontId::proportional(10.8),
-                                    time_color,
-                                );
-                                let time_x = right_pad - time_galley.size().x;
-                                ui.painter().galley(
-                                    pos2(time_x, top_y + 1.0),
-                                    time_galley,
-                                    time_color,
-                                );
-
-                                let name_max_w = (time_x - text_left - 6.0).max(40.0);
-                                let blur_row = app.settings.privacy_blur && !resp.hovered();
-                                if blur_row {
-                                    let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            pos2(text_left, top_y + 2.0),
-                                            vec2(mask_w, 12.0),
+                                    let draw_rect =
+                                        rect.shrink2(vec2(press_t * 2.0, press_t * 1.0));
+                                    let bg = lerp_color(
+                                        lerp_color(
+                                            Color32::TRANSPARENT,
+                                            palette.surface_hover,
+                                            hover_t,
                                         ),
-                                        CornerRadius::same(6),
-                                        palette.surface_hover,
+                                        palette.surface_active,
+                                        sel_t,
                                     );
-                                } else {
-                                    crate::emoji::paint_singleline_with_emoji(
-                                        ui.painter(),
-                                        ui.ctx(),
-                                        pos2(text_left, top_y),
-                                        name_max_w,
-                                        &row.name,
-                                        FontId::proportional(if compact { 12.8 } else { 13.5 }),
-                                        palette.text,
-                                    );
-                                }
-
-                                // Bottom row: Status ticks / preview + right badges
-                                let mut badge_right = right_pad;
-
-                                if row.unread_count > 0 {
-                                    let badge_text = row.unread_count.to_string();
-                                    let badge_bg = if row.muted {
-                                        palette.surface_hover
-                                    } else {
-                                        palette.accent
-                                    };
-                                    let badge_fg = if row.muted {
-                                        palette.secondary
-                                    } else {
-                                        palette.on_accent
-                                    };
-                                    let g = ui.painter().layout_no_wrap(
-                                        badge_text,
-                                        FontId::proportional(10.0),
-                                        badge_fg,
-                                    );
-                                    let bw = (g.size().x + 10.0).max(17.0);
-                                    let br = egui::Rect::from_min_size(
-                                        pos2(badge_right - bw, rect.bottom() - 23.0),
-                                        vec2(bw, 17.0),
-                                    );
-                                    ui.painter()
-                                        .rect_filled(br, CornerRadius::same(9), badge_bg);
-                                    ui.painter().galley(
-                                        pos2(
-                                            br.center().x - g.size().x * 0.5,
-                                            br.center().y - g.size().y * 0.5,
-                                        ),
-                                        g,
-                                        badge_fg,
-                                    );
-                                    badge_right -= bw + 5.0;
-                                }
-
-                                if row.pinned {
-                                    let pr = egui::Rect::from_min_size(
-                                        pos2(badge_right - 13.0, rect.bottom() - 21.0),
-                                        vec2(13.0, 13.0),
-                                    );
-                                    paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
-                                    badge_right -= 16.0;
-                                }
-
-                                if row.muted {
-                                    let mr = egui::Rect::from_min_size(
-                                        pos2(badge_right - 13.0, rect.bottom() - 21.0),
-                                        vec2(13.0, 13.0),
-                                    );
-                                    paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
-                                    badge_right -= 16.0;
-                                }
-
-                                let mut preview_x = text_left;
-                                if !row.is_typing {
-                                    if let Some(st) = row.out_status {
-                                        let tick_r = egui::Rect::from_min_size(
-                                            pos2(preview_x, rect.bottom() - 21.0),
-                                            vec2(15.0, 12.0),
+                                    if bg.a() > 0 {
+                                        ui.painter().rect_filled(
+                                            draw_rect,
+                                            CornerRadius::same(10),
+                                            bg,
                                         );
-                                        let (icon, col) = match st {
-                                            DeliveryStatus::Sent => {
-                                                (Icon::CheckSingle, palette.secondary)
-                                            }
-                                            DeliveryStatus::Delivered => {
-                                                (Icon::CheckDouble, palette.secondary)
-                                            }
-                                            DeliveryStatus::Read => {
-                                                (Icon::CheckDouble, palette.read)
-                                            }
+                                    }
+                                    if let Some(rt) = ripple {
+                                        let ease = 1.0 - (1.0 - rt).powi(3);
+                                        let alpha = ((1.0 - ease) * 115.0) as u8;
+                                        let ring_col = Color32::from_rgba_unmultiplied(
+                                            palette.accent.r(),
+                                            palette.accent.g(),
+                                            palette.accent.b(),
+                                            alpha,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            CornerRadius::same(10),
+                                            Stroke::new(1.4, ring_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+
+                                    // Real circular WhatsApp profile photo (or monogram fallback) with subtle hover pop
+                                    let av_r = base_av_r + hover_t * 0.9 - press_t * 0.8;
+                                    let av_c = pos2(
+                                        draw_rect.left() + if compact { 22.0 } else { 26.0 },
+                                        draw_rect.center().y,
+                                    );
+                                    if let Some(tex) = &avatar_tex {
+                                        let img_rect = egui::Rect::from_center_size(
+                                            av_c,
+                                            vec2(av_r * 2.0, av_r * 2.0),
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                pos2(0.0, 0.0),
+                                                pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        paint_avatar(
+                                            ui.painter(),
+                                            av_c,
+                                            av_r,
+                                            row.avatar_seed,
+                                            &row.initials,
+                                            false,
+                                        );
+                                    }
+
+                                    let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
+                                    let right_pad = rect.right() - 10.0;
+                                    let top_y = rect.top() + if compact { 5.0 } else { 10.0 };
+                                    let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
+
+                                    // Top row: Name + Timestamp
+                                    let time_color = if row.unread_count > 0 && !row.muted {
+                                        palette.accent
+                                    } else {
+                                        palette.dim
+                                    };
+                                    let time_galley = ui.painter().layout_no_wrap(
+                                        row.last_time.clone(),
+                                        FontId::proportional(10.8),
+                                        time_color,
+                                    );
+                                    let time_x = right_pad - time_galley.size().x;
+                                    ui.painter().galley(
+                                        pos2(time_x, top_y + 1.0),
+                                        time_galley,
+                                        time_color,
+                                    );
+
+                                    let name_max_w = (time_x - text_left - 6.0).max(40.0);
+                                    let blur_row = app.settings.privacy_blur && !resp.hovered();
+                                    if blur_row {
+                                        let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                pos2(text_left, top_y + 2.0),
+                                                vec2(mask_w, 12.0),
+                                            ),
+                                            CornerRadius::same(6),
+                                            palette.surface_hover,
+                                        );
+                                    } else {
+                                        crate::emoji::paint_singleline_with_emoji(
+                                            ui.painter(),
+                                            ui.ctx(),
+                                            pos2(text_left, top_y),
+                                            name_max_w,
+                                            &row.name,
+                                            FontId::proportional(if compact { 12.8 } else { 13.5 }),
+                                            palette.text,
+                                        );
+                                    }
+
+                                    // Bottom row: Status ticks / preview + right badges
+                                    let mut badge_right = right_pad;
+
+                                    if row.unread_count > 0 {
+                                        let badge_text = row.unread_count.to_string();
+                                        let badge_bg = if row.muted {
+                                            palette.surface_hover
+                                        } else {
+                                            palette.accent
                                         };
-                                        paint_icon(ui.painter(), tick_r, icon, col);
-                                        preview_x += 18.0;
+                                        let badge_fg = if row.muted {
+                                            palette.secondary
+                                        } else {
+                                            palette.on_accent
+                                        };
+                                        let g = ui.painter().layout_no_wrap(
+                                            badge_text,
+                                            FontId::proportional(10.0),
+                                            badge_fg,
+                                        );
+                                        let bw = (g.size().x + 10.0).max(17.0);
+                                        let br = egui::Rect::from_min_size(
+                                            pos2(badge_right - bw, rect.bottom() - 23.0),
+                                            vec2(bw, 17.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            br,
+                                            CornerRadius::same(9),
+                                            badge_bg,
+                                        );
+                                        ui.painter().galley(
+                                            pos2(
+                                                br.center().x - g.size().x * 0.5,
+                                                br.center().y - g.size().y * 0.5,
+                                            ),
+                                            g,
+                                            badge_fg,
+                                        );
+                                        badge_right -= bw + 5.0;
+                                    }
+
+                                    if row.pinned {
+                                        let pr = egui::Rect::from_min_size(
+                                            pos2(badge_right - 13.0, rect.bottom() - 21.0),
+                                            vec2(13.0, 13.0),
+                                        );
+                                        paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
+                                        badge_right -= 16.0;
+                                    }
+
+                                    if row.muted {
+                                        let mr = egui::Rect::from_min_size(
+                                            pos2(badge_right - 13.0, rect.bottom() - 21.0),
+                                            vec2(13.0, 13.0),
+                                        );
+                                        paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
+                                        badge_right -= 16.0;
+                                    }
+
+                                    let mut preview_x = text_left;
+                                    if !row.is_typing {
+                                        if let Some(st) = row.out_status {
+                                            let tick_r = egui::Rect::from_min_size(
+                                                pos2(preview_x, rect.bottom() - 21.0),
+                                                vec2(15.0, 12.0),
+                                            );
+                                            let (icon, col) = match st {
+                                                DeliveryStatus::Sent => {
+                                                    (Icon::CheckSingle, palette.secondary)
+                                                }
+                                                DeliveryStatus::Delivered => {
+                                                    (Icon::CheckDouble, palette.secondary)
+                                                }
+                                                DeliveryStatus::Read => {
+                                                    (Icon::CheckDouble, palette.read)
+                                                }
+                                            };
+                                            paint_icon(ui.painter(), tick_r, icon, col);
+                                            preview_x += 18.0;
+                                        }
+                                    }
+
+                                    let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
+                                    let prev_color = if row.is_typing || row.has_draft {
+                                        palette.accent
+                                    } else {
+                                        palette.secondary
+                                    };
+                                    if blur_row {
+                                        let mask_w = (prev_max_w * 0.78).clamp(54.0, 160.0);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                pos2(preview_x, bot_y + 2.0),
+                                                vec2(mask_w, 10.0),
+                                            ),
+                                            CornerRadius::same(5),
+                                            palette.surface,
+                                        );
+                                    } else {
+                                        crate::emoji::paint_singleline_with_emoji(
+                                            ui.painter(),
+                                            ui.ctx(),
+                                            pos2(preview_x, bot_y),
+                                            prev_max_w,
+                                            &row.preview,
+                                            FontId::proportional(if compact { 11.2 } else { 11.8 }),
+                                            prev_color,
+                                        );
                                     }
                                 }
 
-                                let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
-                                let prev_color = if row.is_typing || row.has_draft {
-                                    palette.accent
-                                } else {
-                                    palette.secondary
-                                };
-                                if blur_row {
-                                    let mask_w = (prev_max_w * 0.78).clamp(54.0, 160.0);
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            pos2(preview_x, bot_y + 2.0),
-                                            vec2(mask_w, 10.0),
-                                        ),
-                                        CornerRadius::same(5),
-                                        palette.surface,
-                                    );
-                                } else {
-                                    crate::emoji::paint_singleline_with_emoji(
-                                        ui.painter(),
-                                        ui.ctx(),
-                                        pos2(preview_x, bot_y),
-                                        prev_max_w,
-                                        &row.preview,
-                                        FontId::proportional(if compact { 11.2 } else { 11.8 }),
-                                        prev_color,
-                                    );
+                                if resp.clicked() {
+                                    clicked_chat = Some(row.id);
                                 }
-                            }
-
-                            if resp.clicked() {
-                                clicked_chat = Some(row.id);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Open in Split Screen").clicked() {
-                                    open_split_chat = Some(row.id);
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
-                                    .clicked()
-                                {
-                                    toggle_pin = Some(row.id);
-                                    ui.close();
-                                }
-                                if row.muted {
-                                    if ui.button("Unmute notifications").clicked() {
-                                        mute_action = Some((row.id, false, None));
+                                resp.context_menu(|ui| {
+                                    if ui.button("Open in Split Screen").clicked() {
+                                        open_split_chat = Some(row.id);
                                         ui.close();
                                     }
-                                    if let Some(until) = row.muted_until_secs {
-                                        let rem_mins =
-                                            ((until - chrono::Utc::now().timestamp()) / 60).max(1);
-                                        let rem_txt = if rem_mins >= 60 * 24 {
-                                            format!("Muted · {}d left", rem_mins / (60 * 24))
-                                        } else if rem_mins >= 60 {
-                                            format!("Muted · {}h left", rem_mins / 60)
-                                        } else {
-                                            format!("Muted · {rem_mins}m left")
-                                        };
-                                        ui.label(
-                                            RichText::new(rem_txt).size(10.5).color(palette.dim),
-                                        );
+                                    if ui
+                                        .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
+                                        .clicked()
+                                    {
+                                        toggle_pin = Some(row.id);
+                                        ui.close();
                                     }
-                                } else {
-                                    ui.menu_button("Mute notifications…", |ui| {
-                                        for (lbl, dur) in [
-                                            ("For 1 hour", Some(3600i64)),
-                                            ("For 8 hours", Some(8 * 3600)),
-                                            ("For 1 week", Some(7 * 24 * 3600)),
-                                            ("Always", None),
-                                        ] {
-                                            if ui.button(lbl).clicked() {
-                                                mute_action = Some((row.id, true, dur));
-                                                ui.close();
-                                            }
+                                    if row.muted {
+                                        if ui.button("Unmute notifications").clicked() {
+                                            mute_action = Some((row.id, false, None));
+                                            ui.close();
                                         }
-                                    });
-                                }
-                                if !custom_folders.is_empty() {
-                                    ui.menu_button("Folders…", |ui| {
-                                        for f in &custom_folders {
-                                            let has = row.folders.iter().any(|rf| rf == f);
-                                            let lbl = if has {
-                                                format!("✓ {f}")
+                                        if let Some(until) = row.muted_until_secs {
+                                            let rem_mins =
+                                                ((until - chrono::Utc::now().timestamp()) / 60)
+                                                    .max(1);
+                                            let rem_txt = if rem_mins >= 60 * 24 {
+                                                format!("Muted · {}d left", rem_mins / (60 * 24))
+                                            } else if rem_mins >= 60 {
+                                                format!("Muted · {}h left", rem_mins / 60)
                                             } else {
-                                                format!("   {f}")
+                                                format!("Muted · {rem_mins}m left")
                                             };
-                                            if ui.button(lbl).clicked() {
-                                                toggle_folder = Some((row.id, f.clone()));
-                                                ui.close();
-                                            }
+                                            ui.label(
+                                                RichText::new(rem_txt)
+                                                    .size(10.5)
+                                                    .color(palette.dim),
+                                            );
                                         }
-                                    });
-                                }
-                                if ui
-                                    .button(if row.unread_count > 0 {
-                                        "Mark as read"
                                     } else {
-                                        "Mark as unread"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_unread = Some(row.id);
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if row.archived {
-                                        "Unarchive chat"
-                                    } else {
-                                        "Archive chat"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_archive = Some(row.id);
-                                    ui.close();
-                                }
-                            });
-                        }
+                                        ui.menu_button("Mute notifications…", |ui| {
+                                            for (lbl, dur) in [
+                                                ("For 1 hour", Some(3600i64)),
+                                                ("For 8 hours", Some(8 * 3600)),
+                                                ("For 1 week", Some(7 * 24 * 3600)),
+                                                ("Always", None),
+                                            ] {
+                                                if ui.button(lbl).clicked() {
+                                                    mute_action = Some((row.id, true, dur));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if !custom_folders.is_empty() {
+                                        ui.menu_button("Folders…", |ui| {
+                                            for f in &custom_folders {
+                                                let has = row.folders.iter().any(|rf| rf == f);
+                                                let lbl = if has {
+                                                    format!("✓ {f}")
+                                                } else {
+                                                    format!("   {f}")
+                                                };
+                                                if ui.button(lbl).clicked() {
+                                                    toggle_folder = Some((row.id, f.clone()));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if ui
+                                        .button(if row.unread_count > 0 {
+                                            "Mark as read"
+                                        } else {
+                                            "Mark as unread"
+                                        })
+                                        .clicked()
+                                    {
+                                        toggle_unread = Some(row.id);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(if row.archived {
+                                            "Unarchive chat"
+                                        } else {
+                                            "Archive chat"
+                                        })
+                                        .clicked()
+                                    {
+                                        toggle_archive = Some(row.id);
+                                        ui.close();
+                                    }
+                                });
+                            }
 
-                        // Smoothly gliding emerald indicator pill along the active contact row
-                        if let Some(sr) = selected_row_rect {
-                            let anim_y = ui.ctx().animate_value_with_time(
-                                egui::Id::unique("chat-list-active-pill-y"),
-                                sr.center().y,
-                                0.18,
+                            // Smoothly gliding emerald indicator pill along the active contact row
+                            if let Some(sr) = selected_row_rect {
+                                let anim_y = ui.ctx().animate_value_with_time(
+                                    egui::Id::unique("chat-list-active-pill-y"),
+                                    sr.center().y,
+                                    0.18,
+                                );
+                                let pill = egui::Rect::from_center_size(
+                                    pos2(sr.left() + 2.5, anim_y),
+                                    vec2(3.2, 26.0),
+                                );
+                                ui.painter().rect_filled(
+                                    pill,
+                                    CornerRadius::same(2),
+                                    palette.accent,
+                                );
+                            }
+                        });
+                });
+        }
+        if !msg_hits.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt("chat-list-msg-hits")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Matching Messages ({})", msg_hits.len()))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.accent),
                             );
-                            let pill = egui::Rect::from_center_size(
-                                pos2(sr.left() + 2.5, anim_y),
-                                vec2(3.2, 26.0),
-                            );
-                            ui.painter()
-                                .rect_filled(pill, CornerRadius::same(2), palette.accent);
-                        }
-                    });
-            });
+                            ui.add_space(4.0);
+                            for (cid, mid, cname, ts, snip) in &msg_hits {
+                                let hit = Frame::new()
+                                    .fill(palette.surface)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(9, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(cname)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(ts)
+                                                            .size(10.0)
+                                                            .color(palette.dim),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(snip).size(11.2).color(palette.secondary),
+                                        );
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if hit.clicked() {
+                                    jump_msg_hit = Some((*cid, *mid));
+                                }
+                                ui.add_space(3.0);
+                            }
+                        });
+                });
+        }
+    }
+
+    if let Some((cid, mid)) = jump_msg_hit {
+        app.select_chat(cid);
+        app.scroll_to_msg_id = Some(mid);
+        app.highlight_msg = Some((mid, std::time::Instant::now()));
     }
 
     if let Some(id) = clicked_chat {

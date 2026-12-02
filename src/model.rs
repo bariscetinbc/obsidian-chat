@@ -33,6 +33,7 @@ pub enum ChatFilter {
     Favorites,
     Groups,
     Starred,
+    Drafts,
     Archived,
 }
 
@@ -45,6 +46,7 @@ impl ChatFilter {
             Self::Favorites => "Favorites",
             Self::Groups => "Groups",
             Self::Starred => "Starred",
+            Self::Drafts => "Drafts",
             Self::Archived => "Archived",
         }
     }
@@ -226,6 +228,10 @@ pub struct AppSettings {
     pub mute_groups_only: bool,
     #[serde(default)]
     pub recent_emojis: Vec<String>,
+    #[serde(default = "default_true")]
+    pub double_click_to_reply: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
 }
 
 fn default_translate_lang() -> String {
@@ -234,6 +240,10 @@ fn default_translate_lang() -> String {
 
 fn default_enter_to_send() -> bool {
     !cfg!(target_os = "android")
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -291,6 +301,8 @@ impl Default for AppSettings {
             enter_to_send: default_enter_to_send(),
             mute_groups_only: false,
             recent_emojis: Vec::new(),
+            double_click_to_reply: true,
+            reduce_motion: false,
         }
     }
 }
@@ -489,6 +501,8 @@ pub struct Chat {
     #[serde(default)]
     pub alt_jid: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub nickname: Option<String>,
     pub initials: String,
     pub phone: String,
     pub subtitle: String,
@@ -536,6 +550,15 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Returns the user-set local nickname if present, otherwise the contact/group name.
+    pub fn display_name(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     pub fn last_preview(&self) -> String {
         if let Some(t) = &self.typing_text {
             return t.clone();

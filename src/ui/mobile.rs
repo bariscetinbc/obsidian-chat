@@ -255,6 +255,35 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             app.teams.go_back(aid);
                         }
                     } else {
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Search,
+                            32.0,
+                            app.quick_switcher_open,
+                            "Global Search",
+                        )
+                        .clicked()
+                        {
+                            app.quick_switcher_open = !app.quick_switcher_open;
+                            if app.quick_switcher_open {
+                                app.quick_switcher_query.clear();
+                                app.quick_switcher_selected = 0;
+                                app.quick_switcher_tab = 0;
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Pin,
+                            32.0,
+                            false,
+                            "Saved Messages (Note to Self)",
+                        )
+                        .clicked()
+                        {
+                            app.open_or_create_saved_messages();
+                        }
                         if icon_button(ui, palette, Icon::Compose, 32.0, false, "New message")
                             .clicked()
                         {
@@ -487,6 +516,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     ChatFilter::Unread,
                                     ChatFilter::Favorites,
                                     ChatFilter::Groups,
+                                    ChatFilter::Drafts,
                                     ChatFilter::Archived,
                                 ] {
                                     let sel = app.active_custom_folder.is_none() && app.chat_filter == f;
@@ -568,6 +598,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             ChatFilter::Starred => {
                                 !c.archived && c.messages.iter().any(|m| m.starred)
                             }
+                            ChatFilter::Drafts => !c.archived && !c.draft.trim().is_empty(),
                             ChatFilter::Archived => c.archived,
                         }
                     };
@@ -575,8 +606,11 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         continue;
                     }
                     let prev = c.last_preview();
+                    let dname = c.display_name();
                     if !query.is_empty()
+                        && !dname.to_lowercase().contains(&query)
                         && !c.name.to_lowercase().contains(&query)
+                        && !c.phone.to_lowercase().contains(&query)
                         && !prev.to_lowercase().contains(&query)
                     {
                         continue;
@@ -591,7 +625,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         acc_id: acc.id,
                         acc_color,
                         chat_id: c.id,
-                        name: c.name.clone(),
+                        name: dname.to_owned(),
                         initials: c.initials.clone(),
                         avatar_seed: c.avatar_seed,
                         avatar_path: c.avatar_path.clone(),
@@ -622,8 +656,83 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let privacy_blur = app.settings.privacy_blur;
             let custom_folders_menu = app.settings.custom_folders.clone();
 
+            let parsed_q = crate::search::parse_query(&app.chat_search);
+            let mut mobile_msg_hits: Vec<(u64, u64, u64, String, String, String, String)> =
+                Vec::new();
+            if query.chars().count() >= 2 {
+                'mob_search: for acc in &app.accounts {
+                    if !acc.enabled || acc.provider.is_web_app() {
+                        continue;
+                    }
+                    if let Some(fid) = app.mobile_inbox_account {
+                        if acc.id != fid {
+                            continue;
+                        }
+                    }
+                    for c in &acc.chats {
+                        for m in c.messages.iter().rev() {
+                            if crate::search::message_matches(
+                                m,
+                                &parsed_q,
+                                crate::search::SearchFilterKind::All,
+                            ) {
+                                let snip: String = if !m.body.trim().is_empty() {
+                                    m.body.replace('\n', " ").chars().take(60).collect()
+                                } else if let Some(att) = &m.attachment {
+                                    format!("File: {}", att.filename)
+                                } else if m.voice_note.is_some() {
+                                    "Voice message".to_owned()
+                                } else {
+                                    "Media message".to_owned()
+                                };
+                                mobile_msg_hits.push((
+                                    acc.id,
+                                    c.id,
+                                    m.id,
+                                    c.display_name().to_owned(),
+                                    acc.name.clone(),
+                                    m.timestamp.clone(),
+                                    snip,
+                                ));
+                                if mobile_msg_hits.len() >= 15 {
+                                    break 'mob_search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut jump_mobile_msg: Option<(u64, u64, u64)> = None;
+
+            if app.chat_filter == ChatFilter::Unread && !rows.is_empty() {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 2))
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Mark all read")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(palette.accent),
+                                )
+                                .fill(palette.accent_dim)
+                                .stroke(Stroke::new(1.0, palette.accent))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .clicked()
+                        {
+                            app.mark_all_chats_read_all_accounts();
+                        }
+                    });
+            }
+
             let mut missing_avatars: Vec<String> = Vec::new();
-            if rows.is_empty() && query.is_empty() && app.chat_filter == ChatFilter::All {
+            if rows.is_empty()
+                && mobile_msg_hits.is_empty()
+                && query.is_empty()
+                && app.chat_filter == ChatFilter::All
+            {
                 // Clean Beeper-style Local Onboarding Card (zero Matrix server)
                 ui.add_space(24.0);
                 Frame::new()
@@ -700,7 +809,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
                         });
                     });
-            } else if rows.is_empty() {
+            } else if rows.is_empty() && mobile_msg_hits.is_empty() {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
@@ -716,12 +825,18 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     );
                 });
             } else {
-                let avatar_textures = &app.avatar_textures;
-                ScrollArea::vertical()
-                    .id_salt("mobile-unified-inbox-list")
-                    .auto_shrink([false, false])
-                    .animated(true)
-                    .show_rows(ui, 72.0, rows.len() + 1, |ui, row_range| {
+                if !rows.is_empty() {
+                    let avatar_textures = &app.avatar_textures;
+                    ScrollArea::vertical()
+                        .id_salt("mobile-unified-inbox-list")
+                        .auto_shrink([false, !mobile_msg_hits.is_empty()])
+                        .max_height(if mobile_msg_hits.is_empty() {
+                            ui.available_height().max(140.0)
+                        } else {
+                            (ui.available_height() * 0.54).max(120.0)
+                        })
+                        .animated(!app.settings.reduce_motion)
+                        .show_rows(ui, 72.0, rows.len() + 1, |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for idx in row_range {
                             let width = ui.available_width();
@@ -984,17 +1099,89 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     })
                                     .clicked()
                                 {
-                                    toggle_archive = Some((row.acc_id, row.chat_id));
-                                    ui.close();
-                                }
-                            });
-                        }
-                    });
+                                toggle_archive = Some((row.acc_id, row.chat_id));
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+                }
+                if !mobile_msg_hits.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("mobile-inbox-msg-hits")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Matching Messages ({})",
+                                            mobile_msg_hits.len()
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.accent),
+                                    );
+                                    ui.add_space(6.0);
+                                    for (aid, cid, mid, cname, aname, ts, snip) in &mobile_msg_hits {
+                                        let card = Frame::new()
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.outline))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(cname)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(palette.text),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{aname} · {ts}"
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(palette.accent),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.label(
+                                                    RichText::new(snip)
+                                                        .size(12.0)
+                                                        .color(palette.secondary),
+                                                );
+                                            })
+                                            .response
+                                            .interact(Sense::click());
+                                        if card.clicked() {
+                                            jump_mobile_msg = Some((*aid, *cid, *mid));
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        });
+                }
             }
             for path in missing_avatars {
                 let _ = app.avatar_texture(ui.ctx(), &path);
             }
 
+            if let Some((aid, cid, mid)) = jump_mobile_msg {
+                app.open_mobile_chat(aid, cid);
+                app.scroll_to_msg_id = Some(mid);
+                app.highlight_msg = Some((mid, std::time::Instant::now()));
+            }
             if let Some((aid, cid)) = clicked {
                 app.open_mobile_chat(aid, cid);
             }
@@ -1050,7 +1237,10 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         || app.phone_dialog.open
         || app.account_form.open
         || app.link_modal_account_id.is_some()
-        || app.quick_switcher_open;
+        || app.quick_switcher_open
+        || app.scheduled_modal_open
+        || app.status_modal_open
+        || app.new_group_modal_open;
     if !modal_blocking {
         let (_, safe_bottom) = crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
         egui::Area::new(egui::Id::unique("mobile-compose-fab"))
@@ -1125,7 +1315,7 @@ pub fn show_starred(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     chat_id: chat.id,
                     msg_id: m.id,
                     acc_name: acc.name.clone(),
-                    chat_name: chat.name.clone(),
+                    chat_name: chat.display_name().to_owned(),
                     sender: m.sender.clone(),
                     ts: m.timestamp.clone(),
                     body: text,

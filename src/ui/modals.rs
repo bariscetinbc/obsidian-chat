@@ -1,3 +1,4 @@
+use chrono::TimeZone;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, Window, pos2, vec2,
@@ -37,6 +38,7 @@ pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_location_modal(app, ctx, palette);
     show_new_group_modal(app, ctx, palette);
     show_status_modal(app, ctx, palette);
+    show_scheduled_reminders_modal(app, ctx, palette);
     show_encrypted_backup_modal(app, ctx, palette);
     show_toasts(app, ctx, palette);
     show_lock_screen(app, ctx, palette);
@@ -1202,6 +1204,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
                     ("Message a Phone Number", "Ctrl + M"),
                     ("Add New Account", "Ctrl + U"),
                     ("Toggle Split-Screen Mode", "Ctrl + \\"),
+                    ("Toggle Focus / Zen Mode", "Ctrl + Shift + F"),
                     ("Switch Previous / Next Chat", "Alt + Up / Down"),
                     ("Obsidian Dark Theme", "Ctrl + Alt + 1"),
                     ("Pitch Black (OLED) Theme", "Ctrl + Alt + 2"),
@@ -1224,7 +1227,10 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
                     ("Send Message", "Enter"),
                     ("Insert New Line", "Shift + Enter"),
                     ("Quick-Reply Snippets", "Type / in composer"),
-                    ("Search in Conversation", "Ctrl + F"),
+                    ("Group @mention Autocomplete", "Type @ in group chat"),
+                    ("Quick Edit Last Sent Message", "Up Arrow (empty box)"),
+                    ("Double-Click / Tap to Reply", "Double-click message"),
+                    ("Search in Conversation", "Ctrl + F (Enter / Shift+Enter)"),
                     ("Close Modal / Picker / Search", "Escape"),
                     ("Seek Voice Note", "Click waveform"),
                     ("Voice Playback Speed (1x / 1.5x / 2x)", "Click speed pill"),
@@ -1771,6 +1777,10 @@ enum SwitcherAction {
     ToggleTheme,
     ToggleDnd,
     CheckUpdates,
+    OpenSavedMessages,
+    OpenScheduled,
+    ToggleFocusMode,
+    MarkAllRead,
 }
 
 struct SwitcherEntry {
@@ -1789,15 +1799,25 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
 
     let screen = ctx.content_rect();
     let q = app.quick_switcher_query.trim().to_lowercase();
-    let msgs_only = app.quick_switcher_messages_only;
+    let tab = app.quick_switcher_tab;
+    let tab_filter = match tab {
+        2 => crate::search::SearchFilterKind::Media,
+        3 => crate::search::SearchFilterKind::Links,
+        4 => crate::search::SearchFilterKind::Files,
+        5 => crate::search::SearchFilterKind::Starred,
+        _ => crate::search::SearchFilterKind::All,
+    };
+    let parsed_q = crate::search::parse_query(&app.quick_switcher_query);
     let mut entries: Vec<SwitcherEntry> = Vec::new();
 
     // 1. Matching chats across ALL accounts (when in All mode)
-    if !msgs_only {
+    if tab == 0 {
         for acc in &app.accounts {
             let acc_col = acc.color();
             for chat in &acc.chats {
+                let dname = chat.display_name();
                 let name_match = q.is_empty()
+                    || dname.to_lowercase().contains(&q)
                     || chat.name.to_lowercase().contains(&q)
                     || chat.phone.to_lowercase().contains(&q)
                     || acc.name.to_lowercase().contains(&q);
@@ -1814,7 +1834,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         chat.last_time.clone()
                     };
                     entries.push(SwitcherEntry {
-                        title: chat.name.clone(),
+                        title: dname.to_owned(),
                         subtitle: sub,
                         badge,
                         dot_color: acc_col,
@@ -1829,31 +1849,35 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     }
 
     // 2. Global message search across ALL chats & accounts with exact jump-to-message!
-    let min_msg_len = if msgs_only { 1 } else { 2 };
-    if q.len() >= min_msg_len {
+    let min_msg_len = match tab {
+        0 => 2,
+        1 => 1,
+        _ => 0,
+    };
+    let active_search = crate::search::is_active(&parsed_q, tab_filter);
+    if q.len() >= min_msg_len || (active_search && tab >= 2) {
         let mut msg_hits = 0usize;
         'acc_loop: for acc in &app.accounts {
             let acc_col = acc.color();
             for chat in &acc.chats {
                 let mut per_chat_hits = 0usize;
                 for m in chat.messages.iter().rev() {
-                    let body_l = m.body.to_lowercase();
-                    let file_l = m
-                        .attachment
-                        .as_ref()
-                        .map(|a| a.filename.to_lowercase())
-                        .unwrap_or_default();
-                    if body_l.contains(&q) || file_l.contains(&q) {
+                    if crate::search::message_matches(m, &parsed_q, tab_filter) {
                         let snippet: String = if !m.body.is_empty() {
                             m.body.replace('\n', " ").chars().take(78).collect()
+                        } else if let Some(att) = &m.attachment {
+                            format!("File: {}", att.filename)
+                        } else if m.voice_note.is_some() {
+                            "Voice message".to_owned()
+                        } else if let Some(p) = &m.poll {
+                            format!("Poll: {}", p.question)
+                        } else if let Some(cap) = &m.media_caption {
+                            cap.clone()
                         } else {
-                            m.attachment
-                                .as_ref()
-                                .map(|a| format!("File: {}", a.filename))
-                                .unwrap_or_default()
+                            "Media message".to_owned()
                         };
                         entries.push(SwitcherEntry {
-                            title: format!("{}  in  {}", m.sender, chat.name),
+                            title: format!("{}  in  {}", m.sender, chat.display_name()),
                             subtitle: format!("{} · {}", acc.name, snippet),
                             badge: m.timestamp.clone(),
                             dot_color: acc_col,
@@ -1878,7 +1902,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     }
 
     // 3. Matching accounts & quick commands (when in All mode)
-    if !msgs_only {
+    if tab == 0 {
         for acc in &app.accounts {
             if q.is_empty()
                 || acc.name.to_lowercase().contains(&q)
@@ -1948,6 +1972,30 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 "Silence or restore notifications and sounds",
                 "DND",
                 SwitcherAction::ToggleDnd,
+            ),
+            (
+                "Saved Messages (Note to Self)",
+                "Open your private scratchpad & saved notes chat",
+                "Notes",
+                SwitcherAction::OpenSavedMessages,
+            ),
+            (
+                "Scheduled Messages & Reminders",
+                "View, send now, or cancel queued sends and follow-ups",
+                "Queue",
+                SwitcherAction::OpenScheduled,
+            ),
+            (
+                "Toggle Focus / Zen Mode",
+                "Hide account rail and sidebar for distraction-free chat",
+                "Ctrl+Shift+F",
+                SwitcherAction::ToggleFocusMode,
+            ),
+            (
+                "Mark All Chats Read",
+                "Clear all unread badges across accounts",
+                "Read",
+                SwitcherAction::MarkAllRead,
             ),
             (
                 "Check for Updates on GitHub",
@@ -2050,42 +2098,59 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             ui.label(RichText::new("ESC").size(10.0).strong().color(palette.dim));
                         });
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for (is_msg_tab, label) in [(false, "All"), (true, "Messages")] {
-                                let active = app.quick_switcher_messages_only == is_msg_tab;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).size(11.0).strong().color(
-                                                if active {
-                                                    palette.on_accent
+                        ScrollArea::horizontal()
+                            .id_salt("quick-switcher-filter-tabs")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (t_idx, label) in [
+                                        (0usize, "All"),
+                                        (1, "Messages"),
+                                        (2, "Media"),
+                                        (3, "Links"),
+                                        (4, "Files"),
+                                        (5, "Starred"),
+                                    ] {
+                                        let active = app.quick_switcher_tab == t_idx;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(if active {
+                                                            palette.on_accent
+                                                        } else {
+                                                            palette.secondary
+                                                        }),
+                                                )
+                                                .fill(if active {
+                                                    palette.accent
                                                 } else {
-                                                    palette.secondary
-                                                },
-                                            ),
-                                        )
-                                        .fill(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.surface
-                                        })
-                                        .corner_radius(CornerRadius::same(7)),
-                                    )
-                                    .clicked()
-                                {
-                                    app.quick_switcher_messages_only = is_msg_tab;
-                                    app.quick_switcher_selected = 0;
-                                }
-                            }
-                            if app.quick_switcher_messages_only && q.is_empty() {
-                                ui.label(
-                                    RichText::new("Type any word to search across all chats")
-                                        .size(11.0)
-                                        .color(palette.dim),
-                                );
-                            }
-                        });
+                                                    palette.surface
+                                                })
+                                                .corner_radius(CornerRadius::same(7)),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.quick_switcher_tab = t_idx;
+                                            app.quick_switcher_selected = 0;
+                                        }
+                                    }
+                                });
+                            });
+                        if app.quick_switcher_tab == 1 && q.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Try operators: from:name has:photo has:file has:link has:voice is:starred",
+                                )
+                                .size(10.5)
+                                .color(palette.dim),
+                            );
+                        }
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
@@ -2243,6 +2308,10 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     app.dirty = true;
                 }
                 SwitcherAction::CheckUpdates => app.check_for_updates(true),
+                SwitcherAction::OpenSavedMessages => app.open_or_create_saved_messages(),
+                SwitcherAction::OpenScheduled => app.scheduled_modal_open = true,
+                SwitcherAction::ToggleFocusMode => app.toggle_focus_mode(),
+                SwitcherAction::MarkAllRead => app.mark_all_chats_read_all_accounts(),
             }
         }
     }
@@ -4224,5 +4293,214 @@ fn show_encrypted_backup_modal(app: &mut ObsidianApp, ctx: &egui::Context, palet
     } else if !open {
         app.pending_encrypted_backup_path = None;
         app.backup_restore_password_input.clear();
+    }
+}
+
+fn format_countdown_secs(secs_left: i64) -> String {
+    if secs_left <= 0 {
+        "Due now".to_owned()
+    } else if secs_left >= 86_400 {
+        format!(
+            "in {}d {}h",
+            secs_left / 86_400,
+            (secs_left % 86_400) / 3600
+        )
+    } else if secs_left >= 3600 {
+        format!("in {}h {}m", secs_left / 3600, (secs_left % 3600) / 60)
+    } else {
+        format!("in {}m", (secs_left / 60).max(1))
+    }
+}
+
+fn show_scheduled_reminders_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    if !app.scheduled_modal_open {
+        return;
+    }
+    let mut open = app.scheduled_modal_open;
+    let now_secs = chrono::Utc::now().timestamp();
+    let sched_snap = app.scheduled_messages.clone();
+    let rem_snap = app.reminders.clone();
+    let mut send_now_id: Option<u64> = None;
+    let mut cancel_sched_id: Option<u64> = None;
+    let mut cancel_rem_id: Option<u64> = None;
+    let mut jump_rem: Option<(u64, u64, u64)> = None;
+
+    Window::new("Scheduled Messages & Reminders")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(responsive_modal_size(ctx, 480.0, 440.0))
+        .frame(
+            Frame::new()
+                .fill(palette.overlay)
+                .stroke(Stroke::new(1.0, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ScrollArea::vertical()
+                .id_salt("scheduled-reminders-scroll")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Scheduled Messages ({})", sched_snap.len()))
+                            .size(13.5)
+                            .strong()
+                            .color(palette.accent),
+                    );
+                    ui.add_space(6.0);
+                    if sched_snap.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No scheduled messages queued. Use the 'Later' button when composing.",
+                            )
+                            .size(11.8)
+                            .color(palette.dim),
+                        );
+                    } else {
+                        for sm in &sched_snap {
+                            let when = chrono::Local
+                                .timestamp_opt(sm.send_at_secs, 0)
+                                .single()
+                                .map(|dt| dt.format("%b %d, %H:%M").to_string())
+                                .unwrap_or_else(|| "Scheduled".to_owned());
+                            let countdown = format_countdown_secs(sm.send_at_secs - now_secs);
+                            Frame::new()
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&sm.chat_name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{when} · {countdown}"))
+                                                        .size(11.0)
+                                                        .color(palette.accent),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(&sm.body)
+                                            .size(12.0)
+                                            .color(palette.secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Send Now").clicked() {
+                                            send_now_id = Some(sm.id);
+                                        }
+                                        if ui
+                                            .small_button(
+                                                RichText::new("Cancel").color(palette.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            cancel_sched_id = Some(sm.id);
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Message Reminders ({})", rem_snap.len()))
+                            .size(13.5)
+                            .strong()
+                            .color(palette.accent),
+                    );
+                    ui.add_space(6.0);
+                    if rem_snap.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No active reminders. Open any message menu and pick 'Remind me'.",
+                            )
+                            .size(11.8)
+                            .color(palette.dim),
+                        );
+                    } else {
+                        for rm in &rem_snap {
+                            let when = chrono::Local
+                                .timestamp_opt(rm.remind_at_secs, 0)
+                                .single()
+                                .map(|dt| dt.format("%b %d, %H:%M").to_string())
+                                .unwrap_or_else(|| "Reminder".to_owned());
+                            let countdown = format_countdown_secs(rm.remind_at_secs - now_secs);
+                            Frame::new()
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} · {}", rm.sender, rm.chat_name))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{when} · {countdown}"))
+                                                        .size(11.0)
+                                                        .color(palette.accent),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(&rm.preview)
+                                            .size(12.0)
+                                            .color(palette.secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Jump to Message").clicked() {
+                                            jump_rem = Some((rm.account_id, rm.chat_id, rm.msg_id));
+                                        }
+                                        if ui
+                                            .small_button(
+                                                RichText::new("Dismiss").color(palette.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            cancel_rem_id = Some(rm.id);
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+        });
+
+    app.scheduled_modal_open = open;
+    if let Some(id) = send_now_id {
+        app.send_scheduled_now(id);
+    }
+    if let Some(id) = cancel_sched_id {
+        app.cancel_scheduled(id);
+    }
+    if let Some(id) = cancel_rem_id {
+        app.cancel_reminder(id);
+    }
+    if let Some((aid, cid, mid)) = jump_rem {
+        app.scheduled_modal_open = false;
+        app.jump_to_account_chat_msg(aid, cid, mid);
     }
 }

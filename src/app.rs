@@ -182,6 +182,10 @@ pub struct ObsidianApp {
     pub chat_search: String,
     pub conv_search_open: bool,
     pub conv_search_query: String,
+    pub conv_search_filter: crate::search::SearchFilterKind,
+    pub conv_search_filter_only: bool,
+    pub conv_search_match_idx: usize,
+    pub conv_search_last_key: String,
 
     // Composer & interactive conversation state
     pub replying_to: Option<QuotedReply>,
@@ -237,7 +241,10 @@ pub struct ObsidianApp {
     pub quick_switcher_open: bool,
     pub quick_switcher_query: String,
     pub quick_switcher_selected: usize,
-    pub quick_switcher_messages_only: bool,
+    pub quick_switcher_tab: usize,
+    pub focus_mode: bool,
+    pub focus_saved_layout: Option<(bool, bool)>,
+    pub scheduled_modal_open: bool,
     pub scroll_to_msg_id: Option<u64>,
     pub highlight_msg: Option<(u64, Instant)>,
     pub update_state: UpdateCheckState,
@@ -530,6 +537,10 @@ impl ObsidianApp {
             chat_search: String::new(),
             conv_search_open: false,
             conv_search_query: String::new(),
+            conv_search_filter: crate::search::SearchFilterKind::All,
+            conv_search_filter_only: false,
+            conv_search_match_idx: 0,
+            conv_search_last_key: String::new(),
 
             replying_to: None,
             editing_message_id: None,
@@ -583,7 +594,10 @@ impl ObsidianApp {
             quick_switcher_open: false,
             quick_switcher_query: String::new(),
             quick_switcher_selected: 0,
-            quick_switcher_messages_only: false,
+            quick_switcher_tab: 0,
+            focus_mode: false,
+            focus_saved_layout: None,
+            scheduled_modal_open: false,
             scroll_to_msg_id: None,
             highlight_msg: None,
             update_state: if is_screenshot {
@@ -2065,6 +2079,7 @@ impl ObsidianApp {
                                     wa_jid: Some(group_jid.clone()),
                                     alt_jid: None,
                                     name: subject.clone(),
+                                    nickname: None,
                                     initials: make_initials(&subject),
                                     phone: group_jid.clone(),
                                     subtitle: "Group chat".to_owned(),
@@ -2466,6 +2481,7 @@ impl ObsidianApp {
                     wa_jid: Some(item.jid),
                     alt_jid: item.alt_jid,
                     name: resolved_name,
+                    nickname: None,
                     initials,
                     phone,
                     subtitle: if item.is_group {
@@ -2599,6 +2615,7 @@ impl ObsidianApp {
                             wa_jid: Some(chat_jid.clone()),
                             alt_jid: alt_jid.clone(),
                             name: resolved_name,
+                            nickname: None,
                             initials,
                             phone,
                             subtitle: if is_group {
@@ -2983,7 +3000,7 @@ impl ObsidianApp {
     }
 
     pub fn anim_progress(&self, ctx: &egui::Context, start: f64, duration_secs: f32) -> f32 {
-        if self.screenshot_path.is_some() {
+        if self.screenshot_path.is_some() || self.settings.reduce_motion {
             return 1.0;
         }
         let elapsed = (self.last_time_sec - start).max(0.0) as f32;
@@ -3420,6 +3437,14 @@ impl ObsidianApp {
         let before = self.scheduled_messages.len();
         self.scheduled_messages.retain(|s| s.id != sched_id);
         if self.scheduled_messages.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    pub fn cancel_reminder(&mut self, rem_id: u64) {
+        let before = self.reminders.len();
+        self.reminders.retain(|r| r.id != rem_id);
+        if self.reminders.len() != before {
             self.dirty = true;
         }
     }
@@ -4460,6 +4485,7 @@ impl ObsidianApp {
     pub fn jump_to_account_chat(&mut self, account_id: u64, chat_id: Option<u64>) {
         self.select_account(account_id);
         self.set_view(MainView::Chats);
+        self.mobile_tab = MobileTab::Inbox;
         if let Some(cid) = chat_id {
             self.select_chat(cid);
         }
@@ -5772,7 +5798,207 @@ impl ObsidianApp {
         self.emoji_picker_open = false;
         self.emoji_react_target_msg = None;
         self.attach_menu_open = false;
+        self.conv_search_match_idx = 0;
+        self.conv_search_last_key.clear();
         self.dirty = true;
+    }
+
+    /// Toggles distraction-free Focus Mode (hides Rail + Chat List and restores them cleanly).
+    pub fn toggle_focus_mode(&mut self) {
+        if !self.focus_mode {
+            self.focus_saved_layout = Some((
+                self.settings.show_account_rail,
+                self.settings.show_chat_sidebar,
+            ));
+            self.settings.show_account_rail = false;
+            self.settings.show_chat_sidebar = false;
+            self.focus_mode = true;
+        } else {
+            let (rail, sidebar) = self.focus_saved_layout.take().unwrap_or((true, true));
+            self.settings.show_account_rail = rail;
+            self.settings.show_chat_sidebar = sidebar;
+            self.focus_mode = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Opens or creates a pinned Saved Messages (Note to Self) conversation on WhatsApp.
+    pub fn open_or_create_saved_messages(&mut self) {
+        let target_acc_id = self
+            .active_account()
+            .filter(|a| !a.provider.is_web_app())
+            .map(|a| a.id)
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.enabled && !a.provider.is_web_app())
+                    .map(|a| a.id)
+            })
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| !a.provider.is_web_app())
+                    .map(|a| a.id)
+            });
+        let Some(account_id) = target_acc_id else {
+            self.push_toast(
+                "No WhatsApp Account",
+                "Add a WhatsApp account first to use Saved Messages.",
+                "Notes",
+            );
+            return;
+        };
+        let own_digits = self.account_own_digits(account_id);
+        let own_jid = (!own_digits.is_empty()).then(|| format!("{own_digits}@s.whatsapp.net"));
+        let new_chat_id = self.alloc_id();
+        let chosen_chat_id =
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                if let Some(existing) = acc.chats.iter().find(|c| {
+                    c.name.eq_ignore_ascii_case("Saved Messages")
+                        || own_jid
+                            .as_deref()
+                            .is_some_and(|j| c.wa_jid.as_deref() == Some(j))
+                }) {
+                    existing.id
+                } else {
+                    let now_secs = chrono::Utc::now().timestamp();
+                    acc.chats.insert(
+                        0,
+                        Chat {
+                            id: new_chat_id,
+                            wa_jid: own_jid,
+                            alt_jid: None,
+                            name: "Saved Messages".to_owned(),
+                            nickname: None,
+                            initials: "SM".to_owned(),
+                            phone: if own_digits.is_empty() {
+                                "Note to Self".to_owned()
+                            } else {
+                                format!("+{own_digits}")
+                            },
+                            subtitle: "Private notes, links & snippets".to_owned(),
+                            about: Some("Personal scratchpad & saved notes".to_owned()),
+                            presence_text: None,
+                            participant_count: None,
+                            participants: Vec::new(),
+                            participant_entries: Vec::new(),
+                            avatar_path: None,
+                            is_business: false,
+                            is_group: false,
+                            pinned: true,
+                            muted: true,
+                            muted_until_secs: None,
+                            archived: false,
+                            favorite: true,
+                            notes: String::new(),
+                            folders: Vec::new(),
+                            pinned_message_id: None,
+                            custom_wallpaper_path: None,
+                            disappearing_secs: 0,
+                            notify_sound: Some(NotificationTone::Silent),
+                            unread_count: 0,
+                            typing_text: None,
+                            avatar_seed: (new_chat_id % 7) as u32,
+                            last_timestamp_secs: now_secs,
+                            last_time: now_hhmm(),
+                            messages: Vec::new(),
+                            draft: String::new(),
+                        },
+                    );
+                    new_chat_id
+                }
+            } else {
+                return;
+            };
+        self.active_account_id = account_id;
+        self.view = MainView::Chats;
+        self.mobile_tab = MobileTab::Inbox;
+        self.select_chat(chosen_chat_id);
+        self.dirty = true;
+    }
+
+    /// Marks every unread chat on the active account as read.
+    pub fn mark_all_chats_read_active_account(&mut self) {
+        let mut count = 0usize;
+        if let Some(acc) = self.active_account_mut() {
+            for c in &mut acc.chats {
+                if c.unread_count > 0 {
+                    c.unread_count = 0;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.dirty = true;
+            self.push_toast(
+                "All Caught Up",
+                format!("Marked {count} chat(s) as read."),
+                "Inbox",
+            );
+        }
+    }
+
+    /// Marks every unread chat across all enabled accounts as read.
+    pub fn mark_all_chats_read_all_accounts(&mut self) {
+        let mut count = 0usize;
+        for acc in &mut self.accounts {
+            if !acc.enabled {
+                continue;
+            }
+            for c in &mut acc.chats {
+                if c.unread_count > 0 {
+                    c.unread_count = 0;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.dirty = true;
+            self.push_toast(
+                "All Caught Up",
+                format!("Marked {count} chat(s) across all accounts as read."),
+                "Inbox",
+            );
+        }
+    }
+
+    /// Loads the latest outgoing plain-text message in `chat_id` into the composer for quick editing.
+    pub fn start_edit_last_sent_message(&mut self, chat_id: u64) -> bool {
+        let found = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+            .and_then(|c| {
+                let m = c.messages.iter().rev().find(|m| {
+                    m.outgoing
+                        && !m.body.trim().is_empty()
+                        && m.attachment.is_none()
+                        && m.voice_note.is_none()
+                        && m.poll.is_none()
+                        && m.media_path.is_none()
+                })?;
+                c.draft = m.body.clone();
+                Some((m.id, c.draft.clone()))
+            });
+        if let Some((msg_id, draft)) = found {
+            self.editing_message_id = Some(msg_id);
+            self.replying_to = None;
+            crate::android_bridge::sync_ime_text(&draft, draft.encode_utf16().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets or clears a local custom nickname for `chat_id`.
+    pub fn set_chat_nickname(&mut self, chat_id: u64, nick: Option<String>) {
+        if let Some(c) = self
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+        {
+            let cleaned = nick.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            c.nickname = cleaned;
+            self.dirty = true;
+        }
     }
 
     pub fn record_recent_emoji(&mut self, emoji: &str) {
@@ -5988,15 +6214,65 @@ impl ObsidianApp {
         }
     }
 
-    /// Exports a clean timestamped plain-text transcript of the chat into the user's
-    /// configured Downloads folder (inspired by ZapFast's local chat export).
+    fn write_chat_export_file(&mut self, chat_name: &str, ext: &str, content: String) {
+        let safe_name: String = chat_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let safe_name = safe_name.trim_matches('_');
+        let fname = format!(
+            "{}_export.{ext}",
+            if safe_name.is_empty() {
+                "chat"
+            } else {
+                safe_name
+            }
+        );
+        let raw_dir = self.settings.download_folder.trim();
+        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| PathBuf::from(raw_dir))
+        } else {
+            PathBuf::from(raw_dir)
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join(&fname);
+        match std::fs::write(&dest, content.as_bytes()) {
+            Ok(()) => {
+                self.record_download_at(&fname, content.len() as u64, &dest.to_string_lossy());
+                self.push_toast(
+                    "Chat Exported",
+                    format!("Saved {fname} to Downloads"),
+                    "Export",
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    "Export Failed",
+                    format!("Could not write {fname}: {err}"),
+                    "Export",
+                );
+            }
+        }
+    }
+
+    /// Exports a clean timestamped plain-text transcript of the chat into Downloads.
     pub fn export_chat_transcript(&mut self, chat_id: u64) {
         let Some((chat_name, lines)) = self
             .active_account()
             .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
             .map(|c| {
                 let mut out = Vec::with_capacity(c.messages.len() + 4);
-                out.push(format!("OnyxHub Export — {}", c.name));
+                out.push(format!("OnyxHub Export — {}", c.display_name()));
                 out.push(format!("Messages exported: {}", c.messages.len()));
                 out.push(String::new());
                 for m in &c.messages {
@@ -6027,60 +6303,54 @@ impl ObsidianApp {
                     };
                     out.push(format!("[{ts_label}] {sender}: {content}"));
                 }
-                (c.name.clone(), out)
+                (c.display_name().to_owned(), out)
             })
         else {
             return;
         };
 
-        let safe_name: String = chat_name
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(40)
-            .collect();
-        let safe_name = safe_name.trim_matches('_');
-        let fname = format!(
-            "{}_export.txt",
-            if safe_name.is_empty() {
-                "chat"
-            } else {
-                safe_name
-            }
-        );
-        let raw_dir = self.settings.download_folder.trim();
-        let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(rest))
-                .unwrap_or_else(|| PathBuf::from(raw_dir))
-        } else {
-            PathBuf::from(raw_dir)
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        let dest = dir.join(&fname);
         let content = format!("{}\n", lines.join("\n"));
-        match std::fs::write(&dest, content.as_bytes()) {
-            Ok(()) => {
-                self.record_download_at(&fname, content.len() as u64, &dest.to_string_lossy());
-                self.push_toast(
-                    "Chat Exported",
-                    format!("Saved {fname} to Downloads"),
-                    "Export",
-                );
-            }
-            Err(err) => {
-                self.push_toast(
-                    "Export Failed",
-                    format!("Could not write {fname}: {err}"),
-                    "Export",
-                );
-            }
+        self.write_chat_export_file(&chat_name, "txt", content);
+    }
+
+    /// Exports the conversation as a formatted Markdown (`.md`) transcript into Downloads.
+    pub fn export_chat_markdown(&mut self, chat_id: u64) {
+        let Some((chat_name, content)) = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .map(|c| {
+                (
+                    c.display_name().to_owned(),
+                    crate::search::format_chat_markdown(c),
+                )
+            })
+        else {
+            return;
+        };
+        self.write_chat_export_file(&chat_name, "md", content);
+    }
+
+    /// Exports the conversation as structured JSON (`.json`) into Downloads.
+    pub fn export_chat_json(&mut self, chat_id: u64) {
+        let Some(res) = self
+            .active_account()
+            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+            .map(|c| {
+                (
+                    c.display_name().to_owned(),
+                    crate::search::format_chat_json(c),
+                )
+            })
+        else {
+            return;
+        };
+        match res.1 {
+            Ok(json) => self.write_chat_export_file(&res.0, "json", json),
+            Err(err) => self.push_toast(
+                "Export Failed",
+                format!("Could not serialize chat: {err}"),
+                "Export",
+            ),
         }
     }
 
@@ -6553,6 +6823,7 @@ impl ObsidianApp {
                         wa_jid: wa_jid.clone(),
                         alt_jid: None,
                         name: full_phone.clone(),
+                        nickname: None,
                         initials,
                         phone: full_phone.clone(),
                         subtitle: "Direct number chat".to_owned(),
@@ -7426,6 +7697,9 @@ fn merge_duplicate_chats(acc: &mut Account) {
                 }
                 if primary.about.is_none() {
                     primary.about = dup.about;
+                }
+                if primary.nickname.is_none() {
+                    primary.nickname = dup.nickname;
                 }
             } else {
                 j += 1;

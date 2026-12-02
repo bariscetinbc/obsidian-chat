@@ -49,6 +49,9 @@ pub enum AccentPreset {
     Violet,
     Amber,
     Rose,
+    CyberCyan,
+    SunsetCoral,
+    Monochrome,
 }
 
 impl AccentPreset {
@@ -59,6 +62,9 @@ impl AccentPreset {
             Self::Violet,
             Self::Amber,
             Self::Rose,
+            Self::CyberCyan,
+            Self::SunsetCoral,
+            Self::Monochrome,
         ]
     }
 
@@ -69,6 +75,9 @@ impl AccentPreset {
             Self::Violet => "Violet",
             Self::Amber => "Amber",
             Self::Rose => "Rose",
+            Self::CyberCyan => "Cyber Cyan",
+            Self::SunsetCoral => "Sunset Coral",
+            Self::Monochrome => "Monochrome",
         }
     }
 
@@ -79,6 +88,9 @@ impl AccentPreset {
             Self::Violet => Color32::from_rgb(0x9b, 0x6b, 0xff),
             Self::Amber => Color32::from_rgb(0xf5, 0xa6, 0x23),
             Self::Rose => Color32::from_rgb(0xf4, 0x5d, 0x85),
+            Self::CyberCyan => Color32::from_rgb(0x00, 0xd4, 0xff),
+            Self::SunsetCoral => Color32::from_rgb(0xff, 0x6b, 0x4a),
+            Self::Monochrome => Color32::from_rgb(0xd0, 0xd7, 0xde),
         }
     }
 }
@@ -203,7 +215,14 @@ impl Palette {
                 255 - ((255 - accent.g()) as f32 * 0.32) as u8,
                 255 - ((255 - accent.b()) as f32 * 0.32) as u8,
             );
-            self.on_accent = Color32::WHITE;
+            let luma = 0.2126 * (accent.r() as f32 / 255.0)
+                + 0.7152 * (accent.g() as f32 / 255.0)
+                + 0.0722 * (accent.b() as f32 / 255.0);
+            self.on_accent = if luma > 0.55 {
+                Color32::from_rgb(0x0b, 0x10, 0x15)
+            } else {
+                Color32::WHITE
+            };
         }
         self
     }

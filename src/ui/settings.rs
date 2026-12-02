@@ -943,6 +943,22 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.settings.integrated_account_selector,
             &mut app.dirty,
         );
+        toggle_row(
+            ui,
+            palette,
+            "Double-click / double-tap message to reply",
+            "Double-click (or double-tap on phone) any chat bubble to start a quoted reply.",
+            &mut app.settings.double_click_to_reply,
+            &mut app.dirty,
+        );
+        toggle_row(
+            ui,
+            palette,
+            "Reduce motion",
+            "Turn off slide and view-switching animations for instant snappy transitions.",
+            &mut app.settings.reduce_motion,
+            &mut app.dirty,
+        );
     });
 
     settings_card(ui, palette, "Floating Monitoring Panel", |ui| {
@@ -1091,6 +1107,13 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     );
                 }
             }
+        }
+        let pending_sched = app.scheduled_messages.len() + app.reminders.len();
+        if ui
+            .button(format!("Scheduled Messages & Reminders ({pending_sched})"))
+            .clicked()
+        {
+            app.scheduled_modal_open = true;
         }
     });
 

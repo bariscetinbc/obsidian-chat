@@ -2,6 +2,23 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.1.0
+
+### Search Upgrade & 16 New Features
+- **Unified Search & Operators (`from:`, `has:`, `is:starred`)**: Filter messages anywhere by sender (`from:name` / `from:me`), type (`has:photo`, `has:video`, `has:media`, `has:file`, `has:link`, `has:voice`, `has:poll`, `has:location`), and starred status (`is:starred`) across message bodies, captions, file names, voice transcripts, translations, polls, and locations.
+- **Upgraded In-Chat Search (`Ctrl+F`)**: Jump between matches with `↑` / `↓` (`Shift+Enter` / `Enter`), see exact match position (`2/14`), filter by category pills (`All`, `Media`, `Files`, `Links`, `Voice`, `Polls`, `Starred`), and toggle **Filter** mode to isolate hits or keep full chat context highlighted.
+- **One-Tap Global Search (`Ctrl+K`) + Filter Tabs + Sidebar/Mobile Message Hits**: Dedicated Global Search buttons on desktop and Android with `All`, `Messages`, `Media`, `Links`, `Files`, and `Starred` tabs, plus inline matching message results right in the Desktop chat sidebar and Mobile unified inbox search bar.
+- **Group `@mention` Autocomplete**: Type `@` in any group chat to pick members with one click/tap or `Tab`.
+- **Up-Arrow Quick Edit Last Sent Message**: Press `ArrowUp` in an empty composer box to immediately edit your most recent outgoing text message.
+- **Double-Click / Double-Tap to Quick-Reply**: Double-click (or double-tap on phone) any bubble to start a quoted reply (configurable in Settings).
+- **`Drafts` Filter Chip & One-Click "Mark All Read"**: Jump straight to conversations with unsent drafts, and clear all unread badges in one click from the `Unread` tab.
+- **Saved Messages (Note to Self) & Custom Chat Nicknames**: Open a pinned personal scratchpad chat with one click, and assign local custom nicknames/aliases per chat inside Contact/Group Info.
+- **Fenced Code Blocks with Copy, Clickable Emails/Phones, Copy Link URL & Word Counter**: Multi-line ```` ```code``` ```` blocks render in a dark monospace card with a one-click **Copy** button; emails and international `+` phone numbers are clickable alongside URLs; link previews include a **Copy** button; and longer drafts display a live character & word count.
+- **Scheduled Messages & Reminders Manager + Focus / Zen Mode (`Ctrl+Shift+F`)**: View, send immediately, or cancel scheduled sends and reminders in one modal, and toggle distraction-free Focus Mode with one click or `Ctrl+Shift+F`.
+- **Markdown (`.md`) & JSON (`.json`) Exports, Chat Insights & Accessibility**: Export chats cleanly as `.txt`, `.md`, or `.json` (fixing the summary stub), inspect sent/received balance, peak active hour, and top emojis in Contact Info, pick 3 new Obsidian accents (**Cyber Cyan**, **Sunset Coral**, **Monochrome**), or enable **Reduce Motion** in Settings.
+
+---
+
 ## v2.0.3
 
 ### What's New, Fixed & Optimized
