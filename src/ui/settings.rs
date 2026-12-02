@@ -862,23 +862,59 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .color(palette.text),
             );
             if ui.small_button(" - ").clicked() {
-                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(10).max(75);
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(1).max(70);
                 app.dirty = true;
             }
-            ui.label(
-                RichText::new(format!("{}%", app.settings.zoom_percent))
-                    .size(13.0)
-                    .strong()
-                    .color(palette.accent),
+            let zoom_id = egui::Id::unique("settings-zoom-input");
+            let (mut last_seen, mut buf): (u16, String) =
+                ui.ctx().data(|d| d.get_temp(zoom_id)).unwrap_or_else(|| {
+                    (
+                        app.settings.zoom_percent,
+                        app.settings.zoom_percent.to_string(),
+                    )
+                });
+            if last_seen != app.settings.zoom_percent {
+                buf = app.settings.zoom_percent.to_string();
+                last_seen = app.settings.zoom_percent;
+            }
+            let resp = ui.add(
+                TextEdit::singleline(&mut buf)
+                    .desired_width(44.0)
+                    .text_color(palette.accent),
             );
+            if resp.changed() {
+                buf.retain(|c| c.is_ascii_digit());
+                if buf.len() > 3 {
+                    buf.truncate(3);
+                }
+            }
+            let pressed_enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if resp.lost_focus() || pressed_enter {
+                if let Ok(parsed) = buf.trim().parse::<u16>() {
+                    let clamped = parsed.clamp(70, 150);
+                    app.settings.zoom_percent = clamped;
+                    app.dirty = true;
+                    buf = clamped.to_string();
+                    last_seen = clamped;
+                } else {
+                    buf = app.settings.zoom_percent.to_string();
+                }
+            }
+            ui.label(RichText::new("%").size(13.0).strong().color(palette.accent));
             if ui.small_button(" + ").clicked() {
-                app.settings.zoom_percent = (app.settings.zoom_percent + 10).min(150);
+                app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(150);
+                buf = app.settings.zoom_percent.to_string();
+                last_seen = app.settings.zoom_percent;
                 app.dirty = true;
             }
             if ui.small_button("Reset").clicked() {
                 app.settings.zoom_percent = 100;
+                buf = "100".to_owned();
+                last_seen = 100;
                 app.dirty = true;
             }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(zoom_id, (last_seen, buf)));
         });
     });
 

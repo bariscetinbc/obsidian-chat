@@ -92,7 +92,7 @@ impl eframe::App for ObsidianApp {
         }
 
         // Apply UI zoom factor ONLY when changed (avoids per-frame style churn)
-        let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.75, 1.5);
+        let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.70, 1.50);
         if (zoom - self.last_applied_zoom).abs() > 0.001 {
             self.last_applied_zoom = zoom;
             ctx.set_zoom_factor(zoom);
@@ -709,7 +709,7 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             if let Some(lb) = app.lightbox_image.as_mut() {
                 lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
             } else {
-                app.settings.zoom_percent = (app.settings.zoom_percent + 10).min(150);
+                app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(150);
                 app.dirty = true;
             }
         }
@@ -721,7 +721,7 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
                     lb.pan = [0.0, 0.0];
                 }
             } else {
-                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(10).max(75);
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(1).max(70);
                 app.dirty = true;
             }
         }

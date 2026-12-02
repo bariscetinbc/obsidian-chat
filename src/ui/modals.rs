@@ -12,9 +12,10 @@ use crate::theme::{
 
 fn responsive_modal_size(ctx: &egui::Context, max_w: f32, max_h: f32) -> egui::Vec2 {
     let r = ctx.content_rect();
+    let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
     vec2(
-        (r.width() - 24.0).clamp(260.0, max_w),
-        (r.height() - 64.0).clamp(240.0, max_h),
+        (r.width() - 28.0).clamp(240.0, max_w),
+        (r.height() - safe_top - safe_bottom - 56.0).clamp(200.0, max_h),
     )
 }
 
@@ -1472,9 +1473,22 @@ fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     let mut open_chat: Option<(u64, u64, u64)> = None;
     let mut dismiss_id: Option<u64> = None;
 
+    let (safe_top, _) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+    let screen_w = ctx.content_rect().width();
+    let is_mobile = cfg!(target_os = "android") || screen_w < 680.0;
+    let (anchor, offset, card_max_w) = if is_mobile {
+        (
+            Align2::CENTER_TOP,
+            vec2(0.0, safe_top + 10.0),
+            (screen_w - 56.0).clamp(200.0, 340.0),
+        )
+    } else {
+        (Align2::RIGHT_TOP, vec2(-16.0, safe_top + 16.0), 320.0)
+    };
+
     egui::Area::new(egui::Id::unique("obsidian-toasts"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
+        .anchor(anchor, offset)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             for toast in &mut app.toasts {
@@ -1486,7 +1500,7 @@ fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width(320.0);
+                        ui.set_max_width(card_max_w);
                         ui.horizontal(|ui| {
                             let title_resp = ui.add(
                                 egui::Label::new(
@@ -4079,7 +4093,7 @@ fn show_status_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
             );
             ScrollArea::vertical()
                 .id_salt("status-updates-scroll")
-                .max_height(260.0)
+                .max_height(ui.available_height().max(110.0))
                 .show(ui, |ui| {
                     if updates.is_empty() {
                         ui.label(

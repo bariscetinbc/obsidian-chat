@@ -2,6 +2,14 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.0.2
+
+### What's Fixed
+- **1% Interface Zoom & Direct Numeric Input**: Interface zoom in Settings and zoom shortcuts now step cleanly in 1% increments (`70%–150%`) without skipping `100%`, and you can type an exact percentage directly.
+- **Android Safe-Area & Mobile Popup Sizing**: Floating status banners and modals on phones now respect top/bottom system bar safe areas and fit narrow screens without cutting off.
+
+---
+
 ## v2.0.1
 
 ### What's New & Fixed
