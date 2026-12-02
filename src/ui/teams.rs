@@ -1,6 +1,4 @@
-use egui::{
-    CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextEdit, Ui, vec2,
-};
+use egui::{CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 
 use crate::app::ObsidianApp;
 use crate::teams::{TeamsStatus, normalize_teams_url};
@@ -67,24 +65,28 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        // Account badge + name
-                        let (br, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                        paint_provider_badge(
-                            ui.painter(),
-                            br.center(),
-                            11.5,
-                            provider,
-                            acc_color,
-                            acc_enabled,
-                        );
-                        ui.label(
-                            RichText::new(&acc_name)
-                                .size(13.5)
-                                .strong()
-                                .color(palette.text),
-                        );
+                        let is_mobile =
+                            cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+                        if !is_mobile {
+                            // Account badge + name
+                            let (br, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            paint_provider_badge(
+                                ui.painter(),
+                                br.center(),
+                                11.5,
+                                provider,
+                                acc_color,
+                                acc_enabled,
+                            );
+                            ui.label(
+                                RichText::new(&acc_name)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(palette.text),
+                            );
 
-                        ui.add_space(6.0);
+                            ui.add_space(6.0);
+                        }
 
                         // Crisp vector navigation buttons (Back, Forward, Reload, Home)
                         if icon_button(ui, palette, Icon::ArrowLeft, 28.0, false, "Back").clicked()
@@ -134,9 +136,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Log Out")
-                                            .size(11.5)
-                                            .color(palette.danger),
+                                        RichText::new("Log Out").size(11.5).color(palette.danger),
                                     )
                                     .fill(palette.surface)
                                     .stroke(Stroke::new(1.0, palette.outline))
@@ -150,9 +150,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Edit")
-                                            .size(11.5)
-                                            .color(palette.text),
+                                        RichText::new("Edit").size(11.5).color(palette.text),
                                     )
                                     .fill(palette.surface)
                                     .stroke(Stroke::new(1.0, palette.outline))
@@ -222,16 +220,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 }
                             });
                         });
-                });
-            } else if cfg!(target_os = "android") {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Embedded desktop web apps ({prov_label}) run inside Obsidian Chat on Linux, Windows, and macOS."
-                        ))
-                        .size(13.5)
-                        .color(palette.secondary),
-                    );
                 });
             } else {
                 ui.centered_and_justified(|ui| {

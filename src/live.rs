@@ -20,13 +20,14 @@ use whatsapp_rust::wacore::time::from_secs_or_now;
 use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::{
-    AppStateResyncMode, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    UploadOptions, WAPatchName,
+    AppStateResyncMode, GroupCreateOptions, GroupDescription, GroupParticipantOptions,
+    GroupSubject, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
+    ProfilePictureType, StatusSendOptions, UploadOptions, WAPatchName,
 };
 
 use crate::model::{
     DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, QuotedReply,
-    SharedContact, SharedLocation, SharedPoll, VoiceNote,
+    SharedContact, SharedLocation, SharedPoll, StatusUpdate, VoiceNote,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -367,10 +368,60 @@ pub enum LiveEvent {
         wa_id: String,
         error: String,
     },
+    PollCreated {
+        account_id: u64,
+        chat_jid: String,
+        wa_id: String,
+        question: String,
+        options: Vec<String>,
+        selectable_count: u32,
+        secret: Vec<u8>,
+        creator_jid: String,
+    },
+    PollVotesUpdated {
+        account_id: u64,
+        chat_jid: String,
+        poll_msg_id: String,
+        voter_jid: String,
+        selected_options: Vec<String>,
+    },
+    StatusReceived {
+        account_id: u64,
+        update: StatusUpdate,
+    },
+    GroupCreated {
+        account_id: u64,
+        group_jid: String,
+        subject: String,
+    },
+    GroupInviteLink {
+        account_id: u64,
+        group_jid: String,
+        link: String,
+    },
+    GroupAdminResult {
+        account_id: u64,
+        group_jid: String,
+        message: String,
+        left_group: bool,
+    },
     Log {
         level: &'static str,
         message: String,
     },
+}
+
+#[derive(Clone, Debug)]
+pub enum GroupAdminOp {
+    SetSubject(String),
+    SetDescription(String),
+    AddParticipant(String),
+    RemoveParticipant(String),
+    PromoteParticipant(String),
+    DemoteParticipant(String),
+    SetDisappearing(u32),
+    FetchInviteLink,
+    LeaveGroup,
 }
 
 pub enum LiveCommand {
@@ -478,6 +529,50 @@ pub enum LiveCommand {
     },
     Disconnect {
         account_id: u64,
+    },
+    CreatePoll {
+        account_id: u64,
+        jid: String,
+        question: String,
+        options: Vec<String>,
+        multi_select: bool,
+    },
+    VotePoll {
+        account_id: u64,
+        chat_jid: String,
+        poll_msg_id: String,
+        creator_jid: String,
+        secret: Vec<u8>,
+        selected_options: Vec<String>,
+    },
+    SendLocation {
+        account_id: u64,
+        jid: String,
+        lat: f64,
+        lon: f64,
+        name: Option<String>,
+        address: Option<String>,
+    },
+    SendSticker {
+        account_id: u64,
+        jid: String,
+        file_path: PathBuf,
+    },
+    CreateGroup {
+        account_id: u64,
+        subject: String,
+        participants: Vec<String>,
+    },
+    GroupAdminAction {
+        account_id: u64,
+        group_jid: String,
+        op: GroupAdminOp,
+    },
+    PostTextStatus {
+        account_id: u64,
+        text: String,
+        bg_argb: u32,
+        recipient_jids: Vec<String>,
     },
     Logout {
         account_id: u64,
@@ -598,6 +693,10 @@ impl LiveManager {
                                             std::sync::atomic::AtomicBool::new(false),
                                         );
                                         let pairing_phone = Arc::new(Mutex::new(None::<String>));
+                                        let pair_code_needs_refresh = Arc::new(
+                                            std::sync::atomic::AtomicBool::new(false),
+                                        );
+                                        let poll_secrets = Arc::new(Mutex::new(HashMap::new()));
                                         let handler = BridgeEventHandler {
                                             account_id,
                                             db_path: db_path.clone(),
@@ -606,6 +705,9 @@ impl LiveManager {
                                             waker: worker_waker.clone(),
                                             connected: connected_flag.clone(),
                                             pairing_phone: pairing_phone.clone(),
+                                            pair_code_needs_refresh: pair_code_needs_refresh
+                                                .clone(),
+                                            poll_secrets: poll_secrets.clone(),
                                         };
                                         let bot_res = Bot::builder()
                                             .with_backend(store)
@@ -632,6 +734,8 @@ impl LiveManager {
                                                         client,
                                                         connected: connected_flag,
                                                         pairing_phone,
+                                                        pair_code_needs_refresh,
+                                                        poll_secrets,
                                                     },
                                                 );
                                                 emit(
@@ -691,6 +795,8 @@ impl LiveManager {
                                     continue;
                                 }
                                 if let Some(sess) = sessions.get(&account_id) {
+                                    sess.pair_code_needs_refresh
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
                                     if let Ok(mut g) = sess.pairing_phone.lock() {
                                         *g = Some(clean_digits.clone());
                                     }
@@ -708,8 +814,12 @@ impl LiveManager {
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
+                                        client.cancel_pair_code().await;
                                         let opts = PairCodeOptions {
                                             phone_number: clean_digits.clone(),
+                                            platform_id: Some(
+                                                whatsapp_rust::pair_code::CompanionWebClientType::Chrome,
+                                            ),
                                             ..Default::default()
                                         };
                                         match client.pair_with_code(opts).await {
@@ -1021,6 +1131,7 @@ impl LiveManager {
                                         match parsed {
                                             Ok(target) => {
                                                 let file_len = bytes.len() as u64;
+                                                let is_ogg = bytes.starts_with(b"OggS");
                                                 match client
                                                     .upload(bytes, MediaType::Audio, UploadOptions::default())
                                                     .await
@@ -1036,8 +1147,11 @@ impl LiveManager {
                                                         am.file_length = Some(up.file_length.max(file_len));
                                                         am.media_key_timestamp =
                                                             Some(up.media_key_timestamp);
-                                                        am.mimetype =
-                                                            Some("audio/ogg; codecs=opus".to_owned());
+                                                        am.mimetype = Some(if is_ogg {
+                                                            "audio/ogg; codecs=opus".to_owned()
+                                                        } else {
+                                                            "audio/mp4".to_owned()
+                                                        });
                                                         am.ptt = Some(true);
                                                         am.seconds = Some(duration_secs.max(1));
                                                         if !waveform.is_empty() {
@@ -1853,6 +1967,611 @@ impl LiveManager {
                                     });
                                 }
                             }
+                            LiveCommand::CreatePoll {
+                                account_id,
+                                jid,
+                                question,
+                                options,
+                                multi_select,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    let poll_secrets = sess.poll_secrets.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(target) = jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let selectable = if multi_select { 0 } else { 1 };
+                                        match client
+                                            .polls()
+                                            .create(target, &question, &options, selectable)
+                                            .await
+                                        {
+                                            Ok(created) => {
+                                                let wa_id = created.send_result().message_id.to_string();
+                                                let creator_jid = created.creator().to_string();
+                                                let secret = created.secret().as_bytes().to_vec();
+                                                if let Ok(mut guard) = poll_secrets.lock() {
+                                                    guard.insert(
+                                                        wa_id.clone(),
+                                                        (
+                                                            creator_jid.clone(),
+                                                            secret.clone(),
+                                                            options.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::PollCreated {
+                                                        account_id,
+                                                        chat_jid: jid,
+                                                        wa_id,
+                                                        question,
+                                                        options,
+                                                        selectable_count: selectable,
+                                                        secret,
+                                                        creator_jid,
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!("Create poll failed: {err}"),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::VotePoll {
+                                account_id,
+                                chat_jid,
+                                poll_msg_id,
+                                creator_jid,
+                                secret,
+                                selected_options,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let (Ok(chat), Ok(creator)) =
+                                            (chat_jid.parse::<Jid>(), creator_jid.parse::<Jid>())
+                                        else {
+                                            return;
+                                        };
+                                        match client
+                                            .polls()
+                                            .vote_raw(
+                                                chat,
+                                                &poll_msg_id,
+                                                &creator,
+                                                &secret,
+                                                &selected_options,
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "INFO",
+                                                    message: "Poll vote sent to WhatsApp.".to_owned(),
+                                                },
+                                            ),
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!("Poll vote failed: {err}"),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SendLocation {
+                                account_id,
+                                jid,
+                                lat,
+                                lon,
+                                name,
+                                address,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(target) = jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let mut loc = wa::message::LocationMessage::default();
+                                        loc.degrees_latitude = Some(lat);
+                                        loc.degrees_longitude = Some(lon);
+                                        loc.name = name;
+                                        loc.address = address;
+                                        let mut wa_msg = wa::Message::default();
+                                        wa_msg.location_message = MessageField::some(loc);
+                                        if let Err(err) = client.send_message(target, wa_msg).await {
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!("Send location failed: {err}"),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::SendSticker {
+                                account_id,
+                                jid,
+                                file_path,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(target) = jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let Ok(bytes) = tokio::fs::read(&file_path).await else {
+                                            return;
+                                        };
+                                        let file_len = bytes.len() as u64;
+                                        match client
+                                            .upload(
+                                                bytes,
+                                                MediaType::Sticker,
+                                                UploadOptions::default(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(up) => {
+                                                let mut sm = wa::message::StickerMessage::default();
+                                                sm.url = Some(up.url);
+                                                sm.direct_path = Some(up.direct_path);
+                                                sm.media_key = Some(up.media_key.to_vec());
+                                                sm.file_sha256 = Some(up.file_sha256.to_vec());
+                                                sm.file_enc_sha256 =
+                                                    Some(up.file_enc_sha256.to_vec());
+                                                sm.file_length = Some(up.file_length.max(file_len));
+                                                sm.media_key_timestamp =
+                                                    Some(up.media_key_timestamp);
+                                                sm.mimetype = Some("image/webp".to_owned());
+                                                sm.is_animated = Some(false);
+                                                let mut wa_msg = wa::Message::default();
+                                                wa_msg.sticker_message = MessageField::some(sm);
+                                                if let Err(err) =
+                                                    client.send_message(target, wa_msg).await
+                                                {
+                                                    emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::Log {
+                                                            level: "WARN",
+                                                            message: format!(
+                                                                "Send sticker failed: {err}"
+                                                            ),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!("Sticker upload failed: {err}"),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::CreateGroup {
+                                account_id,
+                                subject,
+                                participants,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let mut p_opts = Vec::new();
+                                        for raw in &participants {
+                                            let trimmed = raw.trim();
+                                            let jid_str = if trimmed.contains('@') {
+                                                trimmed.to_owned()
+                                            } else {
+                                                let d: String = trimmed
+                                                    .chars()
+                                                    .filter(|c| c.is_ascii_digit())
+                                                    .collect();
+                                                if d.len() < 7 {
+                                                    continue;
+                                                }
+                                                format!("{d}@s.whatsapp.net")
+                                            };
+                                            if let Ok(pj) = jid_str.parse::<Jid>() {
+                                                p_opts.push(GroupParticipantOptions::new(pj));
+                                            }
+                                        }
+                                        let mut opts = GroupCreateOptions::new(subject.clone());
+                                        opts.participants = p_opts;
+                                        match client.groups().create_group(opts).await {
+                                            Ok(created) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::GroupCreated {
+                                                    account_id,
+                                                    group_jid: created.metadata.id.to_string(),
+                                                    subject: created
+                                                        .metadata
+                                                        .subject
+                                                        .unwrap_or_else(|| subject.clone()),
+                                                },
+                                            ),
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::GroupAdminResult {
+                                                    account_id,
+                                                    group_jid: String::new(),
+                                                    message: format!(
+                                                        "Could not create group: {err}"
+                                                    ),
+                                                    left_group: false,
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::GroupAdminAction {
+                                account_id,
+                                group_jid,
+                                op,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(gjid) = group_jid.parse::<Jid>() else {
+                                            return;
+                                        };
+                                        let parse_member = |raw: &str| -> Option<Jid> {
+                                            let t = raw.trim();
+                                            if t.contains('@') {
+                                                t.parse::<Jid>().ok()
+                                            } else {
+                                                let d: String = t
+                                                    .chars()
+                                                    .filter(|c| c.is_ascii_digit())
+                                                    .collect();
+                                                (d.len() >= 7)
+                                                    .then(|| format!("{d}@s.whatsapp.net"))
+                                                    .and_then(|s| s.parse::<Jid>().ok())
+                                            }
+                                        };
+                                        match op {
+                                            GroupAdminOp::SetSubject(subj) => {
+                                                let msg = match GroupSubject::new(subj) {
+                                                    Ok(gs) => match client
+                                                        .groups()
+                                                        .set_subject(gjid.clone(), gs)
+                                                        .await
+                                                    {
+                                                        Ok(()) => "Group name updated.".to_owned(),
+                                                        Err(e) => {
+                                                            format!("Failed to rename group: {e}")
+                                                        }
+                                                    },
+                                                    Err(e) => format!("Invalid group name: {e}"),
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::SetDescription(desc) => {
+                                                let gd_res = if desc.trim().is_empty() {
+                                                    Ok(None)
+                                                } else {
+                                                    GroupDescription::new(desc).map(Some)
+                                                };
+                                                let msg = match gd_res {
+                                                    Ok(gd) => match client
+                                                        .groups()
+                                                        .set_description(
+                                                            gjid.clone(),
+                                                            gd,
+                                                            PreviousDescription::Resolve,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(()) => {
+                                                            "Group description updated.".to_owned()
+                                                        }
+                                                        Err(e) => format!(
+                                                            "Failed to update description: {e}"
+                                                        ),
+                                                    },
+                                                    Err(e) => {
+                                                        format!("Invalid description: {e}")
+                                                    }
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::AddParticipant(who) => {
+                                                let msg = if let Some(mj) = parse_member(&who) {
+                                                    match client
+                                                        .groups()
+                                                        .add_participants(gjid.clone(), &[mj])
+                                                        .await
+                                                    {
+                                                        Ok(_) => "Member added.".to_owned(),
+                                                        Err(e) => {
+                                                            format!("Could not add member: {e}")
+                                                        }
+                                                    }
+                                                } else {
+                                                    "Enter a valid phone number with country code."
+                                                        .to_owned()
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::RemoveParticipant(who) => {
+                                                let msg = if let Some(mj) = parse_member(&who) {
+                                                    match client
+                                                        .groups()
+                                                        .remove_participants(gjid.clone(), &[mj])
+                                                        .await
+                                                    {
+                                                        Ok(_) => "Member removed.".to_owned(),
+                                                        Err(e) => {
+                                                            format!("Could not remove member: {e}")
+                                                        }
+                                                    }
+                                                } else {
+                                                    "Invalid member identifier.".to_owned()
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::PromoteParticipant(who) => {
+                                                let msg = if let Some(mj) = parse_member(&who) {
+                                                    match client
+                                                        .groups()
+                                                        .promote_participants(gjid.clone(), &[mj])
+                                                        .await
+                                                    {
+                                                        Ok(_) => "Member promoted to admin."
+                                                            .to_owned(),
+                                                        Err(e) => format!("Promote failed: {e}"),
+                                                    }
+                                                } else {
+                                                    "Invalid member identifier.".to_owned()
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::DemoteParticipant(who) => {
+                                                let msg = if let Some(mj) = parse_member(&who) {
+                                                    match client
+                                                        .groups()
+                                                        .demote_participants(gjid.clone(), &[mj])
+                                                        .await
+                                                    {
+                                                        Ok(_) => "Admin demoted.".to_owned(),
+                                                        Err(e) => format!("Demote failed: {e}"),
+                                                    }
+                                                } else {
+                                                    "Invalid member identifier.".to_owned()
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::SetDisappearing(secs) => {
+                                                let msg = match client
+                                                    .groups()
+                                                    .set_ephemeral(gjid.clone(), secs)
+                                                    .await
+                                                {
+                                                    Ok(()) => if secs == 0 {
+                                                        "Disappearing messages turned off."
+                                                            .to_owned()
+                                                    } else {
+                                                        "Disappearing messages timer updated."
+                                                            .to_owned()
+                                                    },
+                                                    Err(e) => format!(
+                                                        "Could not update disappearing timer: {e}"
+                                                    ),
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: false,
+                                                    },
+                                                );
+                                            }
+                                            GroupAdminOp::FetchInviteLink => {
+                                                match client
+                                                    .groups()
+                                                    .get_invite_link(gjid.clone(), false)
+                                                    .await
+                                                {
+                                                    Ok(link) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::GroupInviteLink {
+                                                            account_id,
+                                                            group_jid,
+                                                            link,
+                                                        },
+                                                    ),
+                                                    Err(e) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::GroupAdminResult {
+                                                            account_id,
+                                                            group_jid,
+                                                            message: format!(
+                                                                "Invite link unavailable: {e}"
+                                                            ),
+                                                            left_group: false,
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            GroupAdminOp::LeaveGroup => {
+                                                let (msg, left) = match client
+                                                    .groups()
+                                                    .leave(gjid.clone())
+                                                    .await
+                                                {
+                                                    Ok(()) => ("Left group.".to_owned(), true),
+                                                    Err(e) => (
+                                                        format!("Could not leave group: {e}"),
+                                                        false,
+                                                    ),
+                                                };
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::GroupAdminResult {
+                                                        account_id,
+                                                        group_jid,
+                                                        message: msg,
+                                                        left_group: left,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            LiveCommand::PostTextStatus {
+                                account_id,
+                                text,
+                                bg_argb,
+                                recipient_jids,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let client = sess.client.clone();
+                                    let tx = evt_tx.clone();
+                                    let wk = worker_waker.clone();
+                                    tokio::spawn(async move {
+                                        let mut recips: Vec<Jid> = recipient_jids
+                                            .iter()
+                                            .filter_map(|s| s.parse::<Jid>().ok())
+                                            .collect();
+                                        if let Some(own) = client.pn() {
+                                            let own_na = own.to_non_ad();
+                                            if !recips.contains(&own_na) {
+                                                recips.push(own_na);
+                                            }
+                                        }
+                                        match client
+                                            .status()
+                                            .send_text(
+                                                &text,
+                                                bg_argb,
+                                                wa::message::extended_text_message::FontType::SYSTEM,
+                                                &recips,
+                                                StatusSendOptions::default(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "INFO",
+                                                    message: "Status update posted to WhatsApp."
+                                                        .to_owned(),
+                                                },
+                                            ),
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::Log {
+                                                    level: "WARN",
+                                                    message: format!("Post status failed: {err}"),
+                                                },
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
                             LiveCommand::Disconnect { account_id } => {
                                 sessions.remove(&account_id);
                                 emit(
@@ -1911,11 +2630,15 @@ impl LiveManager {
     }
 }
 
+type PollSecretsMap = Arc<Mutex<HashMap<String, (String, Vec<u8>, Vec<String>)>>>;
+
 struct ActiveSession {
     handle: BotHandle,
     client: Arc<Client>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     pairing_phone: Arc<Mutex<Option<String>>>,
+    pair_code_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
+    poll_secrets: PollSecretsMap,
 }
 
 struct BridgeEventHandler {
@@ -1926,6 +2649,8 @@ struct BridgeEventHandler {
     waker: UiWaker,
     connected: Arc<std::sync::atomic::AtomicBool>,
     pairing_phone: Arc<Mutex<Option<String>>>,
+    pair_code_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
+    poll_secrets: PollSecretsMap,
 }
 
 fn zapfast_device_name() -> String {
@@ -1955,22 +2680,44 @@ impl EventHandler for BridgeEventHandler {
     fn handle_event(&self, event: Arc<Event>) {
         match event.as_ref() {
             Event::PairingQrCode(qr) => {
-                // ZapFast native camera deep-link prefix: allows even the stock phone camera
-                // to open WhatsApp directly at Linked devices.
-                let deep_link = format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code);
-                emit(
-                    &self.evt_tx,
-                    &self.waker,
-                    LiveEvent::LinkStatus {
-                        account_id: self.account_id,
-                        status: LiveLinkStatus::QrCode(deep_link),
-                    },
-                );
+                // While an 8-character phone pairing code is active, don't let background
+                // QR rotation overwrite the displayed code — EXCEPT if a disconnect wiped
+                // pair_code_state on the new socket, in which case re-request a fresh valid code.
+                let phone_opt = self.pairing_phone.lock().ok().and_then(|g| g.clone());
+                if let Some(phone) = phone_opt {
+                    if self
+                        .pair_code_needs_refresh
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = self.cmd_tx.send(LiveCommand::PairWithPhone {
+                            account_id: self.account_id,
+                            phone,
+                        });
+                    }
+                } else {
+                    // ZapFast native camera deep-link prefix: allows even the stock phone camera
+                    // to open WhatsApp directly at Linked devices.
+                    let deep_link = format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code);
+                    emit(
+                        &self.evt_tx,
+                        &self.waker,
+                        LiveEvent::LinkStatus {
+                            account_id: self.account_id,
+                            status: LiveLinkStatus::QrCode(deep_link),
+                        },
+                    );
+                }
             }
             Event::PairingQrCodesExhausted(exhausted) => {
-                // ZapFast relink: WhatsApp serves 6 QR refs then shuts down the client.
-                // Spinning up a fresh client over the same device store immediately fetches fresh refs.
-                if exhausted.disconnected {
+                // Only spin up a fresh QR client when NOT actively linking with a phone code;
+                // dropping the client mid-phone-pair invalidates the 8-character code.
+                let pairing_by_phone = self
+                    .pairing_phone
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some();
+                if exhausted.disconnected && !pairing_by_phone {
                     let _ = self.cmd_tx.send(LiveCommand::Relink {
                         account_id: self.account_id,
                         db_path: self.db_path.clone(),
@@ -2005,6 +2752,8 @@ impl EventHandler for BridgeEventHandler {
                 }
             }
             Event::PairingCodeError(err) => {
+                self.pair_code_needs_refresh
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(mut g) = self.pairing_phone.lock() {
                     *g = None;
                 }
@@ -2021,6 +2770,8 @@ impl EventHandler for BridgeEventHandler {
                 );
             }
             Event::PairSuccess(ok) => {
+                self.pair_code_needs_refresh
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(mut g) = self.pairing_phone.lock() {
                     *g = None;
                 }
@@ -2060,6 +2811,16 @@ impl EventHandler for BridgeEventHandler {
             Event::Disconnected(d) => {
                 self.connected
                     .store(false, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .pairing_phone
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some()
+                {
+                    self.pair_code_needs_refresh
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 emit(
                     &self.evt_tx,
                     &self.waker,
@@ -2071,6 +2832,8 @@ impl EventHandler for BridgeEventHandler {
             }
             Event::LoggedOut(_) => {
                 self.connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.pair_code_needs_refresh
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(mut g) = self.pairing_phone.lock() {
                     *g = None;
@@ -2145,11 +2908,7 @@ impl EventHandler for BridgeEventHandler {
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| conv.name.as_deref().filter(|s| !s.trim().is_empty()))
                             .or_else(|| pushnames.get(jid.as_str()).copied())
-                            .or_else(|| {
-                                alt_jid
-                                    .as_deref()
-                                    .and_then(|a| pushnames.get(a).copied())
-                            })
+                            .or_else(|| alt_jid.as_deref().and_then(|a| pushnames.get(a).copied()))
                             .map(ToOwned::to_owned)
                             .unwrap_or_else(|| {
                                 friendly_jid_name(alt_jid.as_deref().unwrap_or(&jid))
@@ -2258,7 +3017,9 @@ impl EventHandler for BridgeEventHandler {
                             }
                             let raw_proto_status = match info.status {
                                 Some(wa::web_message_info::Status::READ)
-                                | Some(wa::web_message_info::Status::PLAYED) => DeliveryStatus::Read,
+                                | Some(wa::web_message_info::Status::PLAYED) => {
+                                    DeliveryStatus::Read
+                                }
                                 Some(wa::web_message_info::Status::DELIVERY_ACK) => {
                                     DeliveryStatus::Delivered
                                 }
@@ -2270,7 +3031,8 @@ impl EventHandler for BridgeEventHandler {
                             let status = if is_group && outgoing && total_ur_users > 0 {
                                 if !any_unread_ur && read_by.len() >= total_ur_users {
                                     DeliveryStatus::Read
-                                } else if !any_undelivered_ur && delivered_by.len() >= total_ur_users
+                                } else if !any_undelivered_ur
+                                    && delivered_by.len() >= total_ur_users
                                 {
                                     DeliveryStatus::Delivered
                                 } else {
@@ -2281,12 +3043,27 @@ impl EventHandler for BridgeEventHandler {
                             };
                             let (time_label, _) = format_unix_ts(ts);
                             let extracted = extract_wa_media(self.account_id, &wa_id, wa_msg);
-                            let reply_to =
-                                extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
-                            let (location, contact_card, poll) = extract_wa_rich_cards(wa_msg);
+                            let reply_to = extract_wa_quoted_reply(wa_msg, &name, Some(&pushnames));
+                            let (location, contact_card, mut poll) = extract_wa_rich_cards(wa_msg);
+                            if let Some(ref mut sp) = poll {
+                                let creator = raw_participant.clone().unwrap_or_default();
+                                if !creator.is_empty() {
+                                    sp.creator_jid = Some(creator.clone());
+                                }
+                                if !sp.secret.is_empty() && !wa_id.is_empty() {
+                                    if let Ok(mut guard) = self.poll_secrets.lock() {
+                                        guard.insert(
+                                            wa_id.clone(),
+                                            (creator, sp.secret.clone(), sp.options.clone()),
+                                        );
+                                    }
+                                }
+                            }
                             let mut reaction_counts: Vec<(String, usize)> = Vec::new();
                             for r in &info.reactions {
-                                if let Some(em) = r.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                if let Some(em) =
+                                    r.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                {
                                     if let Some((_, cnt)) =
                                         reaction_counts.iter_mut().find(|(k, _)| k == em)
                                     {
@@ -2298,13 +3075,7 @@ impl EventHandler for BridgeEventHandler {
                             }
                             let reactions: Vec<String> = reaction_counts
                                 .into_iter()
-                                .map(|(em, cnt)| {
-                                    if cnt > 1 {
-                                        format!("{em} {cnt}")
-                                    } else {
-                                        em
-                                    }
-                                })
+                                .map(|(em, cnt)| if cnt > 1 { format!("{em} {cnt}") } else { em })
                                 .collect();
                             msgs.push(LiveMessageData {
                                 wa_id,
@@ -2433,7 +3204,47 @@ impl EventHandler for BridgeEventHandler {
             Event::Messages(batch) => {
                 for inbound in batch.iter() {
                     let chat_jid = inbound.info.source.chat.to_non_ad().to_string();
-                    if chat_jid == "status@broadcast" || chat_jid.ends_with("@newsletter") {
+                    if chat_jid.ends_with("@newsletter") {
+                        continue;
+                    }
+                    if chat_jid == "status@broadcast" {
+                        let sender_jid = inbound.info.source.sender.to_non_ad().to_string();
+                        let push = inbound.info.push_name.as_str().trim();
+                        let sender_name = if inbound.info.source.is_from_me {
+                            "My Status".to_owned()
+                        } else if !push.is_empty() {
+                            push.to_owned()
+                        } else {
+                            friendly_jid_name(&sender_jid)
+                        };
+                        let ts = inbound.info.timestamp.as_secs();
+                        let (time_label, _) = format_unix_ts(ts);
+                        let wa_id = inbound.info.id.to_string();
+                        let base = inbound.message.get_base_message();
+                        let bg_argb = base
+                            .extended_text_message
+                            .as_option()
+                            .and_then(|etm| etm.background_argb);
+                        let text = describe_wa_message(&inbound.message).unwrap_or_default();
+                        if !text.is_empty() {
+                            emit(
+                                &self.evt_tx,
+                                &self.waker,
+                                LiveEvent::StatusReceived {
+                                    account_id: self.account_id,
+                                    update: StatusUpdate {
+                                        id: wa_id,
+                                        sender_jid,
+                                        sender_name,
+                                        timestamp_secs: ts,
+                                        timestamp: time_label,
+                                        text,
+                                        bg_argb,
+                                        media_path: None,
+                                    },
+                                },
+                            );
+                        }
                         continue;
                     }
                     let outgoing = inbound.info.source.is_from_me;
@@ -2460,12 +3271,97 @@ impl EventHandler for BridgeEventHandler {
                             .filter(|s| s != &chat_jid)
                     };
 
-                    // Handle live message edits & deletions (revokes) before regular body decoding
+                    // Handle live poll vote updates before regular message body decoding
                     let base_msg = inbound.message.get_base_message();
+                    if let Some(pu) = base_msg.poll_update_message.as_option() {
+                        if let (Some(poll_id), Some(vote)) = (
+                            pu.poll_creation_message_key
+                                .as_option()
+                                .and_then(|k| k.id.clone()),
+                            pu.vote.as_option(),
+                        ) {
+                            let enc_payload = vote.enc_payload.clone().unwrap_or_default();
+                            let enc_iv = vote.enc_iv.clone().unwrap_or_default();
+                            if !enc_payload.is_empty() && !enc_iv.is_empty() {
+                                let entry = self
+                                    .poll_secrets
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&poll_id).cloned());
+                                if let Some((creator_jid, secret, opts)) = entry {
+                                    let voter_primary =
+                                        inbound.info.source.sender.to_non_ad().to_string();
+                                    let voter_alt = inbound
+                                        .info
+                                        .source
+                                        .sender_alt
+                                        .as_ref()
+                                        .map(|j| j.to_non_ad().to_string());
+                                    let mut decoded: Option<Vec<Vec<u8>>> = None;
+                                    for creator in [&creator_jid, &chat_jid] {
+                                        if creator.is_empty() {
+                                            continue;
+                                        }
+                                        for voter in
+                                            [Some(voter_primary.as_str()), voter_alt.as_deref()]
+                                                .into_iter()
+                                                .flatten()
+                                        {
+                                            if let Ok(hashes) =
+                                                whatsapp_rust::wacore::poll::decrypt_poll_vote_with_secret(
+                                                    whatsapp_rust::wacore::poll::PollVoteCiphertext {
+                                                        enc_payload: &enc_payload,
+                                                        enc_iv: &enc_iv,
+                                                    },
+                                                    &secret,
+                                                    &poll_id,
+                                                    creator,
+                                                    voter,
+                                                )
+                                            {
+                                                decoded = Some(hashes);
+                                                break;
+                                            }
+                                        }
+                                        if decoded.is_some() {
+                                            break;
+                                        }
+                                    }
+                                    if let Some(hashes) = decoded {
+                                        let selected: Vec<String> = opts
+                                            .iter()
+                                            .filter(|opt| {
+                                                let h =
+                                                    whatsapp_rust::wacore::poll::compute_option_hash(
+                                                        opt,
+                                                    );
+                                                hashes.iter().any(|dh| dh.as_slice() == h)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        emit(
+                                            &self.evt_tx,
+                                            &self.waker,
+                                            LiveEvent::PollVotesUpdated {
+                                                account_id: self.account_id,
+                                                chat_jid: chat_jid.clone(),
+                                                poll_msg_id: poll_id,
+                                                voter_jid: if outgoing {
+                                                    "You".to_owned()
+                                                } else {
+                                                    voter_primary
+                                                },
+                                                selected_options: selected,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(proto) = base_msg.protocol_message.as_option() {
-                        if let Some(target_id) =
-                            proto.key.as_option().and_then(|k| k.id.clone())
-                        {
+                        if let Some(target_id) = proto.key.as_option().and_then(|k| k.id.clone()) {
                             match proto.r#type {
                                 Some(wa::message::protocol_message::Type::MESSAGE_EDIT) => {
                                     if let Some(edited) = proto.edited_message.as_option() {
@@ -2518,9 +3414,7 @@ impl EventHandler for BridgeEventHandler {
 
                     // Handle live message reactions before regular body decoding
                     if let Some(react) = base_msg.reaction_message.as_option() {
-                        if let Some(target_id) =
-                            react.key.as_option().and_then(|k| k.id.clone())
-                        {
+                        if let Some(target_id) = react.key.as_option().and_then(|k| k.id.clone()) {
                             let emoji = react.text.clone().unwrap_or_default();
                             append_live_journal(JournalEvent::ReactionReceived {
                                 account_id: self.account_id,
@@ -2585,7 +3479,23 @@ impl EventHandler for BridgeEventHandler {
                         .map(|j| j.to_non_ad().to_string())
                         .filter(|s| s != &sender_jid_str);
                     let reply_to = extract_wa_quoted_reply(&inbound.message, &chat_name, None);
-                    let (location, contact_card, poll) = extract_wa_rich_cards(&inbound.message);
+                    let (location, contact_card, mut poll) =
+                        extract_wa_rich_cards(&inbound.message);
+                    if let Some(ref mut sp) = poll {
+                        sp.creator_jid = Some(sender_jid_str.clone());
+                        if !sp.secret.is_empty() && !wa_id.is_empty() {
+                            if let Ok(mut guard) = self.poll_secrets.lock() {
+                                guard.insert(
+                                    wa_id.clone(),
+                                    (
+                                        sender_jid_str.clone(),
+                                        sp.secret.clone(),
+                                        sp.options.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     let live_msg = LiveMessageData {
                         wa_id,
                         sender,
@@ -2891,7 +3801,11 @@ fn extract_wa_quoted_reply(
         });
     let author = participant
         .as_deref()
-        .and_then(|pj| pushnames.and_then(|m| m.get(pj).copied()).map(ToOwned::to_owned))
+        .and_then(|pj| {
+            pushnames
+                .and_then(|m| m.get(pj).copied())
+                .map(ToOwned::to_owned)
+        })
         .or_else(|| participant.as_deref().map(friendly_jid_name))
         .unwrap_or_else(|| chat_name.to_owned());
     Some(QuotedReply {
@@ -2921,7 +3835,11 @@ fn extract_vcard_phone(vcard: &str) -> Option<String> {
 
 fn extract_wa_rich_cards(
     msg: &wa::Message,
-) -> (Option<SharedLocation>, Option<SharedContact>, Option<SharedPoll>) {
+) -> (
+    Option<SharedLocation>,
+    Option<SharedContact>,
+    Option<SharedPoll>,
+) {
     let base = msg.get_base_message();
 
     let location = if let Some(loc) = base.location_message.as_option() {
@@ -2978,7 +3896,21 @@ fn extract_wa_rich_cards(
                 .iter()
                 .filter_map(|o| o.option_name.clone().filter(|s| !s.trim().is_empty()))
                 .collect();
-            SharedPoll { question, options }
+            let selectable_count = p.selectable_options_count.unwrap_or(0);
+            let secret = msg
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.clone())
+                .unwrap_or_default();
+            SharedPoll {
+                question,
+                options,
+                selectable_count,
+                secret,
+                creator_jid: None,
+                votes: HashMap::new(),
+                my_votes: Vec::new(),
+            }
         });
 
     (location, contact_card, poll)
@@ -3096,10 +4028,7 @@ fn describe_wa_message(msg: &wa::Message) -> Option<String> {
 /// Obsidian Chat can automatically recover any missed messages via WhatsApp PDO.
 type RecentMsgSecretRow = (String, String, String, i64);
 
-fn query_recent_msg_secrets(
-    db_path: &Path,
-    min_ts: i64,
-) -> (Vec<String>, Vec<RecentMsgSecretRow>) {
+fn query_recent_msg_secrets(db_path: &Path, min_ts: i64) -> (Vec<String>, Vec<RecentMsgSecretRow>) {
     use std::ffi::{CStr, CString};
     use std::ptr;
 
@@ -3520,7 +4449,9 @@ fn extract_wa_media(account_id: u64, wa_id: &str, msg: &wa::Message) -> Extracte
                 })
                 .collect()
         } else {
-            vec![4, 7, 5, 9, 6, 8, 4, 10, 7, 5, 8, 9, 6, 4, 7, 9, 5, 6, 8, 4, 6, 5, 4, 3]
+            vec![
+                4, 7, 5, 9, 6, 8, 4, 10, 7, 5, 8, 9, 6, 4, 7, 9, 5, 6, 8, 4, 6, 5, 4, 3,
+            ]
         };
         out.body_override = Some(String::new());
         out.voice_note = Some(VoiceNote {
@@ -3592,7 +4523,11 @@ async fn fetch_and_cache_avatar(
     force_refresh: bool,
 ) -> Option<PathBuf> {
     let path = avatar_cache_path(account_id, jid);
-    if !force_refresh && std::fs::metadata(&path).map(|m| m.len() > 64).unwrap_or(false) {
+    if !force_refresh
+        && std::fs::metadata(&path)
+            .map(|m| m.len() > 64)
+            .unwrap_or(false)
+    {
         return Some(path);
     }
     let target = if is_group {
@@ -3601,12 +4536,7 @@ async fn fetch_and_cache_avatar(
         ProfilePictureTarget::Contact(jid)
     };
     let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
-    let pic = client
-        .pictures()
-        .lookup(request)
-        .await
-        .ok()?
-        .into_found()?;
+    let pic = client.pictures().lookup(request).await.ok()?.into_found()?;
     if pic.url.is_empty() {
         return None;
     }
@@ -3628,10 +4558,8 @@ async fn fetch_and_cache_avatar(
 /// Runs a short headless live handshake against WhatsApp servers to verify
 /// real WebSocket + QR generation works on this machine, then cleans up.
 pub fn self_test_live_qr() -> Result<String, String> {
-    let temp_db = std::env::temp_dir().join(format!(
-        "obsidian_chat_qr_test_{}.db",
-        std::process::id()
-    ));
+    let temp_db =
+        std::env::temp_dir().join(format!("obsidian_chat_qr_test_{}.db", std::process::id()));
     let _ = std::fs::remove_file(&temp_db);
 
     let rt = tokio::runtime::Builder::new_multi_thread()

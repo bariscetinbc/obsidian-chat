@@ -87,11 +87,15 @@ impl SettingsSection {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Accounts => "Manage isolated profiles, colors, mute state, and active sessions.",
-            Self::Appearance => "Obsidian dark depth, bubbles, sidebar, zoom, and floating monitor.",
+            Self::Appearance => {
+                "Obsidian dark depth, bubbles, sidebar, zoom, and floating monitor."
+            }
             Self::Notifications => "Desktop alerts, previews, sound, and quiet hours.",
             Self::SystemTray => "System tray icon and background execution when closed.",
             Self::PrivacyDownloads => "App lock passcode, read receipts, and download folder.",
-            Self::DiagnosticsAbout => "App version, shortcuts, GitHub updates, and live activity logs.",
+            Self::DiagnosticsAbout => {
+                "App version, shortcuts, GitHub updates, and live activity logs."
+            }
         }
     }
 }
@@ -206,6 +210,18 @@ pub struct AppSettings {
     // Composer Quick Replies & Custom Chat Folders
     pub quick_replies: Vec<QuickReplySnippet>,
     pub custom_folders: Vec<String>,
+
+    // v2.0 Voice Transcription & Translation
+    #[serde(default = "default_translate_lang")]
+    pub translate_target_lang: String,
+    #[serde(default)]
+    pub whisper_api_url: String,
+    #[serde(default)]
+    pub whisper_api_key: String,
+}
+
+fn default_translate_lang() -> String {
+    "en".to_owned()
 }
 
 impl Default for AppSettings {
@@ -255,6 +271,10 @@ impl Default for AppSettings {
 
             quick_replies: default_quick_replies(),
             custom_folders: Vec::new(),
+
+            translate_target_lang: default_translate_lang(),
+            whisper_api_url: String::new(),
+            whisper_api_key: String::new(),
         }
     }
 }
@@ -362,6 +382,30 @@ pub struct SharedContact {
 pub struct SharedPoll {
     pub question: String,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub selectable_count: u32,
+    #[serde(default)]
+    pub secret: Vec<u8>,
+    #[serde(default)]
+    pub creator_jid: Option<String>,
+    #[serde(default)]
+    pub votes: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub my_votes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusUpdate {
+    pub id: String,
+    pub sender_jid: String,
+    pub sender_name: String,
+    pub timestamp_secs: i64,
+    pub timestamp: String,
+    pub text: String,
+    #[serde(default)]
+    pub bg_argb: Option<u32>,
+    #[serde(default)]
+    pub media_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -402,6 +446,10 @@ pub struct Message {
     #[serde(default)]
     pub read_by: Vec<String>,
     pub reactions: Vec<String>,
+    #[serde(default)]
+    pub voice_transcript: Option<String>,
+    #[serde(default)]
+    pub translated_body: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -457,6 +505,10 @@ pub struct Chat {
     pub pinned_message_id: Option<u64>,
     #[serde(default)]
     pub custom_wallpaper_path: Option<String>,
+    #[serde(default)]
+    pub disappearing_secs: u32,
+    #[serde(default)]
+    pub notify_sound: Option<NotificationTone>,
     pub unread_count: usize,
     pub typing_text: Option<String>,
     pub avatar_seed: u32,
@@ -483,7 +535,11 @@ impl Chat {
                 } else if let Some(att) = &m.attachment {
                     format!("File: {}", att.filename)
                 } else if let Some(vn) = &m.voice_note {
-                    format!("Voice message ({}:{:02})", vn.duration_secs / 60, vn.duration_secs % 60)
+                    format!(
+                        "Voice message ({}:{:02})",
+                        vn.duration_secs / 60,
+                        vn.duration_secs % 60
+                    )
                 } else {
                     String::new()
                 }
@@ -671,7 +727,11 @@ pub fn app_data_dir() -> std::path::PathBuf {
 
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join("Library").join("Application Support"))
+        .map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+        })
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -738,6 +798,10 @@ pub struct Account {
     pub contact_names: HashMap<String, String>,
     #[serde(default)]
     pub lid_pn_map: HashMap<String, String>,
+    #[serde(default)]
+    pub saved_stickers: Vec<String>,
+    #[serde(default)]
+    pub status_updates: Vec<StatusUpdate>,
     pub chats: Vec<Chat>,
     pub active_chat_id: Option<u64>,
 }
@@ -843,6 +907,8 @@ pub fn initial_state() -> PersistedState {
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },
@@ -861,6 +927,8 @@ pub fn initial_state() -> PersistedState {
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },
@@ -879,6 +947,8 @@ pub fn initial_state() -> PersistedState {
             live_synced: false,
             contact_names: HashMap::new(),
             lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
             chats: Vec::new(),
             active_chat_id: None,
         },

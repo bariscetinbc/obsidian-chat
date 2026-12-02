@@ -87,6 +87,9 @@ impl eframe::App for ObsidianApp {
                 ctx.request_repaint();
             }
         }
+        if self.translate_rx.is_some() || self.transcribe_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
 
         // Apply UI zoom factor ONLY when changed (avoids per-frame style churn)
         let zoom = (self.settings.zoom_percent as f32 / 100.0).clamp(0.75, 1.5);
@@ -118,22 +121,30 @@ impl eframe::App for ObsidianApp {
         // Keep Android soft keyboard synchronized with text-input focus and reserve safe insets
         // for the Android status bar / notch and bottom gesture navigation bar.
         crate::android_bridge::sync_soft_keyboard(ctx.egui_wants_keyboard_input());
-        let (safe_top, safe_bottom) =
-            crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         if safe_top > 0.0 {
+            let top_bg = match (self.mobile_tab, self.mobile_show_conversation) {
+                (MobileTab::Inbox, _) => palette.panel,
+                _ => palette.window,
+            };
             egui::Panel::top("android-safe-top")
                 .resizable(false)
                 .show_separator_line(false)
                 .exact_size(safe_top)
-                .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
+                .frame(Frame::new().fill(top_bg).inner_margin(Margin::ZERO))
                 .show(ui, |_ui| {});
         }
         if safe_bottom > 0.0 {
+            let bot_bg = if self.mobile_tab == MobileTab::Inbox && self.mobile_show_conversation {
+                palette.panel
+            } else {
+                palette.rail
+            };
             egui::Panel::bottom("android-safe-bottom")
                 .resizable(false)
                 .show_separator_line(false)
                 .exact_size(safe_bottom)
-                .frame(Frame::new().fill(palette.rail).inner_margin(Margin::ZERO))
+                .frame(Frame::new().fill(bot_bg).inner_margin(Margin::ZERO))
                 .show(ui, |_ui| {});
         }
 
@@ -231,7 +242,8 @@ impl eframe::App for ObsidianApp {
                             }
                             if ui.button("Diagnostics & About").clicked() {
                                 self.view = MainView::Settings;
-                                self.settings_section = crate::model::SettingsSection::DiagnosticsAbout;
+                                self.settings_section =
+                                    crate::model::SettingsSection::DiagnosticsAbout;
                                 ui.close();
                             }
                         });
@@ -302,6 +314,17 @@ impl eframe::App for ObsidianApp {
                     } else {
                         if self.settings.show_chat_sidebar {
                             chats::show(self, ui, &palette);
+                        }
+                        if self.split_pane.is_some() {
+                            egui::Panel::right("split-pane")
+                                .resizable(true)
+                                .default_size(360.0)
+                                .size_range(260.0..=520.0)
+                                .show_separator_line(false)
+                                .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
+                                .show(ui, |ui| {
+                                    conversation::show_split_pane(self, ui, &palette);
+                                });
                         }
                         egui::CentralPanel::no_frame()
                             .frame(Frame::new().fill(palette.chat).inner_margin(Margin::ZERO))
@@ -441,6 +464,11 @@ impl eframe::App for ObsidianApp {
             || self.forward_target.is_some()
             || self.lightbox_image.is_some()
             || self.floating_monitor_open
+            || self.poll_modal_open
+            || self.location_modal_open
+            || self.new_group_modal_open
+            || self.status_modal_open
+            || self.pending_encrypted_backup_path.is_some()
             || self.screenshot_path.is_some()
             || egui::Popup::is_any_open(&ctx);
         let desired = if overlay_blocking || self.frames_drawn < 4 {
@@ -465,7 +493,10 @@ impl eframe::App for ObsidianApp {
             i.pointer.any_pressed()
                 || i.pointer.any_released()
                 || i.smooth_scroll_delta != egui::Vec2::ZERO
-                || !i.events.iter().all(|e| matches!(e, egui::Event::WindowFocused(_)))
+                || !i
+                    .events
+                    .iter()
+                    .all(|e| matches!(e, egui::Event::WindowFocused(_)))
         });
         if had_user_activity && !self.locked {
             self.last_activity_at = std::time::Instant::now();
@@ -494,8 +525,7 @@ impl eframe::App for ObsidianApp {
                 std::process::exit(0);
             }
             let elapsed_s = self.screenshot_started.elapsed().as_secs_f32();
-            let ready = self.frames_drawn >= 120
-                || (self.frames_drawn >= 4 && elapsed_s >= 6.0);
+            let ready = self.frames_drawn >= 120 || (self.frames_drawn >= 4 && elapsed_s >= 6.0);
             if !self.screenshot_requested && ready {
                 self.screenshot_requested = true;
                 let saved_flag = self.screenshot_saved.clone();
@@ -574,14 +604,25 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
             app.shortcuts_open = false;
         } else if app.downloads_open {
             app.downloads_open = false;
+        } else if app.poll_modal_open {
+            app.poll_modal_open = false;
+        } else if app.location_modal_open {
+            app.location_modal_open = false;
+        } else if app.new_group_modal_open {
+            app.new_group_modal_open = false;
+        } else if app.status_modal_open {
+            app.status_modal_open = false;
+        } else if app.pending_encrypted_backup_path.is_some() {
+            app.pending_encrypted_backup_path = None;
+            app.backup_restore_password_input.clear();
         } else if app.view != MainView::Chats {
             app.set_view(MainView::Chats);
         } else if app.editing_message_id.is_some() {
             app.editing_message_id = None;
-            if let Some(c) = app
-                .active_account_mut()
-                .and_then(|a| a.active_chat_id.and_then(|cid| a.chats.iter_mut().find(|c| c.id == cid)))
-            {
+            if let Some(c) = app.active_account_mut().and_then(|a| {
+                a.active_chat_id
+                    .and_then(|cid| a.chats.iter_mut().find(|c| c.id == cid))
+            }) {
                 c.draft.clear();
             }
         } else if app.replying_to.is_some() {
@@ -661,6 +702,9 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
             app.shortcuts_open = !app.shortcuts_open;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Backslash)) {
+            app.toggle_split_pane();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
             if let Some(lb) = app.lightbox_image.as_mut() {
                 lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
@@ -689,6 +733,15 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
                 app.settings.zoom_percent = 100;
                 app.dirty = true;
             }
+        }
+    }
+
+    if !ctrl && alt {
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            app.step_active_chat(-1);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            app.step_active_chat(1);
         }
     }
 

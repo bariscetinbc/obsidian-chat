@@ -1,6 +1,4 @@
-use egui::{
-    Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
-};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, vec2};
 
 use crate::app::ObsidianApp;
 use crate::model::MainView;

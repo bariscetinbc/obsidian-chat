@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use egui::{Color32, ColorImage, Context, FontId, Galley, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use egui::{
+    Color32, ColorImage, Context, FontId, Galley, Painter, Pos2, Rect, TextureHandle,
+    TextureOptions, Ui, pos2, vec2,
+};
 use ttf_parser::gsub::SubstitutionSubtable;
 use ttf_parser::{Face, GlyphId, RasterImageFormat};
 
@@ -149,13 +152,8 @@ pub fn emoji_texture(ctx: &Context, cluster: &str) -> Option<TextureHandle> {
             return entry.clone();
         }
     }
-    let tex = decode_emoji_image(cluster).map(|img| {
-        ctx.load_texture(
-            format!("emoji:{cluster}"),
-            img,
-            TextureOptions::LINEAR,
-        )
-    });
+    let tex = decode_emoji_image(cluster)
+        .map(|img| ctx.load_texture(format!("emoji:{cluster}"), img, TextureOptions::LINEAR));
     if let Ok(mut guard) = cache.lock() {
         guard.insert(cluster.to_owned(), tex.clone());
     }
@@ -237,9 +235,7 @@ pub fn split_emoji_segments(text: &str) -> Vec<Segment<'_>> {
         let (byte_pos, ch) = chars[i];
         let is_keycap_start = (ch.is_ascii_digit() || ch == '#' || ch == '*')
             && ((i + 1 < len && chars[i + 1].1 == '\u{20E3}')
-                || (i + 2 < len
-                    && chars[i + 1].1 == '\u{FE0F}'
-                    && chars[i + 2].1 == '\u{20E3}'));
+                || (i + 2 < len && chars[i + 1].1 == '\u{FE0F}' && chars[i + 2].1 == '\u{20E3}'));
 
         if is_emoji_base(ch) || is_keycap_start {
             if byte_pos > text_start {
@@ -537,10 +533,7 @@ mod tests {
 
     #[test]
     fn emoji_segmentation_and_clusters() {
-        assert_eq!(
-            emoji_only_clusters("👍"),
-            Some(vec!["👍".to_owned()])
-        );
+        assert_eq!(emoji_only_clusters("👍"), Some(vec!["👍".to_owned()]));
         assert_eq!(
             emoji_only_clusters("😂 🙏 ❤️"),
             Some(vec!["😂".to_owned(), "🙏".to_owned(), "❤️".to_owned()])
@@ -558,7 +551,10 @@ mod tests {
         for &(sample, name) in PICKER_EMOJIS {
             let img = decode_emoji_image(sample)
                 .unwrap_or_else(|| panic!("failed to decode picker emoji {sample} ({name})"));
-            assert!(img.size[0] >= 16 && img.size[1] >= 16, "bad size for {sample}");
+            assert!(
+                img.size[0] >= 16 && img.size[1] >= 16,
+                "bad size for {sample}"
+            );
             assert!(
                 img.pixels.iter().any(|p| p.a() > 0),
                 "blank image for {sample}"

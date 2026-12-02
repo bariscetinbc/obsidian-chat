@@ -35,847 +35,818 @@ pub fn show_mobile_full(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 }
 
 fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    // ZapFast compact header (picture-2.png: bold "Chats" + sidebar toggle & compose icons)
+    Frame::new()
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let title = if app.chat_filter == ChatFilter::Starred {
+                    "Starred"
+                } else {
+                    "Chats"
+                };
+                ui.label(RichText::new(title).size(19.0).strong().color(palette.text));
 
-            // ZapFast compact header (picture-2.png: bold "Chats" + sidebar toggle & compose icons)
-            Frame::new()
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let title = if app.chat_filter == ChatFilter::Starred {
-                            "Starred"
-                        } else {
-                            "Chats"
-                        };
-                        ui.label(
-                            RichText::new(title)
-                                .size(19.0)
-                                .strong()
-                                .color(palette.text),
-                        );
+                // Subtle live connection badge / one-click QR link pill
+                let active_id = app.active_account_id;
+                let link_status = app.link_status(active_id);
+                let sync_pct = app.sync_progress.get(&active_id).copied();
+                let (pill_text, pill_col, pill_bg) = match (&link_status, sync_pct) {
+                    (crate::live::LiveLinkStatus::Connected { .. }, Some(pct)) => {
+                        (format!("Sync {pct}%"), palette.accent, palette.accent_dim)
+                    }
+                    (crate::live::LiveLinkStatus::Connected { .. }, None) => {
+                        ("Live".to_owned(), palette.accent, palette.accent_dim)
+                    }
+                    (crate::live::LiveLinkStatus::Connecting, _)
+                    | (crate::live::LiveLinkStatus::RequestingPairCode { .. }, _)
+                    | (crate::live::LiveLinkStatus::Paired { .. }, _) => (
+                        link_status.label().to_owned(),
+                        palette.warning,
+                        palette.surface,
+                    ),
+                    (crate::live::LiveLinkStatus::QrCode(_), _)
+                    | (crate::live::LiveLinkStatus::PairCode { .. }, _) => {
+                        ("Link QR".to_owned(), palette.accent, palette.accent_dim)
+                    }
+                    (crate::live::LiveLinkStatus::Disconnected(_), _) => {
+                        ("Reconnecting".to_owned(), palette.warning, palette.surface)
+                    }
+                    _ => ("Link Live".to_owned(), palette.secondary, palette.surface),
+                };
+                ui.add_space(4.0);
+                let link_btn = ui
+                    .add(
+                        egui::Button::new(RichText::new(pill_text).size(10.5).color(pill_col))
+                            .fill(pill_bg)
+                            .stroke(Stroke::new(1.0, palette.outline_strong))
+                            .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text("Link or manage live WhatsApp connection for this account");
+                if link_btn.clicked() {
+                    if matches!(
+                        link_status,
+                        crate::live::LiveLinkStatus::Offline
+                            | crate::live::LiveLinkStatus::LoggedOut
+                            | crate::live::LiveLinkStatus::Error(_)
+                    ) {
+                        app.start_live_connect(active_id, true);
+                    } else {
+                        app.link_modal_account_id = Some(active_id);
+                    }
+                }
 
-                        // Subtle live connection badge / one-click QR link pill
-                        let active_id = app.active_account_id;
-                        let link_status = app.link_status(active_id);
-                        let sync_pct = app.sync_progress.get(&active_id).copied();
-                        let (pill_text, pill_col, pill_bg) = match (&link_status, sync_pct) {
-                            (crate::live::LiveLinkStatus::Connected { .. }, Some(pct)) => (
-                                format!("Sync {pct}%"),
-                                palette.accent,
-                                palette.accent_dim,
-                            ),
-                            (crate::live::LiveLinkStatus::Connected { .. }, None) => (
-                                "Live".to_owned(),
-                                palette.accent,
-                                palette.accent_dim,
-                            ),
-                            (crate::live::LiveLinkStatus::Connecting, _)
-                            | (crate::live::LiveLinkStatus::RequestingPairCode { .. }, _)
-                            | (crate::live::LiveLinkStatus::Paired { .. }, _) => (
-                                link_status.label().to_owned(),
-                                palette.warning,
-                                palette.surface,
-                            ),
-                            (crate::live::LiveLinkStatus::QrCode(_), _)
-                            | (crate::live::LiveLinkStatus::PairCode { .. }, _) => (
-                                "Link QR".to_owned(),
-                                palette.accent,
-                                palette.accent_dim,
-                            ),
-                            (crate::live::LiveLinkStatus::Disconnected(_), _) => (
-                                "Reconnecting".to_owned(),
-                                palette.warning,
-                                palette.surface,
-                            ),
-                            _ => ("Link Live".to_owned(), palette.secondary, palette.surface),
-                        };
-                        ui.add_space(4.0);
-                        let link_btn = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(pill_text).size(10.5).color(pill_col),
-                                )
-                                .fill(pill_bg)
-                                .stroke(Stroke::new(1.0, palette.outline_strong))
-                                .corner_radius(CornerRadius::same(10)),
-                            )
-                            .on_hover_text("Link or manage live WhatsApp connection for this account");
-                        if link_btn.clicked() {
-                            if matches!(
-                                link_status,
-                                crate::live::LiveLinkStatus::Offline
-                                    | crate::live::LiveLinkStatus::LoggedOut
-                                    | crate::live::LiveLinkStatus::Error(_)
-                            ) {
-                                app.start_live_connect(active_id, true);
-                            } else {
-                                app.link_modal_account_id = Some(active_id);
-                            }
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::Compose,
+                        28.0,
+                        false,
+                        "Message a phone number (Ctrl+M)",
+                    )
+                    .clicked()
+                    {
+                        app.phone_dialog.open = true;
+                    }
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::Users,
+                        28.0,
+                        false,
+                        "Create a new WhatsApp group",
+                    )
+                    .clicked()
+                    {
+                        app.new_group_modal_open = true;
+                    }
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::SidebarToggle,
+                        28.0,
+                        false,
+                        "Hide chat list",
+                    )
+                    .clicked()
+                    {
+                        app.settings.show_chat_sidebar = false;
+                        app.dirty = true;
+                    }
+                });
+            });
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                palette,
-                                Icon::Compose,
-                                28.0,
-                                false,
-                                "Message a phone number (Ctrl+M)",
-                            )
-                            .clicked()
-                            {
-                                app.phone_dialog.open = true;
-                            }
-                            if icon_button(
-                                ui,
-                                palette,
-                                Icon::SidebarToggle,
-                                28.0,
-                                false,
-                                "Hide chat list",
-                            )
-                            .clicked()
-                            {
-                                app.settings.show_chat_sidebar = false;
-                                app.dirty = true;
+            // Optional Integrated Account Selector pills (ZapZap setting)
+            if app.settings.integrated_account_selector {
+                ui.add_space(6.0);
+                ScrollArea::horizontal()
+                    .id_salt("integrated-acc-selector")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let list: Vec<(u64, String, usize)> = app
+                                .accounts
+                                .iter()
+                                .filter(|a| a.enabled)
+                                .map(|a| (a.id, a.name.clone(), a.unread_total()))
+                                .collect();
+                            for (id, name, unread) in list {
+                                let active = app.active_account_id == id;
+                                if pill_chip(ui, palette, &name, Some(unread), active).clicked() {
+                                    app.select_account(id);
+                                }
                             }
                         });
                     });
+            }
 
-                    // Optional Integrated Account Selector pills (ZapZap setting)
-                    if app.settings.integrated_account_selector {
-                        ui.add_space(6.0);
-                        ScrollArea::horizontal()
-                            .id_salt("integrated-acc-selector")
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    let list: Vec<(u64, String, usize)> = app
-                                        .accounts
-                                        .iter()
-                                        .filter(|a| a.enabled)
-                                        .map(|a| (a.id, a.name.clone(), a.unread_total()))
-                                        .collect();
-                                    for (id, name, unread) in list {
-                                        let active = app.active_account_id == id;
-                                        if pill_chip(ui, palette, &name, Some(unread), active)
-                                            .clicked()
-                                        {
-                                            app.select_account(id);
-                                        }
-                                    }
-                                });
-                            });
-                    }
+            ui.add_space(8.0);
 
-                    ui.add_space(8.0);
+            // Compact ZapFast Pill Search Bar (picture-2.png)
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ic_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(ui.painter(), ic_rect, Icon::Search, palette.dim);
+                        ui.add_space(3.0);
+                        ui.add(
+                            TextEdit::singleline(&mut app.chat_search)
+                                .frame(Frame::NONE)
+                                .hint_text(RichText::new("Search").size(13.0).color(palette.dim))
+                                .desired_width(ui.available_width() - 18.0),
+                        );
+                        if !app.chat_search.is_empty() {
+                            let (clr_r, clr_resp) =
+                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                            paint_icon(ui.painter(), clr_r, Icon::Close, palette.secondary);
+                            if clr_resp.clicked() {
+                                app.chat_search.clear();
+                            }
+                        }
+                    });
+                });
 
-                    // Compact ZapFast Pill Search Bar (picture-2.png)
-                    Frame::new()
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0, palette.outline))
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (ic_rect, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                paint_icon(ui.painter(), ic_rect, Icon::Search, palette.dim);
-                                ui.add_space(3.0);
-                                ui.add(
-                                    TextEdit::singleline(&mut app.chat_search)
-                                        .frame(Frame::NONE)
-                                        .hint_text(
-                                            RichText::new("Search")
-                                                .size(13.0)
-                                                .color(palette.dim),
-                                        )
-                                        .desired_width(ui.available_width() - 18.0),
-                                );
-                                if !app.chat_search.is_empty() {
-                                    let (clr_r, clr_resp) =
-                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
-                                    paint_icon(ui.painter(), clr_r, Icon::Close, palette.secondary);
-                                    if clr_resp.clicked() {
-                                        app.chat_search.clear();
-                                    }
-                                }
-                            });
-                        });
+            ui.add_space(8.0);
 
-                    ui.add_space(8.0);
+            // ZapFast Filter Chips Row (picture-2.png: All / Unread / Private / Favorites / Groups)
+            let (unread_n, priv_n, fav_n, grp_n, arch_n) = app
+                .active_account()
+                .map(|a| {
+                    (
+                        a.chats
+                            .iter()
+                            .filter(|c| !c.archived && c.unread_count > 0)
+                            .count(),
+                        a.chats
+                            .iter()
+                            .filter(|c| !c.archived && !c.is_group)
+                            .count(),
+                        a.chats.iter().filter(|c| !c.archived && c.favorite).count(),
+                        a.chats.iter().filter(|c| !c.archived && c.is_group).count(),
+                        a.chats.iter().filter(|c| c.archived).count(),
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0, 0));
 
-                    // ZapFast Filter Chips Row (picture-2.png: All / Unread / Private / Favorites / Groups)
-                    let (unread_n, priv_n, fav_n, grp_n, arch_n) = app
+            let custom_folders_snap: Vec<(String, usize)> = app
+                .settings
+                .custom_folders
+                .iter()
+                .map(|f| {
+                    let cnt = app
                         .active_account()
                         .map(|a| {
-                            (
-                                a.chats
-                                    .iter()
-                                    .filter(|c| !c.archived && c.unread_count > 0)
-                                    .count(),
-                                a.chats
-                                    .iter()
-                                    .filter(|c| !c.archived && !c.is_group)
-                                    .count(),
-                                a.chats
-                                    .iter()
-                                    .filter(|c| !c.archived && c.favorite)
-                                    .count(),
-                                a.chats
-                                    .iter()
-                                    .filter(|c| !c.archived && c.is_group)
-                                    .count(),
-                                a.chats.iter().filter(|c| c.archived).count(),
-                            )
+                            a.chats
+                                .iter()
+                                .filter(|c| !c.archived && c.folders.iter().any(|cf| cf == f))
+                                .count()
                         })
-                        .unwrap_or((0, 0, 0, 0, 0));
+                        .unwrap_or(0);
+                    (f.clone(), cnt)
+                })
+                .collect();
+            let mut delete_folder: Option<String> = None;
 
-                    let custom_folders_snap: Vec<(String, usize)> = app
-                        .settings
-                        .custom_folders
-                        .iter()
-                        .map(|f| {
-                            let cnt = app
-                                .active_account()
-                                .map(|a| {
-                                    a.chats
-                                        .iter()
-                                        .filter(|c| !c.archived && c.folders.iter().any(|cf| cf == f))
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            (f.clone(), cnt)
-                        })
-                        .collect();
-                    let mut delete_folder: Option<String> = None;
-
-                    ScrollArea::horizontal()
-                        .id_salt("chat-filter-chips")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let chips = [
-                                    (ChatFilter::All, None),
-                                    (ChatFilter::Unread, Some(unread_n)),
-                                    (ChatFilter::Private, Some(priv_n)),
-                                    (ChatFilter::Favorites, Some(fav_n)),
-                                    (ChatFilter::Groups, Some(grp_n)),
-                                    (ChatFilter::Archived, Some(arch_n)),
-                                ];
-                                for (filter, cnt) in chips {
-                                    let active = app.active_custom_folder.is_none()
-                                        && app.chat_filter == filter;
-                                    if pill_chip(
-                                        ui,
-                                        palette,
-                                        filter.label(),
-                                        cnt,
-                                        active,
-                                    )
+            ScrollArea::horizontal()
+                .id_salt("chat-filter-chips")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let chips = [
+                            (ChatFilter::All, None),
+                            (ChatFilter::Unread, Some(unread_n)),
+                            (ChatFilter::Private, Some(priv_n)),
+                            (ChatFilter::Favorites, Some(fav_n)),
+                            (ChatFilter::Groups, Some(grp_n)),
+                            (ChatFilter::Archived, Some(arch_n)),
+                        ];
+                        for (filter, cnt) in chips {
+                            let active =
+                                app.active_custom_folder.is_none() && app.chat_filter == filter;
+                            if pill_chip(ui, palette, filter.label(), cnt, active).clicked() {
+                                app.chat_filter = filter;
+                                app.active_custom_folder = None;
+                            }
+                        }
+                        for (fname, cnt) in &custom_folders_snap {
+                            let active =
+                                app.active_custom_folder.as_deref() == Some(fname.as_str());
+                            let resp = pill_chip(ui, palette, fname, Some(*cnt), active);
+                            if resp.clicked() {
+                                app.active_custom_folder =
+                                    if active { None } else { Some(fname.clone()) };
+                            }
+                            resp.context_menu(|ui| {
+                                if ui
+                                    .button(RichText::new("Delete folder").color(palette.danger))
                                     .clicked()
-                                    {
-                                        app.chat_filter = filter;
-                                        app.active_custom_folder = None;
+                                {
+                                    delete_folder = Some(fname.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ Folder").size(11.0).color(palette.accent),
+                                )
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(12)),
+                            )
+                            .on_hover_text("Create a custom chat folder tab")
+                            .clicked()
+                        {
+                            app.folder_creator_open = !app.folder_creator_open;
+                        }
+                    });
+                });
+            if let Some(df) = delete_folder {
+                app.delete_custom_folder(&df);
+            }
+            if app.folder_creator_open {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        TextEdit::singleline(&mut app.new_folder_input)
+                            .desired_width((ui.available_width() - 56.0).max(90.0))
+                            .hint_text("Folder name (e.g. Clients)…"),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Add")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.on_accent),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                        || enter
+                    {
+                        let name = app.new_folder_input.clone();
+                        app.create_custom_folder(&name);
+                    }
+                });
+            }
+        });
+
+    // Compact Dense Chat Rows (matching ZapFast picture-2.png density)
+    let mut clicked_chat: Option<u64> = None;
+    let mut toggle_pin: Option<u64> = None;
+    let mut mute_action: Option<(u64, bool, Option<i64>)> = None;
+    let mut toggle_archive: Option<u64> = None;
+    let mut toggle_unread: Option<u64> = None;
+    let mut toggle_folder: Option<(u64, String)> = None;
+    let mut open_split_chat: Option<u64> = None;
+
+    let query = app.chat_search.trim().to_lowercase();
+    let active_chat_id = app.active_account().and_then(|a| a.active_chat_id);
+    let active_folder = app.active_custom_folder.clone();
+    let custom_folders = app.settings.custom_folders.clone();
+
+    struct RowSnap {
+        id: u64,
+        name: String,
+        initials: String,
+        avatar_seed: u32,
+        avatar_path: Option<String>,
+        last_time: String,
+        preview: String,
+        has_draft: bool,
+        is_typing: bool,
+        pinned: bool,
+        muted: bool,
+        muted_until_secs: Option<i64>,
+        archived: bool,
+        folders: Vec<String>,
+        unread_count: usize,
+        out_status: Option<DeliveryStatus>,
+    }
+
+    let is_logged_out = matches!(
+        app.link_status(app.active_account_id),
+        crate::live::LiveLinkStatus::LoggedOut
+    );
+
+    let mut rows: Vec<RowSnap> = if is_logged_out {
+        Vec::new()
+    } else {
+        app.active_account()
+            .map(|acc| {
+                acc.chats
+                    .iter()
+                    .filter(|c| {
+                        if let Some(ref f) = active_folder {
+                            !c.archived && c.folders.iter().any(|cf| cf == f)
+                        } else {
+                            match app.chat_filter {
+                                ChatFilter::All => !c.archived,
+                                ChatFilter::Unread => !c.archived && c.unread_count > 0,
+                                ChatFilter::Private => !c.archived && !c.is_group,
+                                ChatFilter::Favorites => !c.archived && c.favorite,
+                                ChatFilter::Groups => !c.archived && c.is_group,
+                                ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
+                                ChatFilter::Archived => c.archived,
+                            }
+                        }
+                    })
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.name.to_lowercase().contains(&query)
+                            || c.last_preview().to_lowercase().contains(&query)
+                            || c.phone.to_lowercase().contains(&query)
+                    })
+                    .map(|c| RowSnap {
+                        id: c.id,
+                        name: c.name.clone(),
+                        initials: c.initials.clone(),
+                        avatar_seed: c.avatar_seed,
+                        avatar_path: c.avatar_path.clone(),
+                        last_time: c.last_time.clone(),
+                        preview: if !c.draft.trim().is_empty() {
+                            format!("Draft: {}", c.draft.trim().replace('\n', " "))
+                        } else {
+                            c.last_preview()
+                        },
+                        has_draft: !c.draft.trim().is_empty(),
+                        is_typing: c.typing_text.is_some(),
+                        pinned: c.pinned,
+                        muted: c.muted,
+                        muted_until_secs: c.muted_until_secs,
+                        archived: c.archived,
+                        folders: c.folders.clone(),
+                        unread_count: c.unread_count,
+                        out_status: c.last_outgoing_status(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    rows.sort_by_key(|r| !r.pinned);
+
+    let mut selected_row_rect: Option<egui::Rect> = None;
+
+    if rows.is_empty() {
+        ui.add_space(36.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(if is_logged_out {
+                    "Logged out"
+                } else {
+                    "No conversations yet"
+                })
+                .size(13.0)
+                .color(palette.secondary),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(if is_logged_out {
+                    "All local chats were cleared. Link again to sync."
+                } else {
+                    "Link your WhatsApp account to sync chats"
+                })
+                .size(11.5)
+                .color(palette.dim),
+            );
+        });
+    } else {
+        let compact = app.settings.compact_density;
+        let row_h = if compact { 44.0 } else { 56.0 };
+        let base_av_r = if compact { 15.5 } else { 19.0 };
+        ScrollArea::vertical()
+            .id_salt("chat-list-scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(6, 0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
+                        for row in &rows[row_range] {
+                            let avatar_tex = row
+                                .avatar_path
+                                .as_deref()
+                                .and_then(|p| app.avatar_texture(ui.ctx(), p));
+                            let selected = active_chat_id == Some(row.id);
+                            let width = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+                            if selected {
+                                selected_row_rect = Some(rect);
+                            }
+
+                            if ui.is_rect_visible(rect) {
+                                let ctx = ui.ctx();
+                                let hover_t = ctx.animate_bool_with_time(
+                                    resp.id.with("hover"),
+                                    resp.hovered(),
+                                    0.13,
+                                );
+                                let sel_t =
+                                    ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
+                                let press_t = ctx.animate_bool_with_time(
+                                    resp.id.with("press"),
+                                    resp.is_pointer_button_down_on(),
+                                    0.08,
+                                );
+                                let ripple = click_ripple(ctx, resp.id, resp.clicked());
+
+                                let draw_rect = rect.shrink2(vec2(press_t * 2.0, press_t * 1.0));
+                                let bg = lerp_color(
+                                    lerp_color(
+                                        Color32::TRANSPARENT,
+                                        palette.surface_hover,
+                                        hover_t,
+                                    ),
+                                    palette.surface_active,
+                                    sel_t,
+                                );
+                                if bg.a() > 0 {
+                                    ui.painter()
+                                        .rect_filled(draw_rect, CornerRadius::same(10), bg);
+                                }
+                                if let Some(rt) = ripple {
+                                    let ease = 1.0 - (1.0 - rt).powi(3);
+                                    let alpha = ((1.0 - ease) * 115.0) as u8;
+                                    let ring_col = Color32::from_rgba_unmultiplied(
+                                        palette.accent.r(),
+                                        palette.accent.g(),
+                                        palette.accent.b(),
+                                        alpha,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(10),
+                                        Stroke::new(1.4, ring_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+
+                                // Real circular WhatsApp profile photo (or monogram fallback) with subtle hover pop
+                                let av_r = base_av_r + hover_t * 0.9 - press_t * 0.8;
+                                let av_c = pos2(
+                                    draw_rect.left() + if compact { 22.0 } else { 26.0 },
+                                    draw_rect.center().y,
+                                );
+                                if let Some(tex) = &avatar_tex {
+                                    let img_rect = egui::Rect::from_center_size(
+                                        av_c,
+                                        vec2(av_r * 2.0, av_r * 2.0),
+                                    );
+                                    ui.painter().image(
+                                        tex.id(),
+                                        img_rect,
+                                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    paint_avatar(
+                                        ui.painter(),
+                                        av_c,
+                                        av_r,
+                                        row.avatar_seed,
+                                        &row.initials,
+                                        false,
+                                    );
+                                }
+
+                                let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
+                                let right_pad = rect.right() - 10.0;
+                                let top_y = rect.top() + if compact { 5.0 } else { 10.0 };
+                                let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
+
+                                // Top row: Name + Timestamp
+                                let time_color = if row.unread_count > 0 && !row.muted {
+                                    palette.accent
+                                } else {
+                                    palette.dim
+                                };
+                                let time_galley = ui.painter().layout_no_wrap(
+                                    row.last_time.clone(),
+                                    FontId::proportional(10.8),
+                                    time_color,
+                                );
+                                let time_x = right_pad - time_galley.size().x;
+                                ui.painter().galley(
+                                    pos2(time_x, top_y + 1.0),
+                                    time_galley,
+                                    time_color,
+                                );
+
+                                let name_max_w = (time_x - text_left - 6.0).max(40.0);
+                                let blur_row = app.settings.privacy_blur && !resp.hovered();
+                                if blur_row {
+                                    let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            pos2(text_left, top_y + 2.0),
+                                            vec2(mask_w, 12.0),
+                                        ),
+                                        CornerRadius::same(6),
+                                        palette.surface_hover,
+                                    );
+                                } else {
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
+                                        pos2(text_left, top_y),
+                                        name_max_w,
+                                        &row.name,
+                                        FontId::proportional(if compact { 12.8 } else { 13.5 }),
+                                        palette.text,
+                                    );
+                                }
+
+                                // Bottom row: Status ticks / preview + right badges
+                                let mut badge_right = right_pad;
+
+                                if row.unread_count > 0 {
+                                    let badge_text = row.unread_count.to_string();
+                                    let badge_bg = if row.muted {
+                                        palette.surface_hover
+                                    } else {
+                                        palette.accent
+                                    };
+                                    let badge_fg = if row.muted {
+                                        palette.secondary
+                                    } else {
+                                        palette.on_accent
+                                    };
+                                    let g = ui.painter().layout_no_wrap(
+                                        badge_text,
+                                        FontId::proportional(10.0),
+                                        badge_fg,
+                                    );
+                                    let bw = (g.size().x + 10.0).max(17.0);
+                                    let br = egui::Rect::from_min_size(
+                                        pos2(badge_right - bw, rect.bottom() - 23.0),
+                                        vec2(bw, 17.0),
+                                    );
+                                    ui.painter()
+                                        .rect_filled(br, CornerRadius::same(9), badge_bg);
+                                    ui.painter().galley(
+                                        pos2(
+                                            br.center().x - g.size().x * 0.5,
+                                            br.center().y - g.size().y * 0.5,
+                                        ),
+                                        g,
+                                        badge_fg,
+                                    );
+                                    badge_right -= bw + 5.0;
+                                }
+
+                                if row.pinned {
+                                    let pr = egui::Rect::from_min_size(
+                                        pos2(badge_right - 13.0, rect.bottom() - 21.0),
+                                        vec2(13.0, 13.0),
+                                    );
+                                    paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
+                                    badge_right -= 16.0;
+                                }
+
+                                if row.muted {
+                                    let mr = egui::Rect::from_min_size(
+                                        pos2(badge_right - 13.0, rect.bottom() - 21.0),
+                                        vec2(13.0, 13.0),
+                                    );
+                                    paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
+                                    badge_right -= 16.0;
+                                }
+
+                                let mut preview_x = text_left;
+                                if !row.is_typing {
+                                    if let Some(st) = row.out_status {
+                                        let tick_r = egui::Rect::from_min_size(
+                                            pos2(preview_x, rect.bottom() - 21.0),
+                                            vec2(15.0, 12.0),
+                                        );
+                                        let (icon, col) = match st {
+                                            DeliveryStatus::Sent => {
+                                                (Icon::CheckSingle, palette.secondary)
+                                            }
+                                            DeliveryStatus::Delivered => {
+                                                (Icon::CheckDouble, palette.secondary)
+                                            }
+                                            DeliveryStatus::Read => {
+                                                (Icon::CheckDouble, palette.read)
+                                            }
+                                        };
+                                        paint_icon(ui.painter(), tick_r, icon, col);
+                                        preview_x += 18.0;
                                     }
                                 }
-                                for (fname, cnt) in &custom_folders_snap {
-                                    let active = app.active_custom_folder.as_deref() == Some(fname.as_str());
-                                    let resp = pill_chip(
-                                        ui,
-                                        palette,
-                                        fname,
-                                        Some(*cnt),
-                                        active,
+
+                                let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
+                                let prev_color = if row.is_typing || row.has_draft {
+                                    palette.accent
+                                } else {
+                                    palette.secondary
+                                };
+                                if blur_row {
+                                    let mask_w = (prev_max_w * 0.78).clamp(54.0, 160.0);
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            pos2(preview_x, bot_y + 2.0),
+                                            vec2(mask_w, 10.0),
+                                        ),
+                                        CornerRadius::same(5),
+                                        palette.surface,
                                     );
-                                    if resp.clicked() {
-                                        app.active_custom_folder = if active {
-                                            None
-                                        } else {
-                                            Some(fname.clone())
-                                        };
+                                } else {
+                                    crate::emoji::paint_singleline_with_emoji(
+                                        ui.painter(),
+                                        ui.ctx(),
+                                        pos2(preview_x, bot_y),
+                                        prev_max_w,
+                                        &row.preview,
+                                        FontId::proportional(if compact { 11.2 } else { 11.8 }),
+                                        prev_color,
+                                    );
+                                }
+                            }
+
+                            if resp.clicked() {
+                                clicked_chat = Some(row.id);
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Open in Split Screen").clicked() {
+                                    open_split_chat = Some(row.id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
+                                    .clicked()
+                                {
+                                    toggle_pin = Some(row.id);
+                                    ui.close();
+                                }
+                                if row.muted {
+                                    if ui.button("Unmute notifications").clicked() {
+                                        mute_action = Some((row.id, false, None));
+                                        ui.close();
                                     }
-                                    resp.context_menu(|ui| {
-                                        if ui
-                                            .button(
-                                                RichText::new("Delete folder")
-                                                    .color(palette.danger),
-                                            )
-                                            .clicked()
-                                        {
-                                            delete_folder = Some(fname.clone());
-                                            ui.close();
+                                    if let Some(until) = row.muted_until_secs {
+                                        let rem_mins =
+                                            ((until - chrono::Utc::now().timestamp()) / 60).max(1);
+                                        let rem_txt = if rem_mins >= 60 * 24 {
+                                            format!("Muted · {}d left", rem_mins / (60 * 24))
+                                        } else if rem_mins >= 60 {
+                                            format!("Muted · {}h left", rem_mins / 60)
+                                        } else {
+                                            format!("Muted · {rem_mins}m left")
+                                        };
+                                        ui.label(
+                                            RichText::new(rem_txt).size(10.5).color(palette.dim),
+                                        );
+                                    }
+                                } else {
+                                    ui.menu_button("Mute notifications…", |ui| {
+                                        for (lbl, dur) in [
+                                            ("For 1 hour", Some(3600i64)),
+                                            ("For 8 hours", Some(8 * 3600)),
+                                            ("For 1 week", Some(7 * 24 * 3600)),
+                                            ("Always", None),
+                                        ] {
+                                            if ui.button(lbl).clicked() {
+                                                mute_action = Some((row.id, true, dur));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                                if !custom_folders.is_empty() {
+                                    ui.menu_button("Folders…", |ui| {
+                                        for f in &custom_folders {
+                                            let has = row.folders.iter().any(|rf| rf == f);
+                                            let lbl = if has {
+                                                format!("✓ {f}")
+                                            } else {
+                                                format!("   {f}")
+                                            };
+                                            if ui.button(lbl).clicked() {
+                                                toggle_folder = Some((row.id, f.clone()));
+                                                ui.close();
+                                            }
                                         }
                                     });
                                 }
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("+ Folder")
-                                                .size(11.0)
-                                                .color(palette.accent),
-                                        )
-                                        .fill(palette.surface)
-                                        .stroke(Stroke::new(1.0, palette.outline))
-                                        .corner_radius(CornerRadius::same(12)),
-                                    )
-                                    .on_hover_text("Create a custom chat folder tab")
+                                    .button(if row.unread_count > 0 {
+                                        "Mark as read"
+                                    } else {
+                                        "Mark as unread"
+                                    })
                                     .clicked()
                                 {
-                                    app.folder_creator_open = !app.folder_creator_open;
+                                    toggle_unread = Some(row.id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if row.archived {
+                                        "Unarchive chat"
+                                    } else {
+                                        "Archive chat"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_archive = Some(row.id);
+                                    ui.close();
                                 }
                             });
-                        });
-                    if let Some(df) = delete_folder {
-                        app.delete_custom_folder(&df);
-                    }
-                    if app.folder_creator_open {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let r = ui.add(
-                                TextEdit::singleline(&mut app.new_folder_input)
-                                    .desired_width((ui.available_width() - 56.0).max(90.0))
-                                    .hint_text("Folder name (e.g. Clients)…"),
+                        }
+
+                        // Smoothly gliding emerald indicator pill along the active contact row
+                        if let Some(sr) = selected_row_rect {
+                            let anim_y = ui.ctx().animate_value_with_time(
+                                egui::Id::unique("chat-list-active-pill-y"),
+                                sr.center().y,
+                                0.18,
                             );
-                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Add")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.on_accent),
-                                    )
-                                    .fill(palette.accent)
-                                    .corner_radius(CornerRadius::same(7)),
-                                )
-                                .clicked()
-                                || enter
-                            {
-                                let name = app.new_folder_input.clone();
-                                app.create_custom_folder(&name);
-                            }
-                        });
-                    }
-                });
-
-            // Compact Dense Chat Rows (matching ZapFast picture-2.png density)
-            let mut clicked_chat: Option<u64> = None;
-            let mut toggle_pin: Option<u64> = None;
-            let mut mute_action: Option<(u64, bool, Option<i64>)> = None;
-            let mut toggle_archive: Option<u64> = None;
-            let mut toggle_unread: Option<u64> = None;
-            let mut toggle_folder: Option<(u64, String)> = None;
-
-            let query = app.chat_search.trim().to_lowercase();
-            let active_chat_id = app.active_account().and_then(|a| a.active_chat_id);
-            let active_folder = app.active_custom_folder.clone();
-            let custom_folders = app.settings.custom_folders.clone();
-
-            struct RowSnap {
-                id: u64,
-                name: String,
-                initials: String,
-                avatar_seed: u32,
-                avatar_path: Option<String>,
-                last_time: String,
-                preview: String,
-                has_draft: bool,
-                is_typing: bool,
-                pinned: bool,
-                muted: bool,
-                muted_until_secs: Option<i64>,
-                archived: bool,
-                folders: Vec<String>,
-                unread_count: usize,
-                out_status: Option<DeliveryStatus>,
-            }
-
-            let is_logged_out = matches!(
-                app.link_status(app.active_account_id),
-                crate::live::LiveLinkStatus::LoggedOut
-            );
-
-            let mut rows: Vec<RowSnap> = if is_logged_out {
-                Vec::new()
-            } else {
-                app.active_account()
-                    .map(|acc| {
-                        acc.chats
-                            .iter()
-                            .filter(|c| {
-                                if let Some(ref f) = active_folder {
-                                    !c.archived && c.folders.iter().any(|cf| cf == f)
-                                } else {
-                                    match app.chat_filter {
-                                        ChatFilter::All => !c.archived,
-                                        ChatFilter::Unread => !c.archived && c.unread_count > 0,
-                                        ChatFilter::Private => !c.archived && !c.is_group,
-                                        ChatFilter::Favorites => !c.archived && c.favorite,
-                                        ChatFilter::Groups => !c.archived && c.is_group,
-                                        ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
-                                        ChatFilter::Archived => c.archived,
-                                    }
-                                }
-                            })
-                            .filter(|c| {
-                                query.is_empty()
-                                    || c.name.to_lowercase().contains(&query)
-                                    || c.last_preview().to_lowercase().contains(&query)
-                                    || c.phone.to_lowercase().contains(&query)
-                            })
-                            .map(|c| RowSnap {
-                                id: c.id,
-                                name: c.name.clone(),
-                                initials: c.initials.clone(),
-                                avatar_seed: c.avatar_seed,
-                                avatar_path: c.avatar_path.clone(),
-                                last_time: c.last_time.clone(),
-                                preview: if !c.draft.trim().is_empty() {
-                                    format!("Draft: {}", c.draft.trim().replace('\n', " "))
-                                } else {
-                                    c.last_preview()
-                                },
-                                has_draft: !c.draft.trim().is_empty(),
-                                is_typing: c.typing_text.is_some(),
-                                pinned: c.pinned,
-                                muted: c.muted,
-                                muted_until_secs: c.muted_until_secs,
-                                archived: c.archived,
-                                folders: c.folders.clone(),
-                                unread_count: c.unread_count,
-                                out_status: c.last_outgoing_status(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-
-            rows.sort_by_key(|r| !r.pinned);
-
-            let mut selected_row_rect: Option<egui::Rect> = None;
-
-            if rows.is_empty() {
-                ui.add_space(36.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(if is_logged_out {
-                            "Logged out"
-                        } else {
-                            "No conversations yet"
-                        })
-                        .size(13.0)
-                        .color(palette.secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(if is_logged_out {
-                            "All local chats were cleared. Link again to sync."
-                        } else {
-                            "Link your WhatsApp account to sync chats"
-                        })
-                        .size(11.5)
-                        .color(palette.dim),
-                    );
-                });
-            } else {
-                let compact = app.settings.compact_density;
-                let row_h = if compact { 44.0 } else { 56.0 };
-                let base_av_r = if compact { 15.5 } else { 19.0 };
-                ScrollArea::vertical()
-                    .id_salt("chat-list-scroll")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, rows.len(), |ui, row_range| {
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(6, 0))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
-                                for row in &rows[row_range] {
-                                    let avatar_tex = row
-                                        .avatar_path
-                                        .as_deref()
-                                        .and_then(|p| app.avatar_texture(ui.ctx(), p));
-                                    let selected = active_chat_id == Some(row.id);
-                                    let width = ui.available_width();
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                                    if selected {
-                                        selected_row_rect = Some(rect);
-                                    }
-
-                                if ui.is_rect_visible(rect) {
-                                    let ctx = ui.ctx();
-                                    let hover_t = ctx.animate_bool_with_time(
-                                        resp.id.with("hover"),
-                                        resp.hovered(),
-                                        0.13,
-                                    );
-                                    let sel_t = ctx.animate_bool_with_time(
-                                        resp.id.with("sel"),
-                                        selected,
-                                        0.18,
-                                    );
-                                    let press_t = ctx.animate_bool_with_time(
-                                        resp.id.with("press"),
-                                        resp.is_pointer_button_down_on(),
-                                        0.08,
-                                    );
-                                    let ripple = click_ripple(ctx, resp.id, resp.clicked());
-
-                                    let draw_rect = rect.shrink2(vec2(press_t * 2.0, press_t * 1.0));
-                                    let bg = lerp_color(
-                                        lerp_color(
-                                            Color32::TRANSPARENT,
-                                            palette.surface_hover,
-                                            hover_t,
-                                        ),
-                                        palette.surface_active,
-                                        sel_t,
-                                    );
-                                    if bg.a() > 0 {
-                                        ui.painter()
-                                            .rect_filled(draw_rect, CornerRadius::same(10), bg);
-                                    }
-                                    if let Some(rt) = ripple {
-                                        let ease = 1.0 - (1.0 - rt).powi(3);
-                                        let alpha = ((1.0 - ease) * 115.0) as u8;
-                                        let ring_col = Color32::from_rgba_unmultiplied(
-                                            palette.accent.r(),
-                                            palette.accent.g(),
-                                            palette.accent.b(),
-                                            alpha,
-                                        );
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            CornerRadius::same(10),
-                                            Stroke::new(1.4, ring_col),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-
-                                    // Real circular WhatsApp profile photo (or monogram fallback) with subtle hover pop
-                                    let av_r = base_av_r + hover_t * 0.9 - press_t * 0.8;
-                                    let av_c = pos2(
-                                        draw_rect.left() + if compact { 22.0 } else { 26.0 },
-                                        draw_rect.center().y,
-                                    );
-                                    if let Some(tex) = &avatar_tex {
-                                        let img_rect = egui::Rect::from_center_size(
-                                            av_c,
-                                            vec2(av_r * 2.0, av_r * 2.0),
-                                        );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            img_rect,
-                                            egui::Rect::from_min_max(
-                                                pos2(0.0, 0.0),
-                                                pos2(1.0, 1.0),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                    } else {
-                                        paint_avatar(
-                                            ui.painter(),
-                                            av_c,
-                                            av_r,
-                                            row.avatar_seed,
-                                            &row.initials,
-                                            false,
-                                        );
-                                    }
-
-                                    let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
-                                    let right_pad = rect.right() - 10.0;
-                                    let top_y = rect.top() + if compact { 5.0 } else { 10.0 };
-                                    let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
-
-                                    // Top row: Name + Timestamp
-                                    let time_color = if row.unread_count > 0 && !row.muted {
-                                        palette.accent
-                                    } else {
-                                        palette.dim
-                                    };
-                                    let time_galley = ui.painter().layout_no_wrap(
-                                        row.last_time.clone(),
-                                        FontId::proportional(10.8),
-                                        time_color,
-                                    );
-                                    let time_x = right_pad - time_galley.size().x;
-                                    ui.painter().galley(
-                                        pos2(time_x, top_y + 1.0),
-                                        time_galley,
-                                        time_color,
-                                    );
-
-                                    let name_max_w = (time_x - text_left - 6.0).max(40.0);
-                                    let blur_row = app.settings.privacy_blur && !resp.hovered();
-                                    if blur_row {
-                                        let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                pos2(text_left, top_y + 2.0),
-                                                vec2(mask_w, 12.0),
-                                            ),
-                                            CornerRadius::same(6),
-                                            palette.surface_hover,
-                                        );
-                                    } else {
-                                        crate::emoji::paint_singleline_with_emoji(
-                                            ui.painter(),
-                                            ui.ctx(),
-                                            pos2(text_left, top_y),
-                                            name_max_w,
-                                            &row.name,
-                                            FontId::proportional(if compact { 12.8 } else { 13.5 }),
-                                            palette.text,
-                                        );
-                                    }
-
-                                    // Bottom row: Status ticks / preview + right badges
-                                    let mut badge_right = right_pad;
-
-                                    if row.unread_count > 0 {
-                                        let badge_text = row.unread_count.to_string();
-                                        let badge_bg = if row.muted {
-                                            palette.surface_hover
-                                        } else {
-                                            palette.accent
-                                        };
-                                        let badge_fg = if row.muted {
-                                            palette.secondary
-                                        } else {
-                                            palette.on_accent
-                                        };
-                                        let g = ui.painter().layout_no_wrap(
-                                            badge_text,
-                                            FontId::proportional(10.0),
-                                            badge_fg,
-                                        );
-                                        let bw = (g.size().x + 10.0).max(17.0);
-                                        let br = egui::Rect::from_min_size(
-                                            pos2(badge_right - bw, rect.bottom() - 23.0),
-                                            vec2(bw, 17.0),
-                                        );
-                                        ui.painter()
-                                            .rect_filled(br, CornerRadius::same(9), badge_bg);
-                                        ui.painter().galley(
-                                            pos2(
-                                                br.center().x - g.size().x * 0.5,
-                                                br.center().y - g.size().y * 0.5,
-                                            ),
-                                            g,
-                                            badge_fg,
-                                        );
-                                        badge_right -= bw + 5.0;
-                                    }
-
-                                    if row.pinned {
-                                        let pr = egui::Rect::from_min_size(
-                                            pos2(badge_right - 13.0, rect.bottom() - 21.0),
-                                            vec2(13.0, 13.0),
-                                        );
-                                        paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
-                                        badge_right -= 16.0;
-                                    }
-
-                                    if row.muted {
-                                        let mr = egui::Rect::from_min_size(
-                                            pos2(badge_right - 13.0, rect.bottom() - 21.0),
-                                            vec2(13.0, 13.0),
-                                        );
-                                        paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
-                                        badge_right -= 16.0;
-                                    }
-
-                                    let mut preview_x = text_left;
-                                    if !row.is_typing {
-                                        if let Some(st) = row.out_status {
-                                            let tick_r = egui::Rect::from_min_size(
-                                                pos2(preview_x, rect.bottom() - 21.0),
-                                                vec2(15.0, 12.0),
-                                            );
-                                            let (icon, col) = match st {
-                                                DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
-                                                DeliveryStatus::Delivered => (Icon::CheckDouble, palette.secondary),
-                                                DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
-                                            };
-                                            paint_icon(ui.painter(), tick_r, icon, col);
-                                            preview_x += 18.0;
-                                        }
-                                    }
-
-                                    let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
-                                    let prev_color = if row.is_typing || row.has_draft {
-                                        palette.accent
-                                    } else {
-                                        palette.secondary
-                                    };
-                                    if blur_row {
-                                        let mask_w = (prev_max_w * 0.78).clamp(54.0, 160.0);
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                pos2(preview_x, bot_y + 2.0),
-                                                vec2(mask_w, 10.0),
-                                            ),
-                                            CornerRadius::same(5),
-                                            palette.surface,
-                                        );
-                                    } else {
-                                        crate::emoji::paint_singleline_with_emoji(
-                                            ui.painter(),
-                                            ui.ctx(),
-                                            pos2(preview_x, bot_y),
-                                            prev_max_w,
-                                            &row.preview,
-                                            FontId::proportional(if compact { 11.2 } else { 11.8 }),
-                                            prev_color,
-                                        );
-                                    }
-                                }
-
-                                if resp.clicked() {
-                                    clicked_chat = Some(row.id);
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui
-                                        .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
-                                        .clicked()
-                                    {
-                                        toggle_pin = Some(row.id);
-                                        ui.close();
-                                    }
-                                    if row.muted {
-                                        if ui.button("Unmute notifications").clicked() {
-                                            mute_action = Some((row.id, false, None));
-                                            ui.close();
-                                        }
-                                        if let Some(until) = row.muted_until_secs {
-                                            let rem_mins =
-                                                ((until - chrono::Utc::now().timestamp()) / 60).max(1);
-                                            let rem_txt = if rem_mins >= 60 * 24 {
-                                                format!("Muted · {}d left", rem_mins / (60 * 24))
-                                            } else if rem_mins >= 60 {
-                                                format!("Muted · {}h left", rem_mins / 60)
-                                            } else {
-                                                format!("Muted · {rem_mins}m left")
-                                            };
-                                            ui.label(RichText::new(rem_txt).size(10.5).color(palette.dim));
-                                        }
-                                    } else {
-                                        ui.menu_button("Mute notifications…", |ui| {
-                                            for (lbl, dur) in [
-                                                ("For 1 hour", Some(3600i64)),
-                                                ("For 8 hours", Some(8 * 3600)),
-                                                ("For 1 week", Some(7 * 24 * 3600)),
-                                                ("Always", None),
-                                            ] {
-                                                if ui.button(lbl).clicked() {
-                                                    mute_action = Some((row.id, true, dur));
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if !custom_folders.is_empty() {
-                                        ui.menu_button("Folders…", |ui| {
-                                            for f in &custom_folders {
-                                                let has = row.folders.iter().any(|rf| rf == f);
-                                                let lbl = if has {
-                                                    format!("✓ {f}")
-                                                } else {
-                                                    format!("   {f}")
-                                                };
-                                                if ui.button(lbl).clicked() {
-                                                    toggle_folder = Some((row.id, f.clone()));
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if ui
-                                        .button(if row.unread_count > 0 {
-                                            "Mark as read"
-                                        } else {
-                                            "Mark as unread"
-                                        })
-                                        .clicked()
-                                    {
-                                        toggle_unread = Some(row.id);
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .button(if row.archived {
-                                            "Unarchive chat"
-                                        } else {
-                                            "Archive chat"
-                                        })
-                                        .clicked()
-                                    {
-                                        toggle_archive = Some(row.id);
-                                        ui.close();
-                                    }
-                                });
-                            }
-
-                            // Smoothly gliding emerald indicator pill along the active contact row
-                            if let Some(sr) = selected_row_rect {
-                                let anim_y = ui.ctx().animate_value_with_time(
-                                    egui::Id::unique("chat-list-active-pill-y"),
-                                    sr.center().y,
-                                    0.18,
-                                );
-                                let pill = egui::Rect::from_center_size(
-                                    pos2(sr.left() + 2.5, anim_y),
-                                    vec2(3.2, 26.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(pill, CornerRadius::same(2), palette.accent);
-                            }
-                        });
+                            let pill = egui::Rect::from_center_size(
+                                pos2(sr.left() + 2.5, anim_y),
+                                vec2(3.2, 26.0),
+                            );
+                            ui.painter()
+                                .rect_filled(pill, CornerRadius::same(2), palette.accent);
+                        }
                     });
-            }
+            });
+    }
 
-            if let Some(id) = clicked_chat {
-                app.select_chat(id);
-            }
-            if let Some(id) = toggle_pin {
-                if let Some(chat) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
-                {
-                    chat.pinned = !chat.pinned;
-                    app.dirty = true;
-                }
-            }
-            if let Some((id, should_mute, dur)) = mute_action {
-                if should_mute {
-                    app.mute_chat_for(id, dur);
-                } else {
-                    app.unmute_chat(id);
-                }
-            }
-            if let Some((id, fname)) = toggle_folder {
-                app.toggle_chat_folder(id, &fname);
-            }
-            if let Some(id) = toggle_unread {
-                if let Some(chat) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
-                {
-                    chat.unread_count = if chat.unread_count > 0 { 0 } else { 1 };
-                    app.dirty = true;
-                }
-            }
-            if let Some(id) = toggle_archive {
-                if let Some(chat) = app
-                    .active_account_mut()
-                    .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
-                {
-                    chat.archived = !chat.archived;
-                    app.dirty = true;
-                }
-            }
+    if let Some(id) = clicked_chat {
+        app.select_chat(id);
+    }
+    if let Some(id) = toggle_pin {
+        if let Some(chat) = app
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
+        {
+            chat.pinned = !chat.pinned;
+            app.dirty = true;
+        }
+    }
+    if let Some((id, should_mute, dur)) = mute_action {
+        if should_mute {
+            app.mute_chat_for(id, dur);
+        } else {
+            app.unmute_chat(id);
+        }
+    }
+    if let Some((id, fname)) = toggle_folder {
+        app.toggle_chat_folder(id, &fname);
+    }
+    if let Some(id) = toggle_unread {
+        if let Some(chat) = app
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
+        {
+            chat.unread_count = if chat.unread_count > 0 { 0 } else { 1 };
+            app.dirty = true;
+        }
+    }
+    if let Some(id) = toggle_archive {
+        if let Some(chat) = app
+            .active_account_mut()
+            .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
+        {
+            chat.archived = !chat.archived;
+            app.dirty = true;
+        }
+    }
+    if let Some(id) = open_split_chat {
+        let acc_id = app.active_account_id;
+        app.open_in_split_pane(acc_id, id);
+    }
 }

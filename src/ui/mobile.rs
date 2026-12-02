@@ -75,8 +75,10 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     } else {
                         palette.secondary
                     };
-                    let ic_r =
-                        egui::Rect::from_center_size(pos2(btn_r.center().x, btn_r.top() + 22.0), vec2(20.0, 20.0));
+                    let ic_r = egui::Rect::from_center_size(
+                        pos2(btn_r.center().x, btn_r.top() + 22.0),
+                        vec2(20.0, 20.0),
+                    );
                     paint_icon(ui.painter(), ic_r, icon, fg);
 
                     if badge > 0 && matches!(tab, MobileTab::Inbox) {
@@ -184,10 +186,15 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     | (LiveLinkStatus::RequestingPairCode { .. }, _) => {
                         (palette.warning, "Linking".to_owned())
                     }
-                    (LiveLinkStatus::Disconnected(_), _) => (palette.warning, "Reconnecting".to_owned()),
+                    (LiveLinkStatus::Disconnected(_), _) => {
+                        (palette.warning, "Reconnecting".to_owned())
+                    }
                     _ => (palette.secondary, "Local".to_owned()),
                 };
-                if selected_acc.as_ref().is_none_or(|(_, _, p, _)| !p.is_web_app()) {
+                if selected_acc
+                    .as_ref()
+                    .is_none_or(|(_, _, p, _)| !p.is_web_app())
+                {
                     ui.add_space(4.0);
                     let pill_resp = Frame::new()
                         .fill(palette.surface)
@@ -197,9 +204,14 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let (dr, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                                let (dr, _) =
+                                    ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
                                 ui.painter().circle_filled(dr.center(), 3.0, dot_col);
-                                ui.label(RichText::new(status_txt).size(10.5).color(palette.secondary));
+                                ui.label(
+                                    RichText::new(status_txt)
+                                        .size(10.5)
+                                        .color(palette.secondary),
+                                );
                             });
                         })
                         .response
@@ -211,17 +223,41 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    if icon_button(ui, palette, Icon::Compose, 32.0, false, "New message").clicked()
+                    {
+                        app.phone_dialog.open = true;
+                    }
                     if icon_button(
                         ui,
                         palette,
-                        Icon::Compose,
+                        Icon::Users,
                         32.0,
-                        false,
-                        "New message",
+                        app.new_group_modal_open,
+                        "New group",
                     )
                     .clicked()
                     {
-                        app.phone_dialog.open = true;
+                        app.new_group_modal_open = true;
+                    }
+                    {
+                        let (st_r, st_resp) =
+                            ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                        if ui.is_rect_visible(st_r) {
+                            let has_st = app
+                                .active_account()
+                                .is_some_and(|a| !a.status_updates.is_empty());
+                            let fg = if app.status_modal_open || has_st {
+                                palette.accent
+                            } else {
+                                palette.secondary
+                            };
+                            ui.painter()
+                                .circle_stroke(st_r.center(), 7.5, Stroke::new(1.7, fg));
+                            ui.painter().circle_filled(st_r.center(), 2.3, fg);
+                        }
+                        if st_resp.on_hover_text("Status updates").clicked() {
+                            app.status_modal_open = !app.status_modal_open;
+                        }
                     }
                     if icon_button(
                         ui,
@@ -549,19 +585,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let privacy_blur = app.settings.privacy_blur;
             let custom_folders_menu = app.settings.custom_folders.clone();
 
-            // Preload avatar textures without holding borrow on `app` during row rendering
-            let mut avatar_map: std::collections::HashMap<String, egui::TextureHandle> =
-                std::collections::HashMap::new();
-            for r in &rows {
-                if let Some(path) = &r.avatar_path {
-                    if !avatar_map.contains_key(path) {
-                        if let Some(tex) = app.avatar_texture(ui.ctx(), path) {
-                            avatar_map.insert(path.clone(), tex);
-                        }
-                    }
-                }
-            }
-
+            let mut missing_avatars: Vec<String> = Vec::new();
             if rows.is_empty() && query.is_empty() && app.chat_filter == ChatFilter::All {
                 // Clean Beeper-style Local Onboarding Card (zero Matrix server)
                 ui.add_space(24.0);
@@ -613,7 +637,12 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 app.mobile_inbox_account = Some(first_wa);
                                 app.select_account(first_wa);
-                                app.start_live_connect(first_wa, true);
+                                if matches!(
+                                    app.link_status(first_wa),
+                                    LiveLinkStatus::Offline | LiveLinkStatus::LoggedOut | LiveLinkStatus::Error(_)
+                                ) {
+                                    app.start_live_connect(first_wa, true);
+                                }
                             }
                             ui.add_space(8.0);
                             if ui
@@ -650,16 +679,23 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     );
                 });
             } else {
+                let avatar_textures = &app.avatar_textures;
                 ScrollArea::vertical()
                     .id_salt("mobile-unified-inbox-list")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .animated(true)
+                    .show_rows(ui, 72.0, rows.len() + 1, |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for row in &rows {
+                        for idx in row_range {
                             let width = ui.available_width();
+                            if idx >= rows.len() {
+                                ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
+                                continue;
+                            }
+                            let row = &rows[idx];
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(width, 72.0), Sense::click());
-                            if ui.is_rect_visible(rect) {
+                            {
                                 let hover_t = ui.ctx().animate_bool_with_time(
                                     resp.id.with("mhov"),
                                     resp.hovered(),
@@ -680,7 +716,17 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 // 48px circular avatar + account color dot badge (Beeper style!)
                                 let av_center = pos2(rect.left() + 38.0, rect.center().y);
                                 let av_rect = egui::Rect::from_center_size(av_center, vec2(48.0, 48.0));
-                                if let Some(tex) = row.avatar_path.as_ref().and_then(|p| avatar_map.get(p)) {
+                                let av_tex = row.avatar_path.as_ref().and_then(|p| {
+                                    match avatar_textures.get(p) {
+                                        Some(Some(tex)) => Some(tex),
+                                        Some(None) => None,
+                                        None => {
+                                            missing_avatars.push(p.clone());
+                                            None
+                                        }
+                                    }
+                                });
+                                if let Some(tex) = av_tex {
                                     ui.painter().image(
                                         tex.id(),
                                         av_rect,
@@ -906,8 +952,10 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 }
                             });
                         }
-                        ui.add_space(76.0);
                     });
+            }
+            for path in missing_avatars {
+                let _ = app.avatar_texture(ui.ctx(), &path);
             }
 
             if let Some((aid, cid)) = clicked {
@@ -967,9 +1015,10 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         || app.link_modal_account_id.is_some()
         || app.quick_switcher_open;
     if !modal_blocking {
+        let (_, safe_bottom) = crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
         egui::Area::new(egui::Id::unique("mobile-compose-fab"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -78.0))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -(78.0 + safe_bottom)))
             .show(ui.ctx(), |ui| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::click());
                 if resp.hovered() {
@@ -1110,10 +1159,13 @@ pub fn show_starred(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{} in {}", it.sender, it.chat_name))
-                                                .size(13.0)
-                                                .strong()
-                                                .color(palette.text),
+                                            RichText::new(format!(
+                                                "{} in {}",
+                                                it.sender, it.chat_name
+                                            ))
+                                            .size(13.0)
+                                            .strong()
+                                            .color(palette.text),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1126,7 +1178,8 @@ pub fn show_starred(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                     )
                                                     .clicked()
                                                 {
-                                                    unstar = Some((it.acc_id, it.chat_id, it.msg_id));
+                                                    unstar =
+                                                        Some((it.acc_id, it.chat_id, it.msg_id));
                                                 }
                                             },
                                         );
@@ -1138,7 +1191,8 @@ pub fn show_starred(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
                                     ui.add_space(4.0);
                                     let pw = (ui.available_width() - 4.0).max(140.0);
-                                    let (pr, _) = ui.allocate_exact_size(vec2(pw, 18.0), Sense::hover());
+                                    let (pr, _) =
+                                        ui.allocate_exact_size(vec2(pw, 18.0), Sense::hover());
                                     crate::emoji::paint_singleline_with_emoji(
                                         ui.painter(),
                                         ui.ctx(),
@@ -1263,7 +1317,8 @@ pub fn show_networks(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let (ar, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                                    let (ar, _) =
+                                        ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
                                     paint_provider_badge(
                                         ui.painter(),
                                         ar.center(),
@@ -1282,9 +1337,12 @@ pub fn show_networks(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 .color(palette.text),
                                         );
                                         ui.label(
-                                            RichText::new(format!("{} · {status_text}", acc.provider.label()))
-                                                .size(12.0)
-                                                .color(palette.secondary),
+                                            RichText::new(format!(
+                                                "{} · {status_text}",
+                                                acc.provider.label()
+                                            ))
+                                            .size(12.0)
+                                            .color(palette.secondary),
                                         );
                                     });
                                     if unread > 0 && acc.enabled {
@@ -1310,12 +1368,18 @@ pub fn show_networks(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Enabled").size(12.5).color(palette.secondary));
+                                    ui.label(
+                                        RichText::new("Enabled")
+                                            .size(12.5)
+                                            .color(palette.secondary),
+                                    );
                                     if toggle_switch(ui, palette, &mut acc.enabled).changed() {
                                         changed = true;
                                     }
                                     ui.add_space(12.0);
-                                    ui.label(RichText::new("Mute").size(12.5).color(palette.secondary));
+                                    ui.label(
+                                        RichText::new("Mute").size(12.5).color(palette.secondary),
+                                    );
                                     if toggle_switch(ui, palette, &mut acc.muted).changed() {
                                         changed = true;
                                     }
@@ -1328,14 +1392,13 @@ pub fn show_networks(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         .add_enabled(
                                             acc.enabled,
                                             egui::Button::new(
-                                                RichText::new("Open")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(if acc.enabled {
+                                                RichText::new("Open").size(12.5).strong().color(
+                                                    if acc.enabled {
                                                         palette.on_accent
                                                     } else {
                                                         palette.dim
-                                                    }),
+                                                    },
+                                                ),
                                             )
                                             .fill(if acc.enabled {
                                                 palette.accent

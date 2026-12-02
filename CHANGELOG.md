@@ -2,6 +2,19 @@
 
 All notable changes to **Obsidian Chat** are documented in this file.
 
+## v2.0.0
+
+### What's New
+- **Split-Screen Mode (Desktop)**: Open any second conversation side-by-side (`Ctrl+\`, the header **Split** button, or chat right-click → **Open in Split Screen**) with live messages and instant reply composer.
+- **Voice-to-Text Transcription**: Click **Transcribe** on any voice note to transcribe via local `whisper-cli` or an optional Whisper API endpoint configured in Settings.
+- **Live WhatsApp Polls & Voting**: Create single- or multi-choice polls from the composer `+` menu and click poll options directly inside messages to vote with live tally bars.
+- **Full Group Admin Controls & Disappearing Messages**: Create new WhatsApp groups, edit group subjects and descriptions, add/remove members, promote/demote admins, copy invite links, leave groups, and set Disappearing Messages timers (`Off`, `24h`, `7d`, `90d`).
+- **Status Updates, Stickers, Location & Translation**: View last 48h contact WhatsApp Status updates and post text statuses, reuse saved/received stickers from the Emoji picker's **Stickers** tab, share coordinates or parsed Google Maps links from `+`, and translate messages asynchronously via right-click → **Translate**.
+- **Password-Encrypted Backups (`.obsbackup`)**: Export password-protected AES-256-GCM + PBKDF2-SHA256 archives in Settings and auto-unlock them on restore.
+- **Full Android Audio & Mobile Parity**: Native Android `MediaPlayer` voice playback, `MediaRecorder` (`RECORD_AUDIO`) microphone capture, native OS notifications, plus `Alt+↑` / `Alt+↓` chat switching and per-chat notification sound overrides.
+
+---
+
 ## v1.5.1
 
 ### What's New

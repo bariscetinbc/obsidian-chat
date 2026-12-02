@@ -21,9 +21,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
 
     let mut trigger_connect = false;
+    let mut trigger_sync_now = false;
     let mut trigger_pair_phone: Option<String> = None;
     let mut copied_code: Option<String> = None;
-    let mut open_wa_app = false;
+    let mut copy_and_open_wa_code: Option<String> = None;
 
     egui::CentralPanel::no_frame()
         .frame(Frame::new().fill(palette.window).inner_margin(Margin::ZERO))
@@ -61,7 +62,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 })
                 .show(&mut card_ui, |ui| {
                     ui.set_width((card_width - 56.0).max(0.0));
-                    ui.vertical_centered(|ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
 
                         let (logo, _) =
@@ -99,17 +103,21 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 );
                             }
                             LiveLinkStatus::Paired { .. } => {
-                                busy_row(ui, palette, "Linked. Waiting for your chats…");
+                                busy_row(ui, palette, "Linked! Finishing login & syncing chats…");
                             }
                             LiveLinkStatus::Connected { .. } => {
                                 if let Some(pct) = sync_pct {
                                     busy_row(
                                         ui,
                                         palette,
-                                        &format!("Linked. Syncing your chats… {pct}%"),
+                                        &format!("Linked! Syncing your chats… {pct}%"),
                                     );
                                 } else {
-                                    busy_row(ui, palette, "Linked. Waiting for your chats…");
+                                    busy_row(ui, palette, "Linked! Syncing your chats…");
+                                }
+                                ui.add_space(4.0);
+                                if ui.button("Sync chats now").clicked() {
+                                    trigger_sync_now = true;
                                 }
                             }
                             LiveLinkStatus::Disconnected(reason) => {
@@ -203,7 +211,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 } else {
                                     code.clone()
                                 };
-                                Frame::new()
+                                let code_frame = Frame::new()
                                     .fill(palette.surface)
                                     .stroke(Stroke::new(1.5, palette.accent))
                                     .corner_radius(CornerRadius::same(12))
@@ -217,6 +225,18 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 .color(palette.text),
                                         );
                                     });
+                                if ui
+                                    .interact(
+                                        code_frame.response.rect,
+                                        ui.scope_id().with("pair-code-tap"),
+                                        Sense::click(),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(code.clone());
+                                    crate::android_bridge::copy_to_clipboard(code);
+                                    copied_code = Some(formatted.clone());
+                                }
                                 ui.add_space(4.0);
                                 numbered_steps(
                                     ui,
@@ -255,7 +275,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         .size(12.5)
                                                         .color(palette.text),
                                                 )
-                                                .min_size(vec2(160.0, 34.0))
+                                                .min_size(vec2(170.0, 38.0))
                                                 .fill(palette.surface)
                                                 .stroke(Stroke::new(1.0, palette.accent))
                                                 .corner_radius(CornerRadius::same(9)),
@@ -263,9 +283,8 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             .clicked()
                                         {
                                             ui.ctx().copy_text(code.clone());
-                                            crate::android_bridge::copy_to_clipboard(code);
                                             copied_code = Some(formatted.clone());
-                                            open_wa_app = true;
+                                            copy_and_open_wa_code = Some(code.clone());
                                         }
                                     }
                                 });
@@ -352,6 +371,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .color(palette.dim),
                         );
                     });
+                    });
                 });
 
             let h = shown.response.rect.height();
@@ -368,11 +388,19 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             "WhatsApp",
         );
     }
-    if open_wa_app {
-        app.open_whatsapp_app();
+    if let Some(code_to_open) = copy_and_open_wa_code {
+        crate::android_bridge::sync_soft_keyboard(false);
+        app.copy_and_open_whatsapp(&code_to_open);
     }
     if trigger_connect {
         app.start_live_connect(active_id, false);
+    }
+    if trigger_sync_now {
+        if let Some(live) = &app.live {
+            live.send(crate::live::LiveCommand::SyncContactsAndGroups {
+                account_id: active_id,
+            });
+        }
     }
     if let Some(phone) = trigger_pair_phone {
         app.request_pair_code(active_id, phone);

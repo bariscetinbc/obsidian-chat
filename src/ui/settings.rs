@@ -102,13 +102,20 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                                     let draw_r = r.shrink2(vec2(press_t * 1.5, press_t * 0.8));
                                     let bg = lerp_color(
-                                        lerp_color(Color32::TRANSPARENT, palette.surface_hover, hover_t),
+                                        lerp_color(
+                                            Color32::TRANSPARENT,
+                                            palette.surface_hover,
+                                            hover_t,
+                                        ),
                                         palette.surface_active,
                                         sel_t,
                                     );
                                     if bg.a() > 0 {
-                                        ui.painter()
-                                            .rect_filled(draw_r, CornerRadius::same(10), bg);
+                                        ui.painter().rect_filled(
+                                            draw_r,
+                                            CornerRadius::same(10),
+                                            bg,
+                                        );
                                     }
                                     if sel_t > 0.02 {
                                         let border_c = lerp_color(
@@ -183,8 +190,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     egui::pos2(sr.left() + 2.5, anim_y),
                                     vec2(3.5, 20.0),
                                 );
-                                ui.painter()
-                                    .rect_filled(bar, CornerRadius::same(2), palette.accent);
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(2),
+                                    palette.accent,
+                                );
                             }
                         });
 
@@ -231,8 +241,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         SettingsSection::Appearance => page_appearance(app, ui, palette),
                         SettingsSection::Notifications => page_notifications(app, ui, palette),
                         SettingsSection::SystemTray => page_system_tray(app, ui, palette),
-                        SettingsSection::PrivacyDownloads => page_privacy_downloads(app, ui, palette),
-                        SettingsSection::DiagnosticsAbout => page_diagnostics_about(app, ui, palette),
+                        SettingsSection::PrivacyDownloads => {
+                            page_privacy_downloads(app, ui, palette)
+                        }
+                        SettingsSection::DiagnosticsAbout => {
+                            page_diagnostics_about(app, ui, palette)
+                        }
                     }
                 });
         });
@@ -276,8 +290,8 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let (ic_r, _) =
-                                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                                        let (ic_r, _) = ui
+                                            .allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                                         ui.painter().circle_filled(
                                             ic_r.center(),
                                             16.0,
@@ -624,10 +638,8 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .clicked()
                             {
                                 let all = crate::model::NotificationTone::all();
-                                let cur = all
-                                    .iter()
-                                    .position(|&t| t == acc.notify_sound)
-                                    .unwrap_or(0);
+                                let cur =
+                                    all.iter().position(|&t| t == acc.notify_sound).unwrap_or(0);
                                 acc.notify_sound = all[(cur + 1) % all.len()];
                                 crate::desktop_services::play_notification_tone(acc.notify_sound);
                                 changed = true;
@@ -673,15 +685,13 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let selected = app.settings.theme == *mode;
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(mode.label())
-                                .size(12.5)
-                                .color(if selected {
-                                    palette.on_accent
-                                } else {
-                                    palette.text
-                                }),
-                        )
+                        egui::Button::new(RichText::new(mode.label()).size(12.5).color(
+                            if selected {
+                                palette.on_accent
+                            } else {
+                                palette.text
+                            },
+                        ))
                         .fill(if selected {
                             palette.accent
                         } else {
@@ -718,9 +728,12 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 app.dirty = true;
             }
             ui.label(
-                RichText::new(format!("{}%", (app.settings.darkness_depth * 100.0).round() as u32))
-                    .size(12.0)
-                    .color(palette.secondary),
+                RichText::new(format!(
+                    "{}%",
+                    (app.settings.darkness_depth * 100.0).round() as u32
+                ))
+                .size(12.0)
+                .color(palette.secondary),
             );
         });
 
@@ -735,11 +748,8 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
                 ui.painter().circle_filled(r.center(), 9.0, preset.swatch());
                 if is_sel {
-                    ui.painter().circle_stroke(
-                        r.center(),
-                        11.5,
-                        Stroke::new(2.0, palette.text),
-                    );
+                    ui.painter()
+                        .circle_stroke(r.center(), 11.5, Stroke::new(2.0, palette.text));
                 }
                 if resp.on_hover_text(preset.label()).clicked() {
                     app.settings.accent = preset;
@@ -757,19 +767,25 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.dirty,
         );
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Custom chat wallpaper").size(13.0).color(palette.text));
+            ui.label(
+                RichText::new("Custom chat wallpaper")
+                    .size(13.0)
+                    .color(palette.text),
+            );
             if ui.small_button("Choose Image…").clicked() {
                 app.start_pick_wallpaper(None);
             }
-            if app.settings.custom_wallpaper_path.is_some()
-                && ui.small_button("Clear").clicked()
-            {
+            if app.settings.custom_wallpaper_path.is_some() && ui.small_button("Clear").clicked() {
                 app.clear_wallpaper(None);
             }
         });
         if app.settings.custom_wallpaper_path.is_some() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Wallpaper dimming").size(12.5).color(palette.secondary));
+                ui.label(
+                    RichText::new("Wallpaper dimming")
+                        .size(12.5)
+                        .color(palette.secondary),
+                );
                 if ui
                     .add(
                         egui::Slider::new(&mut app.settings.wallpaper_dim, 0.30..=0.92)
@@ -780,14 +796,21 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
                 ui.label(
-                    RichText::new(format!("{}%", (app.settings.wallpaper_dim * 100.0).round() as u32))
-                        .size(12.0)
-                        .color(palette.secondary),
+                    RichText::new(format!(
+                        "{}%",
+                        (app.settings.wallpaper_dim * 100.0).round() as u32
+                    ))
+                    .size(12.0)
+                    .color(palette.secondary),
                 );
             });
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Message text size").size(13.0).color(palette.text));
+            ui.label(
+                RichText::new("Message text size")
+                    .size(13.0)
+                    .color(palette.text),
+            );
             for (lbl, sz) in [("Small", 12.0f32), ("Normal", 13.5), ("Large", 15.5)] {
                 let sel = (app.settings.font_size_px - sz).abs() < 0.25;
                 if ui.selectable_label(sel, lbl).clicked() {
@@ -833,7 +856,11 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Interface zoom").size(13.0).color(palette.text));
+            ui.label(
+                RichText::new("Interface zoom")
+                    .size(13.0)
+                    .color(palette.text),
+            );
             if ui.small_button(" - ").clicked() {
                 app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(10).max(75);
                 app.dirty = true;
@@ -893,7 +920,11 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         );
         if app.settings.floating_panel_enabled {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Display mode").size(13.0).color(palette.secondary));
+                ui.label(
+                    RichText::new("Display mode")
+                        .size(13.0)
+                        .color(palette.secondary),
+                );
                 for mode in [
                     FloatingPanelMode::Always,
                     FloatingPanelMode::WhenHidden,
@@ -1032,14 +1063,19 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("From").size(12.5).color(palette.secondary));
                 if ui
-                    .add(TextEdit::singleline(&mut app.settings.quiet_hours_start).desired_width(72.0))
+                    .add(
+                        TextEdit::singleline(&mut app.settings.quiet_hours_start)
+                            .desired_width(72.0),
+                    )
                     .changed()
                 {
                     app.dirty = true;
                 }
                 ui.label(RichText::new("to").size(12.5).color(palette.secondary));
                 if ui
-                    .add(TextEdit::singleline(&mut app.settings.quiet_hours_end).desired_width(72.0))
+                    .add(
+                        TextEdit::singleline(&mut app.settings.quiet_hours_end).desired_width(72.0),
+                    )
                     .changed()
                 {
                     app.dirty = true;
@@ -1079,7 +1115,9 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 &mut app.dirty,
             );
             if app.settings.start_on_login != prev {
-                if let Err(err) = crate::desktop_services::set_start_on_login(app.settings.start_on_login) {
+                if let Err(err) =
+                    crate::desktop_services::set_start_on_login(app.settings.start_on_login)
+                {
                     app.settings.start_on_login = prev;
                     app.push_toast("Startup Setting Failed", err, "System");
                 }
@@ -1099,7 +1137,11 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             &mut app.dirty,
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Lock passcode").size(12.5).color(palette.secondary));
+            ui.label(
+                RichText::new("Lock passcode")
+                    .size(12.5)
+                    .color(palette.secondary),
+            );
             if ui
                 .add(
                     TextEdit::singleline(&mut app.settings.app_lock_pin)
@@ -1110,10 +1152,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             {
                 app.dirty = true;
             }
-            if ui
-                .button("Lock Window Now (Ctrl+L)")
-                .clicked()
-            {
+            if ui.button("Lock Window Now (Ctrl+L)").clicked() {
                 app.lock_now();
             }
         });
@@ -1212,49 +1251,162 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 app.start_restore_backup();
             }
         });
-    });
-
-    settings_card(ui, palette, "Downloads & Embedded Web Apps Proxy", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Download folder").size(13.0).color(palette.text));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut app.backup_password_input)
+                    .password(true)
+                    .desired_width(170.0)
+                    .hint_text("Backup password…"),
+            );
             if ui
                 .add(
-                    TextEdit::singleline(&mut app.settings.download_folder)
-                        .desired_width(300.0),
+                    egui::Button::new(
+                        RichText::new("Export Encrypted (.obsbackup)")
+                            .size(12.0)
+                            .strong()
+                            .color(palette.text),
+                    )
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(CornerRadius::same(8)),
                 )
-                .changed()
+                .clicked()
             {
-                app.dirty = true;
+                app.export_encrypted_backup();
+            }
+        });
+    });
+
+    settings_card(ui, palette, "Translation & Voice Transcription", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Translate messages to:")
+                    .size(12.5)
+                    .color(palette.text),
+            );
+            for (code, label) in [
+                ("en", "EN"),
+                ("tr", "TR"),
+                ("es", "ES"),
+                ("de", "DE"),
+                ("fr", "FR"),
+                ("ar", "AR"),
+                ("ja", "JA"),
+                ("zh", "ZH"),
+            ] {
+                let active = app.settings.translate_target_lang == code;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).size(11.0).color(if active {
+                            palette.on_accent
+                        } else {
+                            palette.text
+                        }))
+                        .fill(if active {
+                            palette.accent
+                        } else {
+                            palette.surface
+                        })
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    app.settings.translate_target_lang = code.to_owned();
+                    app.dirty = true;
+                }
             }
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Web apps proxy").size(13.0).color(palette.text));
+            ui.label(
+                RichText::new("Whisper API URL")
+                    .size(12.5)
+                    .color(palette.text),
+            );
             if ui
                 .add(
-                    TextEdit::singleline(&mut app.settings.webview_proxy_url)
-                        .desired_width(250.0)
-                        .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
+                    TextEdit::singleline(&mut app.settings.whisper_api_url)
+                        .desired_width(ui.available_width().clamp(140.0, 290.0))
+                        .hint_text("Optional — leave empty to use local whisper-cli"),
                 )
                 .changed()
             {
                 app.dirty = true;
             }
-            if ui.button("Apply & Reload").clicked() {
-                app.teams.close_all();
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Whisper API Key")
+                    .size(12.5)
+                    .color(palette.text),
+            );
+            if ui
+                .add(
+                    TextEdit::singleline(&mut app.settings.whisper_api_key)
+                        .password(true)
+                        .desired_width(ui.available_width().clamp(140.0, 290.0))
+                        .hint_text("Optional bearer token"),
+                )
+                .changed()
+            {
                 app.dirty = true;
-                app.push_toast(
-                    "Proxy Updated",
-                    "Embedded web apps will reconnect with the updated proxy setting.",
-                    "Network",
-                );
             }
         });
-        ui.label(
-            RichText::new("Leave blank for direct connection. Useful if your ISP resets TLS connections to sites like Discord.")
-                .size(11.0)
-                .color(palette.dim),
-        );
+    });
+
+    settings_card(ui, palette, "Downloads", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Download folder")
+                    .size(13.0)
+                    .color(palette.text),
+            );
+            if ui
+                .add(
+                    TextEdit::singleline(&mut app.settings.download_folder)
+                        .desired_width(ui.available_width().clamp(140.0, 300.0)),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
+        });
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Web apps proxy")
+                        .size(13.0)
+                        .color(palette.text),
+                );
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut app.settings.webview_proxy_url)
+                            .desired_width(250.0)
+                            .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
+                    )
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+                if ui.button("Apply & Reload").clicked() {
+                    app.teams.close_all();
+                    app.dirty = true;
+                    app.push_toast(
+                        "Proxy Updated",
+                        "Embedded web apps will reconnect with the updated proxy setting.",
+                        "Network",
+                    );
+                }
+            });
+            ui.label(
+                RichText::new("Leave blank for direct connection. Useful if your ISP resets TLS connections to sites like Discord.")
+                    .size(11.0)
+                    .color(palette.dim),
+            );
+        }
     });
 }
 
@@ -1359,11 +1511,7 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                         if !notes.is_empty() {
                             let preview: String = notes.chars().take(360).collect();
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(preview)
-                                    .size(11.5)
-                                    .color(palette.secondary),
-                            );
+                            ui.label(RichText::new(preview).size(11.5).color(palette.secondary));
                         }
                     });
             }

@@ -224,7 +224,8 @@ fn run_linux_dbus_notify_loop(
     let targets: Arc<Mutex<HashMap<u32, (u64, u64)>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // Listen for KDE / freedesktop.org inline replies (`NotificationReplied(u32, String)`)
-    let mut reply_rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationReplied");
+    let mut reply_rule =
+        MatchRule::new_signal("org.freedesktop.Notifications", "NotificationReplied");
     reply_rule.path = Some("/org/freedesktop/Notifications".into());
     {
         let targets_c = Arc::clone(&targets);
@@ -278,7 +279,8 @@ fn run_linux_dbus_notify_loop(
     }
 
     // Clean up closed notification IDs
-    let mut closed_rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationClosed");
+    let mut closed_rule =
+        MatchRule::new_signal("org.freedesktop.Notifications", "NotificationClosed");
     closed_rule.path = Some("/org/freedesktop/Notifications".into());
     {
         let targets_c = Arc::clone(&targets);
@@ -553,8 +555,7 @@ impl AudioPlayer {
         let speed = speed.clamp(0.5, 2.5);
         #[cfg(target_os = "android")]
         {
-            let _ = (path, start_secs, speed);
-            return false;
+            crate::android_bridge::android_audio_play(&path.to_string_lossy(), start_secs, speed)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -577,8 +578,7 @@ impl AudioPlayer {
                 }
                 ffplay_args.push(path_str.clone());
 
-                let mut mpv_args: Vec<String> =
-                    vec!["--no-video".into(), "--really-quiet".into()];
+                let mut mpv_args: Vec<String> = vec!["--no-video".into(), "--really-quiet".into()];
                 if start_secs > 0.05 {
                     mpv_args.push(format!("--start={start_secs:.2}"));
                 }
@@ -654,6 +654,8 @@ impl AudioPlayer {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_audio_stop();
         #[cfg(not(target_os = "android"))]
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
@@ -685,7 +687,6 @@ impl Drop for AudioPlayer {
 pub struct VoiceRecorder {
     #[cfg(not(target_os = "android"))]
     child: Option<std::process::Child>,
-    #[cfg(not(target_os = "android"))]
     output_path: Option<PathBuf>,
     started_at: Option<std::time::Instant>,
 }
@@ -721,7 +722,23 @@ impl VoiceRecorder {
         self.cancel();
         #[cfg(target_os = "android")]
         {
-            Err("Microphone recording is available on desktop builds.".to_owned())
+            let dir = crate::model::app_data_dir().join("voice_recordings");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not prepare recordings folder: {e}"))?;
+            let ts = chrono::Utc::now().timestamp_millis();
+            let out_path = dir.join(format!("voice_{ts}.m4a"));
+            let out_str = out_path.to_string_lossy().to_string();
+            match crate::android_bridge::android_record_start(&out_str) {
+                Ok(()) => {
+                    self.output_path = Some(out_path);
+                    self.started_at = Some(std::time::Instant::now());
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    Err(e)
+                }
+            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -852,8 +869,17 @@ impl VoiceRecorder {
         self.started_at = None;
         #[cfg(target_os = "android")]
         {
-            let _ = (dur, bars);
-            None
+            let ok_stop = crate::android_bridge::android_record_stop();
+            let path = self.output_path.take()?;
+            let ok_len = std::fs::metadata(&path)
+                .map(|m| m.len() > 128)
+                .unwrap_or(false);
+            if ok_stop && ok_len {
+                Some((path, dur, bars))
+            } else {
+                let _ = std::fs::remove_file(&path);
+                None
+            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -889,6 +915,13 @@ impl VoiceRecorder {
 
     pub fn cancel(&mut self) {
         self.started_at = None;
+        #[cfg(target_os = "android")]
+        {
+            crate::android_bridge::android_record_cancel();
+            if let Some(path) = self.output_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
             if let Some(mut ch) = self.child.take() {
@@ -939,11 +972,17 @@ fn run_native_file_picker() -> Option<PathBuf> {
         let order: &[(&str, &[&str])] = if is_kde {
             &[
                 ("kdialog", &["--getopenfilename", ".", "All files (*)"]),
-                ("zenity", &["--file-selection", "--title=Attach photo or file"]),
+                (
+                    "zenity",
+                    &["--file-selection", "--title=Attach photo or file"],
+                ),
             ]
         } else {
             &[
-                ("zenity", &["--file-selection", "--title=Attach photo or file"]),
+                (
+                    "zenity",
+                    &["--file-selection", "--title=Attach photo or file"],
+                ),
                 ("kdialog", &["--getopenfilename", ".", "All files (*)"]),
             ]
         };
@@ -963,7 +1002,10 @@ fn run_native_file_picker() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let out = std::process::Command::new("osascript")
-            .args(["-e", "POSIX path of (choose file with prompt \"Attach photo or file\")"])
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Attach photo or file\")",
+            ])
             .output()
             .ok()?;
         if out.status.success() {
@@ -1082,7 +1124,9 @@ pub fn classify_file(path: &Path) -> (String, bool) {
 }
 
 /// Checks GitHub Releases (`bariscetinbc/obsidian-chat`) for a newer version in a background thread.
-pub fn check_github_updates_async(current_version: &'static str) -> mpsc::Receiver<UpdateCheckState> {
+pub fn check_github_updates_async(
+    current_version: &'static str,
+) -> mpsc::Receiver<UpdateCheckState> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("obsidian-update-check".to_owned())
@@ -1375,7 +1419,10 @@ mod tray_imp {
                 }
             }
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if matches!(ev, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
+                if matches!(
+                    ev,
+                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                ) {
                     out.push(TrayAction::ShowWindow);
                 }
             }
@@ -1494,11 +1541,7 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
             let seg = v6.segments();
             let is_ula = (seg[0] & 0xfe00) == 0xfc00;
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
         }
     }
 }
@@ -1641,8 +1684,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
              <key>RunAtLoad</key><true/>\n\
              </dict></plist>\n"
         );
-        std::fs::write(&file, plist)
-            .map_err(|e| format!("Could not write LaunchAgent: {e}"))?;
+        std::fs::write(&file, plist).map_err(|e| format!("Could not write LaunchAgent: {e}"))?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -1665,7 +1707,17 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
             .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
         let quoted = format!("\"{}\"", exe.to_string_lossy());
         let status = std::process::Command::new("reg")
-            .args(["add", key, "/v", "ObsidianChat", "/t", "REG_SZ", "/d", &quoted, "/f"])
+            .args([
+                "add",
+                key,
+                "/v",
+                "ObsidianChat",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &quoted,
+                "/f",
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1711,7 +1763,11 @@ pub fn fetch_link_preview_sync(url: &str) -> Option<LinkPreview> {
     }
     use std::io::Read;
     let mut buf = Vec::with_capacity(16384);
-    let _ = resp.body_mut().as_reader().take(96 * 1024).read_to_end(&mut buf);
+    let _ = resp
+        .body_mut()
+        .as_reader()
+        .take(96 * 1024)
+        .read_to_end(&mut buf);
     let html = String::from_utf8_lossy(&buf);
     let title = extract_meta_content(&html, "og:title")
         .or_else(|| extract_meta_content(&html, "twitter:title"))
@@ -1840,7 +1896,10 @@ pub fn fetch_tenor_media_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, Str
     let agent: ureq::Agent = config.into();
     let mut resp = agent
         .get(url)
-        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) ObsidianChat/1.5")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) ObsidianChat/1.5",
+        )
         .call()
         .map_err(|e| format!("GIF download failed: {e}"))?;
     use std::io::Read;
@@ -1903,6 +1962,303 @@ pub fn search_gifs_async(query: String) -> mpsc::Receiver<Result<Vec<GifSearchIt
     rx
 }
 
+pub const ENCRYPTED_BACKUP_MAGIC: &[u8; 16] = b"OBSIDIAN_ENC_V1\0";
+
+pub fn is_encrypted_backup(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && &bytes[..16] == ENCRYPTED_BACKUP_MAGIC
+}
+
+pub fn encrypt_backup_bytes(plaintext: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use ring::rand::{SecureRandom, SystemRandom};
+    if password.is_empty() {
+        return Err("Enter a non-empty backup password.".to_owned());
+    }
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill(&mut salt)
+        .map_err(|_| "Could not generate random salt.".to_owned())?;
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| "Could not generate random nonce.".to_owned())?;
+
+    let mut key = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(100_000).expect("non-zero"),
+        &salt,
+        password.as_bytes(),
+        &mut key,
+    );
+    let unbound = UnboundKey::new(&AES_256_GCM, &key)
+        .map_err(|_| "Could not initialize AES-256-GCM key.".to_owned())?;
+    let aead_key = LessSafeKey::new(unbound);
+
+    let mut in_out = plaintext.to_vec();
+    aead_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(ENCRYPTED_BACKUP_MAGIC.as_slice()),
+            &mut in_out,
+        )
+        .map_err(|_| "Could not encrypt backup.".to_owned())?;
+
+    let mut out = Vec::with_capacity(16 + 16 + 12 + in_out.len());
+    out.extend_from_slice(ENCRYPTED_BACKUP_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&in_out);
+    Ok(out)
+}
+
+pub fn decrypt_backup_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    if !is_encrypted_backup(blob) || blob.len() < 16 + 16 + 12 + 16 {
+        return Err("Invalid encrypted backup header.".to_owned());
+    }
+    if password.is_empty() {
+        return Err("Enter your backup password.".to_owned());
+    }
+    let salt = &blob[16..32];
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&blob[32..44]);
+    let mut buf = blob[44..].to_vec();
+
+    let mut key = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(100_000).expect("non-zero"),
+        salt,
+        password.as_bytes(),
+        &mut key,
+    );
+    let unbound = UnboundKey::new(&AES_256_GCM, &key)
+        .map_err(|_| "Wrong password or corrupted backup file.".to_owned())?;
+    let aead_key = LessSafeKey::new(unbound);
+    let plain_len = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(ENCRYPTED_BACKUP_MAGIC.as_slice()),
+            &mut buf,
+        )
+        .map_err(|_| "Wrong password or corrupted backup file.".to_owned())?
+        .len();
+    buf.truncate(plain_len);
+    Ok(buf)
+}
+
+pub fn parse_maps_coords(input: &str) -> Option<(f64, f64)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extract_pair = |s: &str| -> Option<(f64, f64)> {
+        let mut parts = s.split(',');
+        let a: f64 = parts.next()?.trim().parse().ok()?;
+        let rest = parts.next()?.trim();
+        let b_str: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.')
+            .collect();
+        let b: f64 = b_str.parse().ok()?;
+        if (-90.0..=90.0).contains(&a) && (-180.0..=180.0).contains(&b) {
+            Some((a, b))
+        } else {
+            None
+        }
+    };
+    if let Some(idx) = trimmed.find('@') {
+        if let Some(p) = extract_pair(&trimmed[idx + 1..]) {
+            return Some(p);
+        }
+    }
+    for prefix in ["q=", "ll="] {
+        if let Some(idx) = trimmed.find(prefix) {
+            if let Some(p) = extract_pair(&trimmed[idx + prefix.len()..]) {
+                return Some(p);
+            }
+        }
+    }
+    extract_pair(trimmed)
+}
+
+fn percent_encode_utf8(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
+}
+
+pub fn translate_text_async(
+    text: String,
+    target_lang: String,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("obsidian-translate".to_owned())
+        .spawn(move || {
+            let trimmed: String = text.trim().chars().take(480).collect();
+            if trimmed.is_empty() {
+                let _ = tx.send(Err("Nothing to translate.".to_owned()));
+                return;
+            }
+            let lang: String = target_lang
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .take(10)
+                .collect();
+            let lang = if lang.is_empty() {
+                "en".to_owned()
+            } else {
+                lang
+            };
+            let url = format!(
+                "https://api.mymemory.translated.net/get?q={}&langpair=Autodetect|{}",
+                percent_encode_utf8(&trimmed),
+                lang
+            );
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(8)))
+                .build();
+            let agent: ureq::Agent = config.into();
+            let res = agent
+                .get(&url)
+                .header("User-Agent", "ObsidianChat/2.0")
+                .call()
+                .map_err(|e| format!("Translation request failed: {e}"))
+                .and_then(|mut resp| {
+                    let body_str = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("Could not read translation response: {e}"))?;
+                    let val: serde_json::Value = serde_json::from_str(&body_str)
+                        .map_err(|e| format!("Invalid translation JSON: {e}"))?;
+                    let translated = val
+                        .get("responseData")
+                        .and_then(|rd| rd.get("translatedText"))
+                        .and_then(|v| v.as_str())
+                        .map(decode_html_entities)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "No translation returned.".to_owned())?;
+                    Ok(translated)
+                });
+            let _ = tx.send(res);
+        });
+    rx
+}
+
+pub fn transcribe_voice_async(
+    audio_path: PathBuf,
+    api_url: String,
+    api_key: String,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("obsidian-transcribe".to_owned())
+        .spawn(move || {
+            #[cfg(not(target_os = "android"))]
+            {
+                let out_dir = crate::model::app_data_dir().join("transcripts");
+                let _ = std::fs::create_dir_all(&out_dir);
+                let out_stem = out_dir.join(format!("tr_{}", chrono::Utc::now().timestamp_millis()));
+                let txt_candidate = out_stem.with_extension("txt");
+                let in_str = audio_path.to_string_lossy().to_string();
+                let out_str = out_stem.to_string_lossy().to_string();
+                if let Ok(status) = std::process::Command::new("whisper-cli")
+                    .args(["-f", &in_str, "-otxt", "-of", &out_str, "--no-timestamps"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    if status.success() {
+                        if let Ok(txt) = std::fs::read_to_string(&txt_candidate) {
+                            let _ = std::fs::remove_file(&txt_candidate);
+                            let clean = txt.trim().to_owned();
+                            if !clean.is_empty() {
+                                let _ = tx.send(Ok(clean));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            let endpoint = api_url.trim().to_owned();
+            if endpoint.is_empty() {
+                let _ = tx.send(Err(
+                    "Install local whisper-cli or set a Whisper API URL in Settings → System & Backup."
+                        .to_owned(),
+                ));
+                return;
+            }
+            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+                let _ = tx.send(Err("Invalid Whisper API URL.".to_owned()));
+                return;
+            }
+            let Ok(bytes) = std::fs::read(&audio_path) else {
+                let _ = tx.send(Err("Audio file is not downloaded yet.".to_owned()));
+                return;
+            };
+            let boundary = format!("----ObsidianBoundary{}", chrono::Utc::now().timestamp_millis());
+            let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 512);
+            let fname = audio_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("voice.ogg");
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: audio/ogg\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(25)))
+                .build();
+            let agent: ureq::Agent = config.into();
+            let mut req = agent
+                .post(&endpoint)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                );
+            if !api_key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+            }
+            let res = req
+                .send(&body[..])
+                .map_err(|e| format!("Transcription failed: {e}"))
+                .and_then(|mut resp| {
+                    let s = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("Invalid response: {e}"))?;
+                    let v: serde_json::Value = serde_json::from_str(&s)
+                        .map_err(|e| format!("Invalid transcription JSON: {e}"))?;
+                    v.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .ok_or_else(|| "Empty transcription returned.".to_owned())
+                });
+            let _ = tx.send(res);
+        });
+    rx
+}
+
 #[cfg(test)]
 mod link_preview_tests {
     use super::*;
@@ -1923,7 +2279,10 @@ mod link_preview_tests {
             Some("Fast native messaging.")
         );
         assert_eq!(extract_html_title(html).as_deref(), Some("Fallback"));
-        assert_eq!(extract_domain("https://www.github.com/org/repo"), "github.com");
+        assert_eq!(
+            extract_domain("https://www.github.com/org/repo"),
+            "github.com"
+        );
     }
 
     #[test]
@@ -1951,5 +2310,32 @@ mod link_preview_tests {
         assert!(items[0].is_mp4);
         assert!(items[0].preview_url.ends_with(".webp"));
         assert!(items[0].send_url.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrip_and_wrong_password() {
+        let plain = br#"{"hello":"obsidian-2.0","count":42}"#;
+        let blob = encrypt_backup_bytes(plain, "s3cr3t-pass").expect("encrypt");
+        assert!(is_encrypted_backup(&blob));
+        let recovered = decrypt_backup_bytes(&blob, "s3cr3t-pass").expect("decrypt");
+        assert_eq!(recovered, plain);
+        assert!(decrypt_backup_bytes(&blob, "wrong-pass").is_err());
+    }
+
+    #[test]
+    fn parse_maps_coords_variants() {
+        assert_eq!(
+            parse_maps_coords("41.0082, 28.9784"),
+            Some((41.0082, 28.9784))
+        );
+        assert_eq!(
+            parse_maps_coords("https://www.google.com/maps/@40.7128,-74.0060,15z"),
+            Some((40.7128, -74.006))
+        );
+        assert_eq!(
+            parse_maps_coords("https://maps.google.com/?q=51.5074,-0.1278"),
+            Some((51.5074, -0.1278))
+        );
+        assert_eq!(parse_maps_coords("999.0, 20.0"), None);
     }
 }

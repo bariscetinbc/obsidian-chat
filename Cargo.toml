@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-chat"
-version = "1.5.1"
+version = "2.0.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/bariscetinbc/obsidian-chat"
@@ -24,6 +24,7 @@ serde_json = "1"
 chrono = "0.4"
 libsqlite3-sys = { version = "0.40.0", default-features = false }
 qrcode = { version = "0.15", default-features = false }
+ring = "0.17"
 ureq = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net"] }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "b422a8ed05132c65f410deb17f0f71b4fe4b4aae", default-features = false, features = [
@@ -82,9 +83,19 @@ name = "android.permission.INTERNET"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
 
+[[package.metadata.android.uses_permission]]
+name = "android.permission.WAKE_LOCK"
+
+[[package.metadata.android.queries.package]]
+name = "com.whatsapp"
+
+[[package.metadata.android.queries.package]]
+name = "com.whatsapp.w4b"
+
 [package.metadata.android.application]
 label = "Obsidian Chat"
 icon = "@mipmap/ic_launcher"
+theme = "@style/Theme.ObsidianChat"
 
 [package.metadata.android.signing.release]
 path = "release.keystore"

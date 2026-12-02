@@ -90,8 +90,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         unread,
                         logged_in,
                     } = acc_snap;
-                    let webapp_running =
-                        provider.is_web_app() && app.teams_status(id).is_running();
+                    let webapp_running = provider.is_web_app() && app.teams_status(id).is_running();
                     let selected = app.active_account_id == id
                         && matches!(app.view, MainView::Chats | MainView::Calls);
                     let (btn_rect, resp) =
@@ -130,8 +129,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             resp.hovered() && app.dragging_account_id.is_none(),
                             0.13,
                         );
-                        let sel_t =
-                            ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
+                        let sel_t = ctx.animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
                         let press_t = ctx.animate_bool_with_time(
                             resp.id.with("press"),
                             resp.is_pointer_button_down_on() && !is_being_dragged,
@@ -216,8 +214,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.top() + 7.0);
                                 ui.painter().circle_filled(dot_c, 3.2, palette.accent);
                             } else if muted && enabled {
-                                let dot_c =
-                                    pos2(draw_rect.right() - 7.0, draw_rect.bottom() - 7.0);
+                                let dot_c = pos2(draw_rect.right() - 7.0, draw_rect.bottom() - 7.0);
                                 ui.painter().circle_filled(dot_c, 3.0, palette.dim);
                             }
                         }
@@ -338,8 +335,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else if insert_at >= slot_rects.len() {
                             slot_rects[slot_rects.len() - 1].bottom() + 2.5
                         } else {
-                            (slot_rects[insert_at - 1].bottom() + slot_rects[insert_at].top())
-                                * 0.5
+                            (slot_rects[insert_at - 1].bottom() + slot_rects[insert_at].top()) * 0.5
                         };
                         let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
                             egui::Order::Foreground,
@@ -378,14 +374,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             Stroke::new(1.6, palette.accent),
                             StrokeKind::Inside,
                         );
-                        paint_provider_badge(
-                            &fg_painter,
-                            ghost_rect.center(),
-                            13.5,
-                            prov,
-                            col,
-                            en,
-                        );
+                        paint_provider_badge(&fg_painter, ghost_rect.center(), 13.5, prov, col, en);
 
                         if !ui.ctx().input(|i| i.pointer.primary_down()) {
                             let target_idx = if insert_at > from_idx {
@@ -414,8 +403,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         target_y,
                         0.18,
                     );
-                    let ring_rect =
-                        egui::Rect::from_center_size(pos2(rect.center().x, anim_y), vec2(42.0, 42.0));
+                    let ring_rect = egui::Rect::from_center_size(
+                        pos2(rect.center().x, anim_y),
+                        vec2(42.0, 42.0),
+                    );
                     ui.painter().rect_stroke(
                         ring_rect,
                         CornerRadius::same(11),
@@ -460,6 +451,45 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let calls_lit = app.view == MainView::Calls;
                 if icon_button(ui, palette, Icon::PhoneCall, 36.0, calls_lit, "Calls").clicked() {
                     app.set_view(MainView::Calls);
+                }
+                ui.add_space(4.0);
+
+                // WhatsApp Status updates viewer & poster
+                {
+                    let status_count = app
+                        .active_account()
+                        .map(|a| a.status_updates.len())
+                        .unwrap_or(0);
+                    let (st_rect, st_resp) =
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    if ui.is_rect_visible(st_rect) {
+                        let bg = if app.status_modal_open {
+                            palette.surface_active
+                        } else if st_resp.hovered() {
+                            palette.surface_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg.a() > 0 {
+                            ui.painter().rect_filled(st_rect, CornerRadius::same(9), bg);
+                        }
+                        let fg = if app.status_modal_open || status_count > 0 {
+                            palette.accent
+                        } else if st_resp.hovered() {
+                            palette.text
+                        } else {
+                            palette.secondary
+                        };
+                        ui.painter()
+                            .circle_stroke(st_rect.center(), 8.5, Stroke::new(1.8, fg));
+                        ui.painter().circle_filled(st_rect.center(), 2.8, fg);
+                    }
+                    if st_resp
+                        .on_hover_text("Status updates (view last 48h & post text status)")
+                        .clicked()
+                    {
+                        app.status_modal_open = !app.status_modal_open;
+                    }
                 }
                 ui.add_space(4.0);
 
@@ -591,16 +621,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 let (dl_rect, dl_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                 if ui.is_rect_visible(dl_rect) {
                     let ctx = ui.ctx();
-                    let h_t = ctx.animate_bool_with_time(
-                        dl_resp.id.with("h"),
-                        dl_resp.hovered(),
-                        0.13,
-                    );
-                    let a_t = ctx.animate_bool_with_time(
-                        dl_resp.id.with("a"),
-                        app.downloads_open,
-                        0.16,
-                    );
+                    let h_t =
+                        ctx.animate_bool_with_time(dl_resp.id.with("h"), dl_resp.hovered(), 0.13);
+                    let a_t =
+                        ctx.animate_bool_with_time(dl_resp.id.with("a"), app.downloads_open, 0.16);
                     let bg = lerp_color(
                         lerp_color(Color32::TRANSPARENT, palette.surface_hover, h_t),
                         palette.surface_active,

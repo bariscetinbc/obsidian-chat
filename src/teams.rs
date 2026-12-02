@@ -687,6 +687,10 @@ impl TeamsManager {
         if self.embedded.contains_key(&account_id) {
             return TeamsStatus::Running;
         }
+        #[cfg(target_os = "android")]
+        if crate::android_bridge::android_webview_is_running(account_id) {
+            return TeamsStatus::Running;
+        }
         if let Some(err) = self.last_error.get(&account_id) {
             return TeamsStatus::Error(err.clone());
         }
@@ -704,7 +708,9 @@ impl TeamsManager {
             }
         }
         let saved = has_saved_teams_session(account_id);
-        self.saved_cache.borrow_mut().insert(account_id, (saved, now));
+        self.saved_cache
+            .borrow_mut()
+            .insert(account_id, (saved, now));
         if saved {
             TeamsStatus::SignedInSaved
         } else {
@@ -754,7 +760,25 @@ impl TeamsManager {
     ) {
         #[cfg(target_os = "android")]
         {
-            let _ = (frame, ctx, target, proxy_url);
+            let _ = (frame, proxy_url);
+            let Some((account_id, raw_url, egui_rect)) = target else {
+                self.hide_all();
+                return;
+            };
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let x = (egui_rect.min.x * ppp).round().max(0.0) as i32;
+            let y = (egui_rect.min.y * ppp).round().max(0.0) as i32;
+            let w = (egui_rect.width() * ppp).round().max(1.0) as i32;
+            let h = (egui_rect.height() * ppp).round().max(1.0) as i32;
+            crate::android_bridge::android_webview_sync(Some((
+                account_id,
+                normalize_teams_url(&raw_url),
+                x,
+                y,
+                w,
+                h,
+            )));
+            self.active_visible_id = Some(account_id);
             return;
         }
 
@@ -959,7 +983,10 @@ impl TeamsManager {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = url;
+            crate::android_bridge::android_webview_nav(
+                account_id,
+                crate::android_bridge::AndroidWebNav::LoadUrl(url),
+            );
         }
     }
 
@@ -969,7 +996,10 @@ impl TeamsManager {
             slot.go_back();
         }
         #[cfg(target_os = "android")]
-        let _ = account_id;
+        crate::android_bridge::android_webview_nav(
+            account_id,
+            crate::android_bridge::AndroidWebNav::Back,
+        );
     }
 
     pub fn go_forward(&mut self, account_id: u64) {
@@ -978,7 +1008,10 @@ impl TeamsManager {
             slot.go_forward();
         }
         #[cfg(target_os = "android")]
-        let _ = account_id;
+        crate::android_bridge::android_webview_nav(
+            account_id,
+            crate::android_bridge::AndroidWebNav::Forward,
+        );
     }
 
     pub fn reload_embedded(&mut self, account_id: u64) {
@@ -987,6 +1020,11 @@ impl TeamsManager {
         if let Some(slot) = self.embedded.get_mut(&account_id) {
             slot.reload();
         }
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_webview_nav(
+            account_id,
+            crate::android_bridge::AndroidWebNav::Reload,
+        );
     }
 
     pub fn hide_all(&mut self) {
@@ -996,6 +1034,8 @@ impl TeamsManager {
                 slot.set_visible(false);
             }
         }
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_webview_sync(None);
         self.active_visible_id = None;
     }
 
@@ -1003,6 +1043,8 @@ impl TeamsManager {
         self.hide_all();
         #[cfg(not(target_os = "android"))]
         self.embedded.clear();
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_webview_close_all();
     }
 
     pub fn stop(&mut self, account_id: u64) {
@@ -1012,6 +1054,11 @@ impl TeamsManager {
         if let Some(mut slot) = self.embedded.remove(&account_id) {
             slot.set_visible(false);
         }
+        #[cfg(target_os = "android")]
+        crate::android_bridge::android_webview_nav(
+            account_id,
+            crate::android_bridge::AndroidWebNav::Close,
+        );
         if self.active_visible_id == Some(account_id) {
             self.active_visible_id = None;
         }
@@ -1039,7 +1086,10 @@ impl TeamsManager {
             url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:");
         let has_unsafe_chars = url.chars().any(|c| {
             c.is_control()
-                || matches!(c, '\r' | '\n' | '\0' | '\t' | '"' | '\'' | '`' | '$' | '|' | '<' | '>' | ';')
+                || matches!(
+                    c,
+                    '\r' | '\n' | '\0' | '\t' | '"' | '\'' | '`' | '$' | '|' | '<' | '>' | ';'
+                )
         });
         if !safe_scheme || has_unsafe_chars {
             return Err("Blocked unsafe URL".to_owned());
@@ -1084,7 +1134,8 @@ impl TeamsManager {
                         .spawn()
                 }
             };
-            res.map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
+            res.map(|_| ())
+                .map_err(|e| format!("Could not open {url}: {e}"))
         }
     }
 }

@@ -33,14 +33,12 @@ fn main() {
         return;
     }
 
-    let compiler = ["g++", "clang++"]
-        .into_iter()
-        .find(|cc| {
-            Command::new(cc)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        });
+    let compiler = ["g++", "clang++"].into_iter().find(|cc| {
+        Command::new(cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
     let Some(cc) = compiler else {
         return;
     };
