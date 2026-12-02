@@ -3,7 +3,7 @@ name = "obsidian-chat"
 version = "2.0.3"
 edition = "2024"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/bariscetinbc/obsidian-chat"
+repository = "https://github.com/bariscetinbc/onyxhub"
 description = "Darker native multi-account messaging client for Linux, Windows, macOS, and Android with native WhatsApp and isolated web-app messengers."
 
 [lib]

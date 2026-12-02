@@ -1951,7 +1951,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
             ),
             (
                 "Check for Updates on GitHub",
-                "Check bariscetinbc/obsidian-chat for new releases",
+                "Check bariscetinbc/onyxhub for new releases",
                 "Update",
                 SwitcherAction::CheckUpdates,
             ),

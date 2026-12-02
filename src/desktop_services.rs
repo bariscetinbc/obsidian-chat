@@ -1127,7 +1127,7 @@ pub fn classify_file(path: &Path) -> (String, bool) {
     }
 }
 
-/// Checks GitHub Releases (`bariscetinbc/obsidian-chat`) for a newer version in a background thread.
+/// Checks GitHub Releases (`bariscetinbc/onyxhub`) for a newer version in a background thread.
 pub fn check_github_updates_async(
     current_version: &'static str,
 ) -> mpsc::Receiver<UpdateCheckState> {
@@ -1142,7 +1142,7 @@ pub fn check_github_updates_async(
 }
 
 fn fetch_latest_github_release(current_version: &str) -> UpdateCheckState {
-    let url = "https://api.github.com/repos/bariscetinbc/obsidian-chat/releases/latest";
+    let url = "https://api.github.com/repos/bariscetinbc/onyxhub/releases/latest";
     let resp = ureq::get(url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", &format!("ObsidianChat/{current_version}"))
@@ -1171,7 +1171,7 @@ fn fetch_latest_github_release(current_version: &str) -> UpdateCheckState {
     let release_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/bariscetinbc/obsidian-chat/releases")
+        .unwrap_or("https://github.com/bariscetinbc/onyxhub/releases")
         .to_owned();
     let notes = json
         .get("body")

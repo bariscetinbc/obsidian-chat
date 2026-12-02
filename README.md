@@ -14,7 +14,7 @@ See [CHANGELOG.md](CHANGELOG.md) for version notes across releases.
 
 ## Downloads
 
-Pre-built binaries are published on the [GitHub Releases](https://github.com/bariscetinbc/obsidian-chat/releases) page:
+Pre-built binaries are published on the [GitHub Releases](https://github.com/bariscetinbc/onyxhub/releases) page:
 
 - **Linux (x86_64 tar.gz)**
 - **Linux AppImage (x86_64)**
