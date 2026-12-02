@@ -17,6 +17,10 @@ use crate::model::{MainView, MobileTab};
 use crate::theme::ThemeMode;
 
 impl eframe::App for ObsidianApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::android_bridge::drain_ime_events(raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.screenshot_path.is_some() {
             if self.screenshot_saved.load(Ordering::SeqCst) {
@@ -120,7 +124,13 @@ impl eframe::App for ObsidianApp {
 
         // Keep Android soft keyboard synchronized with text-input focus and reserve safe insets
         // for the Android status bar / notch and bottom gesture navigation bar.
-        crate::android_bridge::sync_soft_keyboard(ctx.egui_wants_keyboard_input());
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let focused_id = if wants_kb {
+            ctx.memory(|m| m.focused()).map(|id| id.value())
+        } else {
+            None
+        };
+        crate::android_bridge::sync_soft_keyboard_focus(wants_kb, focused_id);
         let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         if safe_top > 0.0 {
             let top_bg = match (self.mobile_tab, self.mobile_show_conversation) {

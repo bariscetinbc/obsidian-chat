@@ -28,6 +28,8 @@ fn load_system_color_emoji_font() -> Option<Vec<u8>> {
         "/run/host/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
         // Android
         "/system/fonts/NotoColorEmoji.ttf",
+        "/system/fonts/NotoColorEmojiLegacy.ttf",
+        "/system/fonts/SamsungColorEmoji.ttf",
         // macOS
         "/System/Library/Fonts/Apple Color Emoji.ttc",
         // Windows (if user has Noto installed)
@@ -132,6 +134,9 @@ fn resolve_emoji_glyph(face: &Face<'_>, cluster: &str) -> Option<GlyphId> {
 }
 
 fn decode_emoji_image(cluster: &str) -> Option<ColorImage> {
+    if let Some(img) = crate::android_bridge::render_emoji_rgba(cluster, 96) {
+        return Some(img);
+    }
     let bytes = font_bytes()?;
     let face = Face::parse(bytes, 0).ok()?;
     let gid = resolve_emoji_glyph(&face, cluster)?;
@@ -155,6 +160,9 @@ pub fn emoji_texture(ctx: &Context, cluster: &str) -> Option<TextureHandle> {
     let tex = decode_emoji_image(cluster)
         .map(|img| ctx.load_texture(format!("emoji:{cluster}"), img, TextureOptions::LINEAR));
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
         guard.insert(cluster.to_owned(), tex.clone());
     }
     tex
@@ -183,6 +191,7 @@ pub fn is_emoji_base(c: char) -> bool {
         0x1F000..=0x1FAFF
             | 0x2600..=0x27BF
             | 0x2300..=0x23FF
+            | 0x24C2
             | 0x2B05..=0x2B07
             | 0x2B1B..=0x2B1C
             | 0x2B50
@@ -290,9 +299,10 @@ pub fn split_emoji_segments(text: &str) -> Vec<Segment<'_>> {
 }
 
 pub fn contains_emoji(text: &str) -> bool {
-    split_emoji_segments(text)
-        .iter()
-        .any(|s| matches!(s, Segment::Emoji(_)))
+    if text.is_ascii() {
+        return false;
+    }
+    text.chars().any(|c| is_emoji_base(c) || c == '\u{20E3}')
 }
 
 /// Returns `Some(emojis)` when a message consists purely of 1..=3 emojis (and optional whitespace),
@@ -443,6 +453,32 @@ pub fn paint_singleline_with_emoji(
     paint_galley_emojis(painter, ctx, &galley, pos, &placements, color);
 }
 
+/// Renders multi-line wrapped text with inline full-color emojis inside any `Ui` layout.
+pub fn paint_multiline_with_emoji(
+    ui: &mut Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(40.0);
+    let fmt = egui::TextFormat::simple(font, color);
+    let mut placements = Vec::new();
+    if contains_emoji(text) {
+        append_job_with_emoji(&mut job, &mut placements, text, fmt);
+    } else {
+        job.append(text, 0.0, fmt);
+    }
+    let galley = ui.painter().layout_job(job);
+    let (r, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(r.min, galley.clone(), color);
+    if !placements.is_empty() {
+        paint_galley_emojis(ui.painter(), ui.ctx(), &galley, r.min, &placements, color);
+    }
+    resp
+}
+
 /// Renders a clickable full-color emoji button (used in the composer picker & quick-reaction bar).
 pub fn emoji_button(
     ui: &mut Ui,
@@ -527,6 +563,998 @@ pub const PICKER_EMOJIS: &[(&str, &str)] = &[
     ("🇹🇷", "Turkiye"),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmojiCategory {
+    Smileys,
+    Gestures,
+    Hearts,
+    Food,
+    Travel,
+    Objects,
+    Flags,
+}
+
+impl EmojiCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Smileys,
+        Self::Gestures,
+        Self::Hearts,
+        Self::Food,
+        Self::Travel,
+        Self::Objects,
+        Self::Flags,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smileys => "Smileys",
+            Self::Gestures => "People & Hands",
+            Self::Hearts => "Hearts & Symbols",
+            Self::Food => "Food & Drink",
+            Self::Travel => "Travel & Nature",
+            Self::Objects => "Objects & Work",
+            Self::Flags => "Flags",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Smileys => "😀",
+            Self::Gestures => "👍",
+            Self::Hearts => "❤️",
+            Self::Food => "☕",
+            Self::Travel => "🚀",
+            Self::Objects => "📌",
+            Self::Flags => "🇹🇷",
+        }
+    }
+}
+
+pub struct EmojiEntry {
+    pub emoji: &'static str,
+    pub name: &'static str,
+    pub keywords: &'static str,
+    pub category: EmojiCategory,
+}
+
+const fn e(
+    emoji: &'static str,
+    name: &'static str,
+    keywords: &'static str,
+    category: EmojiCategory,
+) -> EmojiEntry {
+    EmojiEntry {
+        emoji,
+        name,
+        keywords,
+        category,
+    }
+}
+
+pub const EMOJI_CATALOG: &[EmojiEntry] = &[
+    // Smileys
+    e(
+        "😀",
+        "Grinning face",
+        "grin happy smile mutlu gulumse",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😃",
+        "Smiley",
+        "smile happy joy neseli",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😄",
+        "Grinning eyes",
+        "smile laugh mutlu",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😁",
+        "Beaming grin",
+        "grin teeth sirit",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😆",
+        "Laughing",
+        "haha lol xD gul kahkaha",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😅",
+        "Sweat smile",
+        "relief haha neredeyse",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤣",
+        "Rolling laugh",
+        "rofl lmao haha kahkaha",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😂",
+        "Tears of joy",
+        "joy laugh cry haha lmao gul",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🙂",
+        "Slightly smiling",
+        "smile ok tamam",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🙃",
+        "Upside down",
+        "silly sarcasm ters",
+        EmojiCategory::Smileys,
+    ),
+    e("😉", "Wink", "wink flirt goz kirp", EmojiCategory::Smileys),
+    e(
+        "😊",
+        "Blushing smile",
+        "blush happy warm mutlu",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😇",
+        "Halo smile",
+        "angel innocent melek",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🥰",
+        "Smiling hearts",
+        "love adore ask sevgi",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😍",
+        "Heart eyes",
+        "love crush ask hayran",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤩",
+        "Star-struck",
+        "wow amazed star harika",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😘",
+        "Blowing kiss",
+        "kiss love opucuk ask",
+        EmojiCategory::Smileys,
+    ),
+    e("😗", "Kissing", "kiss opucuk", EmojiCategory::Smileys),
+    e(
+        "😋",
+        "Yum",
+        "delicious tasty lezzetli",
+        EmojiCategory::Smileys,
+    ),
+    e("😛", "Tongue out", "playful dil", EmojiCategory::Smileys),
+    e(
+        "😜",
+        "Winking tongue",
+        "crazy playful saka",
+        EmojiCategory::Smileys,
+    ),
+    e("🤪", "Zany", "goofy wild cilgin", EmojiCategory::Smileys),
+    e("🤗", "Hugging", "hug care saril", EmojiCategory::Smileys),
+    e(
+        "🤭",
+        "Hand over mouth",
+        "oops giggle utanc",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤫",
+        "Shushing",
+        "quiet secret sessiz sus",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤔",
+        "Thinking",
+        "think hmm wonder dusun",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🫡",
+        "Salute",
+        "salute respect asker tamam",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤐",
+        "Zipper mouth",
+        "secret quiet sir",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🤨",
+        "Raised eyebrow",
+        "skeptic suphe",
+        EmojiCategory::Smileys,
+    ),
+    e("😐", "Neutral face", "meh notr", EmojiCategory::Smileys),
+    e(
+        "😑",
+        "Expressionless",
+        "blank ifadesiz",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😶",
+        "No mouth",
+        "speechless sessiz",
+        EmojiCategory::Smileys,
+    ),
+    e("😏", "Smirk", "smug sirit", EmojiCategory::Smileys),
+    e("😒", "Unamused", "annoyed bıkkın", EmojiCategory::Smileys),
+    e("🙄", "Rolling eyes", "eyeroll uff", EmojiCategory::Smileys),
+    e("😬", "Grimace", "awkward eyvah", EmojiCategory::Smileys),
+    e("😌", "Relieved", "calm peace rahat", EmojiCategory::Smileys),
+    e("😔", "Pensive", "sad sorry uzgun", EmojiCategory::Smileys),
+    e("😪", "Sleepy", "tired uykulu", EmojiCategory::Smileys),
+    e(
+        "😴",
+        "Sleeping",
+        "sleep zzz uyku iyi geceler",
+        EmojiCategory::Smileys,
+    ),
+    e("😷", "Mask", "sick maske hasta", EmojiCategory::Smileys),
+    e(
+        "🤒",
+        "Thermometer",
+        "fever sick atesli hasta",
+        EmojiCategory::Smileys,
+    ),
+    e("🤕", "Bandage", "hurt yarali", EmojiCategory::Smileys),
+    e("🤢", "Nauseated", "sick gross mide", EmojiCategory::Smileys),
+    e("🥵", "Hot face", "heat sweat sicak", EmojiCategory::Smileys),
+    e(
+        "🥶",
+        "Cold face",
+        "freezing cold soguk",
+        EmojiCategory::Smileys,
+    ),
+    e("😵", "Dizzy", "stunned bas donmesi", EmojiCategory::Smileys),
+    e(
+        "🤯",
+        "Mind blown",
+        "shocked wow sasirma",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🥳",
+        "Party face",
+        "party celebrate kutlama dogum gunu",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😎",
+        "Sunglasses cool",
+        "cool chill havali",
+        EmojiCategory::Smileys,
+    ),
+    e("🤓", "Nerd", "glasses smart gozluk", EmojiCategory::Smileys),
+    e("😕", "Confused", "hmm kararsiz", EmojiCategory::Smileys),
+    e("😟", "Worried", "concern endiseli", EmojiCategory::Smileys),
+    e(
+        "😮",
+        "Surprised",
+        "wow omg sasirmis",
+        EmojiCategory::Smileys,
+    ),
+    e("😯", "Hushed", "surprised saskin", EmojiCategory::Smileys),
+    e("😲", "Astonished", "shock sok", EmojiCategory::Smileys),
+    e(
+        "😳",
+        "Flushed",
+        "embarrassed kizarmis",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "🥺",
+        "Pleading eyes",
+        "please puppy lutfen",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😢",
+        "Crying sad",
+        "sad tear uzgun agla",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😭",
+        "Loudly crying",
+        "sob cry sad agla huzun",
+        EmojiCategory::Smileys,
+    ),
+    e(
+        "😤",
+        "Triumph huff",
+        "angry steam ofke",
+        EmojiCategory::Smileys,
+    ),
+    e("😠", "Angry", "mad kizgin sinirli", EmojiCategory::Smileys),
+    e(
+        "😡",
+        "Furious red angry",
+        "rage mad kizgin ofke",
+        EmojiCategory::Smileys,
+    ),
+    e("🤬", "Swearing", "curse mad kufur", EmojiCategory::Smileys),
+    e(
+        "😱",
+        "Screaming fear",
+        "scared omg korku",
+        EmojiCategory::Smileys,
+    ),
+    e("😨", "Fearful", "scared korkmus", EmojiCategory::Smileys),
+    e(
+        "😰",
+        "Anxious sweat",
+        "nervous stres",
+        EmojiCategory::Smileys,
+    ),
+    e("🫠", "Melting face", "melt erimek", EmojiCategory::Smileys),
+    e("😈", "Smiling imp", "devil yaramaz", EmojiCategory::Smileys),
+    e("💀", "Skull", "dead lol kurukafa", EmojiCategory::Smileys),
+    e("🤡", "Clown", "palyaco", EmojiCategory::Smileys),
+    e("👻", "Ghost", "boo hayalet", EmojiCategory::Smileys),
+    e("🤖", "Robot", "bot ai robot", EmojiCategory::Smileys),
+    // Gestures & People
+    e(
+        "👍",
+        "Thumbs up",
+        "thumbsup like ok yes begen tamam",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "👎",
+        "Thumbs down",
+        "dislike no begenme",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "👌",
+        "OK hand",
+        "ok perfect super tamam",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🤌",
+        "Pinched fingers",
+        "italian harika",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "✌️",
+        "Victory peace",
+        "peace two zafer",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🤞",
+        "Crossed fingers",
+        "luck sans",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🫶",
+        "Heart hands",
+        "love heart hands kalp",
+        EmojiCategory::Gestures,
+    ),
+    e("🤘", "Rock on", "rock metal", EmojiCategory::Gestures),
+    e("🤙", "Call me", "shaka ara beni", EmojiCategory::Gestures),
+    e("👈", "Point left", "left sol", EmojiCategory::Gestures),
+    e("👉", "Point right", "right sag", EmojiCategory::Gestures),
+    e("👆", "Point up", "up yukari", EmojiCategory::Gestures),
+    e("👇", "Point down", "down asagi", EmojiCategory::Gestures),
+    e(
+        "👋",
+        "Waving hand",
+        "hi hello bye merhaba selam",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🤚",
+        "Raised back hand",
+        "stop dur",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "✋",
+        "Raised hand",
+        "high five dur",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "👏",
+        "Clapping hands",
+        "clap bravo alkis tebrik",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🙌",
+        "Raising hands",
+        "hooray yay harika",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🤝",
+        "Handshake",
+        "deal agree anlasma",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🙏",
+        "Folded hands pray",
+        "pray please thanks tesekkur lutfen dua",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "💪",
+        "Flexed bicep",
+        "strong power gym guclu kas",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "✍️",
+        "Writing hand",
+        "write note yaz",
+        EmojiCategory::Gestures,
+    ),
+    e("👀", "Eyes", "look see goz bak", EmojiCategory::Gestures),
+    e(
+        "🧠",
+        "Brain",
+        "smart think beyin akil",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🙋",
+        "Raising hand person",
+        "me question ben",
+        EmojiCategory::Gestures,
+    ),
+    e(
+        "🤷",
+        "Shrug",
+        "idk dunno bilmem omuz",
+        EmojiCategory::Gestures,
+    ),
+    e("🤦", "Facepalm", "doh eyvah", EmojiCategory::Gestures),
+    // Hearts & Symbols
+    e(
+        "❤️",
+        "Red heart",
+        "heart love kalp ask sevgi",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🩷",
+        "Pink heart",
+        "pink love pembe kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🧡",
+        "Orange heart",
+        "orange heart turuncu kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💛",
+        "Yellow heart",
+        "yellow heart sari kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💚",
+        "Green heart",
+        "green heart yesil kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💙",
+        "Blue heart",
+        "blue heart mavi kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💜",
+        "Purple heart",
+        "purple heart mor kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🖤",
+        "Black heart",
+        "black heart siyah kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🤍",
+        "White heart",
+        "white heart beyaz kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💔",
+        "Broken heart",
+        "heartbreak kirik kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "❤️‍🔥",
+        "Heart on fire",
+        "passion love atesli kalp",
+        EmojiCategory::Hearts,
+    ),
+    e("💕", "Two hearts", "love cift kalp", EmojiCategory::Hearts),
+    e(
+        "💖",
+        "Sparkling heart",
+        "love parlayan kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💘",
+        "Cupid heart",
+        "arrow love ok kalp",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🔥",
+        "Fire",
+        "fire lit hot flame ates alev",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "✨",
+        "Sparkles",
+        "sparkle magic star parilti",
+        EmojiCategory::Hearts,
+    ),
+    e("⭐", "Star", "star favorite yildiz", EmojiCategory::Hearts),
+    e(
+        "🌟",
+        "Glowing star",
+        "star shine parlak yildiz",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "⚡",
+        "Lightning",
+        "zap fast energy simsek hizli",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💥",
+        "Collision boom",
+        "boom bang patlama",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💯",
+        "Hundred points",
+        "100 perfect tam puan yuz",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "✅",
+        "Check mark",
+        "done yes check onay tamam",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "❌",
+        "Cross mark",
+        "no cancel error x iptal hayir",
+        EmojiCategory::Hearts,
+    ),
+    e("⚠️", "Warning", "alert uyari dikkat", EmojiCategory::Hearts),
+    e(
+        "❓",
+        "Question mark",
+        "question what soru",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "❗",
+        "Exclamation",
+        "important alert unlem",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "💬",
+        "Speech balloon",
+        "chat message mesaj",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🔔",
+        "Bell",
+        "notify alert bildirim zil",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🔕",
+        "Muted bell",
+        "mute quiet sessiz",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🎉",
+        "Party popper",
+        "party congrats kutlama parti",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🎊",
+        "Confetti ball",
+        "celebrate konfeti",
+        EmojiCategory::Hearts,
+    ),
+    e("🎈", "Balloon", "party balon", EmojiCategory::Hearts),
+    e(
+        "🎁",
+        "Wrapped gift",
+        "present birthday hediye",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🏆",
+        "Trophy",
+        "win winner kupa basari",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🥇",
+        "First place medal",
+        "gold birinci",
+        EmojiCategory::Hearts,
+    ),
+    e(
+        "🎯",
+        "Bullseye target",
+        "goal target hedef",
+        EmojiCategory::Hearts,
+    ),
+    // Food & Drink
+    e(
+        "☕",
+        "Coffee",
+        "coffee tea cafe morning kahve cay sabah",
+        EmojiCategory::Food,
+    ),
+    e("🍵", "Teacup", "tea matcha yesil cay", EmojiCategory::Food),
+    e("🍺", "Beer", "drink bira", EmojiCategory::Food),
+    e(
+        "🥂",
+        "Clinking glasses",
+        "cheers kutlama serefe",
+        EmojiCategory::Food,
+    ),
+    e("🍕", "Pizza", "food pizza yemek", EmojiCategory::Food),
+    e("🍔", "Burger", "food burger hamburger", EmojiCategory::Food),
+    e("🍟", "Fries", "patates", EmojiCategory::Food),
+    e("🌮", "Taco", "food taco", EmojiCategory::Food),
+    e("🍣", "Sushi", "sushi", EmojiCategory::Food),
+    e(
+        "🍰",
+        "Cake slice",
+        "birthday dessert pasta tatli",
+        EmojiCategory::Food,
+    ),
+    e(
+        "🎂",
+        "Birthday cake",
+        "birthday dogum gunu pasta",
+        EmojiCategory::Food,
+    ),
+    e("🍫", "Chocolate", "sweet cikolata", EmojiCategory::Food),
+    e("🍦", "Ice cream", "dondurma", EmojiCategory::Food),
+    e("🍎", "Red apple", "apple elma", EmojiCategory::Food),
+    e("🍓", "Strawberry", "cilek", EmojiCategory::Food),
+    e("🥑", "Avocado", "avokado", EmojiCategory::Food),
+    // Travel, Weather & Nature
+    e(
+        "🚀",
+        "Rocket",
+        "launch ship fast roket uzay",
+        EmojiCategory::Travel,
+    ),
+    e(
+        "✈️",
+        "Airplane",
+        "flight travel ucak yolculuk",
+        EmojiCategory::Travel,
+    ),
+    e("🚗", "Car", "drive car araba", EmojiCategory::Travel),
+    e("🚆", "Train", "tren", EmojiCategory::Travel),
+    e("🚲", "Bicycle", "bike bisiklet", EmojiCategory::Travel),
+    e("🏠", "House", "home ev", EmojiCategory::Travel),
+    e("🏢", "Office", "work ofis is", EmojiCategory::Travel),
+    e("🌍", "Earth globe", "world dunya", EmojiCategory::Travel),
+    e("☀️", "Sun", "sunny weather gunes", EmojiCategory::Travel),
+    e(
+        "🌙",
+        "Crescent moon",
+        "night ay gece",
+        EmojiCategory::Travel,
+    ),
+    e("☁️", "Cloud", "weather bulut", EmojiCategory::Travel),
+    e("🌧️", "Rain", "rain yagmur", EmojiCategory::Travel),
+    e(
+        "❄️",
+        "Snowflake",
+        "winter snow kar kis",
+        EmojiCategory::Travel,
+    ),
+    e("🌈", "Rainbow", "gokkusagi", EmojiCategory::Travel),
+    e("🌊", "Ocean wave", "sea dalga deniz", EmojiCategory::Travel),
+    e(
+        "🌸",
+        "Cherry blossom",
+        "flower cicek",
+        EmojiCategory::Travel,
+    ),
+    e("🌹", "Rose", "flower gul", EmojiCategory::Travel),
+    e("🐱", "Cat", "cat kedi", EmojiCategory::Travel),
+    e("🐶", "Dog", "dog kopek", EmojiCategory::Travel),
+    // Objects & Work
+    e("📌", "Pushpin", "pin sabitle igne", EmojiCategory::Objects),
+    e(
+        "📍",
+        "Location pin",
+        "map location konum yer",
+        EmojiCategory::Objects,
+    ),
+    e("📎", "Paperclip", "attach dosya ek", EmojiCategory::Objects),
+    e(
+        "📞",
+        "Telephone",
+        "call phone ara telefon",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "📱",
+        "Smartphone",
+        "phone mobile telefon",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "💻",
+        "Laptop",
+        "computer code pc bilgisayar",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "📷",
+        "Camera",
+        "photo kamera fotograf",
+        EmojiCategory::Objects,
+    ),
+    e("🎥", "Video camera", "video film", EmojiCategory::Objects),
+    e(
+        "🎤",
+        "Microphone",
+        "voice audio ses mikrofon",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "🎧",
+        "Headphones",
+        "music audio kulaklik",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "🎵",
+        "Musical note",
+        "music song muzik sarki",
+        EmojiCategory::Objects,
+    ),
+    e("📚", "Books", "read study kitap", EmojiCategory::Objects),
+    e("📝", "Memo note", "note write not", EmojiCategory::Objects),
+    e(
+        "📅",
+        "Calendar",
+        "date schedule takvim tarih",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "⏰",
+        "Alarm clock",
+        "time remind saat hatirlat",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "🔒",
+        "Locked",
+        "security privacy kilit gizlilik",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "🔑",
+        "Key",
+        "password anahtar sifre",
+        EmojiCategory::Objects,
+    ),
+    e(
+        "💡",
+        "Light bulb",
+        "idea tip fikir ampul",
+        EmojiCategory::Objects,
+    ),
+    e("💰", "Money bag", "money cash para", EmojiCategory::Objects),
+    e(
+        "🛒",
+        "Shopping cart",
+        "shop alisveris",
+        EmojiCategory::Objects,
+    ),
+    // Flags
+    e(
+        "🇹🇷",
+        "Turkiye",
+        "turkey tr turkiye bayrak flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇺🇸",
+        "United States",
+        "usa us america flag bayrak",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇬🇧",
+        "United Kingdom",
+        "uk gb britain flag bayrak",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇩🇪",
+        "Germany",
+        "de germany almanya flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇫🇷",
+        "France",
+        "fr france fransa flag",
+        EmojiCategory::Flags,
+    ),
+    e("🇮🇹", "Italy", "it italy italya flag", EmojiCategory::Flags),
+    e("🇪🇸", "Spain", "es spain ispanya flag", EmojiCategory::Flags),
+    e(
+        "🇳🇱",
+        "Netherlands",
+        "nl holland hollanda flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇦🇿",
+        "Azerbaijan",
+        "az azerbaijan azerbaycan flag",
+        EmojiCategory::Flags,
+    ),
+    e("🇯🇵", "Japan", "jp japan japonya flag", EmojiCategory::Flags),
+    e(
+        "🇰🇷",
+        "South Korea",
+        "kr korea kore flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇨🇦",
+        "Canada",
+        "ca canada kanada flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇧🇷",
+        "Brazil",
+        "br brazil brezilya flag",
+        EmojiCategory::Flags,
+    ),
+    e(
+        "🇺🇦",
+        "Ukraine",
+        "ua ukraine ukrayna flag",
+        EmojiCategory::Flags,
+    ),
+];
+
+fn starts_with_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    haystack.as_bytes().get(..nb.len()).is_some_and(|prefix| {
+        prefix
+            .iter()
+            .zip(nb)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+/// Searches `EMOJI_CATALOG` by emoji name or keywords (case-insensitive, prefix matches first).
+pub fn search_emojis(query: &str, limit: usize) -> Vec<&'static EmojiEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut exact_or_prefix = Vec::new();
+    let mut contains = Vec::new();
+    if q.is_ascii() {
+        for entry in EMOJI_CATALOG {
+            let is_prefix = starts_with_ascii_ci(entry.name, &q)
+                || entry
+                    .keywords
+                    .split_whitespace()
+                    .any(|w| starts_with_ascii_ci(w, &q));
+            if is_prefix {
+                exact_or_prefix.push(entry);
+            } else if contains_ascii_ci(entry.name, &q) || contains_ascii_ci(entry.keywords, &q) {
+                contains.push(entry);
+            }
+        }
+    } else {
+        for entry in EMOJI_CATALOG {
+            let name_l = entry.name.to_lowercase();
+            let kw_l = entry.keywords.to_lowercase();
+            let is_prefix =
+                name_l.starts_with(&q) || kw_l.split_whitespace().any(|w| w.starts_with(&q));
+            if is_prefix {
+                exact_or_prefix.push(entry);
+            } else if name_l.contains(&q) || kw_l.contains(&q) {
+                contains.push(entry);
+            }
+        }
+    }
+    exact_or_prefix.extend(contains);
+    exact_or_prefix.truncate(limit);
+    exact_or_prefix
+}
+
+/// Extracts a trailing `:shortcode` query (minimum 2 ASCII alphanumeric/`_`/`-` chars, preceded by
+/// start of string or whitespace) for inline emoji autocomplete while typing.
+pub fn extract_colon_shortcode(text: &str) -> Option<(usize, &str)> {
+    let colon_idx = text.rfind(':')?;
+    if let Some(prev) = text[..colon_idx].chars().next_back() {
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let query = &text[colon_idx + 1..];
+    if query.len() < 2
+        || !query
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some((colon_idx, query))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +1593,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("failed to decode complex emoji {sample}"));
             assert!(img.size[0] >= 16 && img.size[1] >= 16);
         }
+    }
+
+    #[test]
+    fn emoji_search_and_shortcodes_work() {
+        let hearts = search_emojis("kalp", 10);
+        assert!(hearts.iter().any(|e| e.emoji == "❤️"));
+        let fires = search_emojis("fire", 5);
+        assert_eq!(fires.first().map(|e| e.emoji), Some("🔥"));
+
+        assert_eq!(extract_colon_shortcode(":kalp"), Some((0, "kalp")));
+        assert_eq!(extract_colon_shortcode("hi :fire"), Some((3, "fire")));
+        assert_eq!(extract_colon_shortcode("https://example.com"), None);
+        assert_eq!(extract_colon_shortcode("12:30"), None);
+        assert_eq!(extract_colon_shortcode(":a"), None);
     }
 }

@@ -1019,6 +1019,14 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         toggle_row(
             ui,
             palette,
+            "Direct Messages Only (Mute Groups)",
+            "Beeper-style triage: notify on 1-on-1 messages while keeping noisy groups quiet.",
+            &mut app.settings.mute_groups_only,
+            &mut app.dirty,
+        );
+        toggle_row(
+            ui,
+            palette,
             "Show sender name",
             "Display contact or group name on incoming alerts.",
             &mut app.settings.notify_show_name,
@@ -1244,6 +1252,14 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             "Send read receipts",
             "Mark incoming chats as read when you open them.",
             &mut app.settings.send_read_receipts,
+            &mut app.dirty,
+        );
+        toggle_row(
+            ui,
+            palette,
+            "Enter key sends message",
+            "Press Enter to send (Shift+Enter adds a new line). Turn off on phones to use Enter for new lines.",
+            &mut app.settings.enter_to_send,
             &mut app.dirty,
         );
     });

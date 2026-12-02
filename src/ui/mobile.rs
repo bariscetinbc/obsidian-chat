@@ -223,54 +223,91 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if icon_button(ui, palette, Icon::Compose, 32.0, false, "New message").clicked()
+                    if let Some((web_aid, _, web_prov, _)) =
+                        selected_acc.as_ref().filter(|(_, _, p, _)| p.is_web_app())
                     {
-                        app.phone_dialog.open = true;
-                    }
-                    if icon_button(
-                        ui,
-                        palette,
-                        Icon::Users,
-                        32.0,
-                        app.new_group_modal_open,
-                        "New group",
-                    )
-                    .clicked()
-                    {
-                        app.new_group_modal_open = true;
-                    }
-                    {
-                        let (st_r, st_resp) =
-                            ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                        if ui.is_rect_visible(st_r) {
-                            let has_st = app
-                                .active_account()
-                                .is_some_and(|a| !a.status_updates.is_empty());
-                            let fg = if app.status_modal_open || has_st {
-                                palette.accent
-                            } else {
-                                palette.secondary
-                            };
-                            ui.painter()
-                                .circle_stroke(st_r.center(), 7.5, Stroke::new(1.7, fg));
-                            ui.painter().circle_filled(st_r.center(), 2.3, fg);
+                        let aid = *web_aid;
+                        let prov = *web_prov;
+                        if icon_button(ui, palette, Icon::Home, 32.0, false, "Web app home")
+                            .clicked()
+                        {
+                            let home_url = app
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == aid)
+                                .map(|a| {
+                                    if a.teams_url.trim().is_empty() {
+                                        prov.default_url().to_owned()
+                                    } else {
+                                        a.teams_url.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| prov.default_url().to_owned());
+                            app.teams.navigate(aid, &home_url);
                         }
-                        if st_resp.on_hover_text("Status updates").clicked() {
-                            app.status_modal_open = !app.status_modal_open;
+                        if icon_button(ui, palette, Icon::Refresh, 32.0, false, "Reload page")
+                            .clicked()
+                        {
+                            app.teams.reload_embedded(aid);
                         }
-                    }
-                    if icon_button(
-                        ui,
-                        palette,
-                        Icon::Shield,
-                        32.0,
-                        app.settings.privacy_blur,
-                        "Privacy Blur Mode",
-                    )
-                    .clicked()
-                    {
-                        app.settings.privacy_blur = !app.settings.privacy_blur;
-                        app.dirty = true;
+                        if icon_button(ui, palette, Icon::ArrowLeft, 32.0, false, "Back").clicked()
+                        {
+                            app.teams.go_back(aid);
+                        }
+                    } else {
+                        if icon_button(ui, palette, Icon::Compose, 32.0, false, "New message")
+                            .clicked()
+                        {
+                            app.phone_dialog.open = true;
+                        }
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Users,
+                            32.0,
+                            app.new_group_modal_open,
+                            "New group",
+                        )
+                        .clicked()
+                        {
+                            app.new_group_modal_open = true;
+                        }
+                        {
+                            let (st_r, st_resp) =
+                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                            if ui.is_rect_visible(st_r) {
+                                let has_st = app
+                                    .active_account()
+                                    .is_some_and(|a| !a.status_updates.is_empty());
+                                let fg = if app.status_modal_open || has_st {
+                                    palette.accent
+                                } else {
+                                    palette.secondary
+                                };
+                                ui.painter().circle_stroke(
+                                    st_r.center(),
+                                    7.5,
+                                    Stroke::new(1.7, fg),
+                                );
+                                ui.painter().circle_filled(st_r.center(), 2.3, fg);
+                            }
+                            if st_resp.on_hover_text("Status updates").clicked() {
+                                app.status_modal_open = !app.status_modal_open;
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            palette,
+                            Icon::Shield,
+                            32.0,
+                            app.settings.privacy_blur,
+                            "Privacy Blur Mode",
+                        )
+                        .clicked()
+                        {
+                            app.settings.privacy_blur = !app.settings.privacy_blur;
+                            app.dirty = true;
+                        }
                     }
                 });
             });

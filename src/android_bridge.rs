@@ -13,27 +13,103 @@ pub enum AndroidWebNav {
     Close,
 }
 
+#[cfg(any(target_os = "android", test))]
+fn decode_ime_event(kind: i32, arg1: i32, arg2: i32, text: String) -> Option<egui::Event> {
+    const KIND_PREEDIT: i32 = 1;
+    const KIND_COMMIT: i32 = 2;
+    const KIND_DELETE_SURROUNDING: i32 = 3;
+    const KIND_KEY: i32 = 4;
+
+    match kind {
+        KIND_PREEDIT => Some(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text,
+            active_range_chars: None,
+        })),
+        KIND_COMMIT => Some(egui::Event::Ime(egui::ImeEvent::Commit(text))),
+        KIND_DELETE_SURROUNDING => {
+            if arg1 > 0 || arg2 > 0 {
+                Some(egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                    before_chars: arg1.max(0) as usize,
+                    after_chars: arg2.max(0) as usize,
+                }))
+            } else {
+                None
+            }
+        }
+        KIND_KEY => {
+            let key = match arg1 {
+                1 => egui::Key::Backspace,
+                2 => egui::Key::Delete,
+                3 => egui::Key::Enter,
+                4 => egui::Key::Tab,
+                5 => egui::Key::ArrowLeft,
+                6 => egui::Key::ArrowRight,
+                7 => egui::Key::ArrowUp,
+                8 => egui::Key::ArrowDown,
+                9 => egui::Key::Home,
+                10 => egui::Key::End,
+                _ => return None,
+            };
+            Some(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_rgba_blob(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let h = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let expected = 8usize.checked_add(w.checked_mul(h)?.checked_mul(4)?)?;
+    if bytes.len() != expected {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w, h],
+        &bytes[8..],
+    ))
+}
+
 #[cfg(target_os = "android")]
 mod imp {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use jni::objects::{Global, JObject, JValue};
-    use jni::{JavaVM, jni_sig, jni_str};
+    use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
+    use jni::{EnvUnowned, JavaVM, NativeMethod, jni_sig, jni_str};
     use winit::platform::android::activity::AndroidApp;
 
-    use super::AndroidWebNav;
+    use super::{AndroidWebNav, decode_ime_event, parse_rgba_blob};
 
     static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+    static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
     static KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
     static WEBVIEW_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static IME_VIEW: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
+    static EMOJI_RENDERER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static WEBVIEW_HOST_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static IME_QUEUE: OnceLock<Mutex<Vec<egui::Event>>> = OnceLock::new();
+    static IME_NATIVE_REGISTERED: AtomicBool = AtomicBool::new(false);
+    static IME_VIEW_READY: AtomicBool = AtomicBool::new(false);
+    static LAST_FOCUSED_ID: AtomicU64 = AtomicU64::new(0);
     static INSETS_CACHE: OnceLock<Mutex<(Instant, (f32, f32))>> = OnceLock::new();
     static PAIRING_WAKELOCK: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
-    static WEBVIEWS: OnceLock<Mutex<HashMap<u64, Global<JObject<'static>>>>> = OnceLock::new();
     static WEBVIEW_ACTIVE: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
-    static WEBVIEW_LAST_STATE: OnceLock<Mutex<Option<(u64, i32, i32, i32, i32)>>> = OnceLock::new();
+    static WEBVIEW_LAST_STATE: OnceLock<Mutex<Option<(u64, u64, i32, i32, i32, i32)>>> =
+        OnceLock::new();
     static ANDROID_MEDIA_PLAYER: OnceLock<Mutex<Option<Global<JObject<'static>>>>> =
         OnceLock::new();
     static ANDROID_MEDIA_RECORDER: OnceLock<Mutex<Option<Global<JObject<'static>>>>> =
@@ -43,6 +119,237 @@ mod imp {
     pub fn init(app: AndroidApp) {
         let _ = ANDROID_APP.set(app.clone());
         configure_system_bars(&app);
+    }
+
+    pub fn register_egui_ctx(ctx: egui::Context) {
+        let _ = EGUI_CTX.set(ctx);
+    }
+
+    pub fn install_android_system_fonts(ctx: &egui::Context) {
+        const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
+        const FALLBACK_FONTS: &[(&str, &str)] = &[
+            (
+                "android_arabic",
+                "/system/fonts/NotoNaskhArabic-Regular.ttf",
+            ),
+            ("android_hebrew", "/system/fonts/NotoSansHebrew-Regular.ttf"),
+            (
+                "android_devanagari",
+                "/system/fonts/NotoSansDevanagari-Regular.ttf",
+            ),
+            ("android_thai", "/system/fonts/NotoSansThai-Regular.ttf"),
+            (
+                "android_georgian",
+                "/system/fonts/NotoSansGeorgian-Regular.ttf",
+            ),
+            (
+                "android_armenian",
+                "/system/fonts/NotoSansArmenian-Regular.ttf",
+            ),
+            (
+                "android_bengali",
+                "/system/fonts/NotoSansBengali-Regular.ttf",
+            ),
+            ("android_tamil", "/system/fonts/NotoSansTamil-Regular.ttf"),
+            ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
+        ];
+
+        let mut fonts = egui::FontDefinitions::default();
+        let mut loaded_any = false;
+        for (name, path) in FALLBACK_FONTS {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            fonts.font_data.insert(
+                (*name).to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push((*name).to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push((*name).to_owned());
+            loaded_any = true;
+        }
+        if loaded_any {
+            ctx.set_fonts(fonts);
+        }
+    }
+
+    fn ime_view_slot() -> &'static Mutex<Option<Global<JObject<'static>>>> {
+        IME_VIEW.get_or_init(|| Mutex::new(None))
+    }
+
+    fn ime_queue() -> &'static Mutex<Vec<egui::Event>> {
+        IME_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    extern "system" fn android_ime_on_event<'local>(
+        mut unowned_env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        kind: jni::sys::jint,
+        arg1: jni::sys::jint,
+        arg2: jni::sys::jint,
+        text: JString<'local>,
+    ) {
+        let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+            let text_str = if text.is_null() {
+                String::new()
+            } else {
+                text.try_to_string(env).unwrap_or_default()
+            };
+            if let Some(ev) = decode_ime_event(kind, arg1, arg2, text_str) {
+                ime_queue()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ev);
+                if let Some(ctx) = EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+            }
+            Ok(())
+        });
+        outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    fn ensure_ime_view(env: &mut jni::Env<'_>, activity: &JObject<'_>) -> bool {
+        if ime_view_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        let res = (|| -> jni::errors::Result<bool> {
+            let loader = env
+                .call_method(
+                    activity,
+                    jni_str!("getClassLoader"),
+                    jni_sig!("()Ljava/lang/ClassLoader;"),
+                    &[],
+                )?
+                .l()?;
+            if loader.is_null() {
+                return Ok(false);
+            }
+            let cls_name = env.new_string("org.obsidianchat.app.OnyxImeView")?;
+            let cls_obj = env
+                .call_method(
+                    &loader,
+                    jni_str!("loadClass"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                    &[JValue::Object(&cls_name)],
+                )?
+                .l()?;
+            if cls_obj.is_null() {
+                return Ok(false);
+            }
+            let ime_cls = env.cast_local::<JClass>(cls_obj)?;
+
+            if !IME_NATIVE_REGISTERED.load(Ordering::Acquire) {
+                let methods = [unsafe {
+                    NativeMethod::from_raw_parts(
+                        jni_str!("nativeOnImeEvent"),
+                        jni_str!("(IIILjava/lang/String;)V"),
+                        android_ime_on_event as *mut std::ffi::c_void,
+                    )
+                }];
+                unsafe {
+                    env.register_native_methods(&ime_cls, &methods)?;
+                }
+                IME_NATIVE_REGISTERED.store(true, Ordering::Release);
+            }
+
+            let ime_view = env.new_object(
+                &ime_cls,
+                jni_sig!("(Landroid/content/Context;)V"),
+                &[JValue::Object(activity)],
+            )?;
+            if ime_view.is_null() {
+                return Ok(false);
+            }
+
+            let window = env
+                .call_method(
+                    activity,
+                    jni_str!("getWindow"),
+                    jni_sig!("()Landroid/view/Window;"),
+                    &[],
+                )?
+                .l()?;
+            let decor = env
+                .call_method(
+                    &window,
+                    jni_str!("getDecorView"),
+                    jni_sig!("()Landroid/view/View;"),
+                    &[],
+                )?
+                .l()?;
+            // android.R.id.content = 0x01020002
+            let content = env
+                .call_method(
+                    &decor,
+                    jni_str!("findViewById"),
+                    jni_sig!("(I)Landroid/view/View;"),
+                    &[JValue::Int(0x0102_0002)],
+                )?
+                .l()?;
+            if content.is_null() {
+                return Ok(false);
+            }
+
+            let lp = env.new_object(
+                jni_str!("android/widget/FrameLayout$LayoutParams"),
+                jni_sig!("(II)V"),
+                &[JValue::Int(1), JValue::Int(1)],
+            )?;
+            let _ = env.set_field(&lp, jni_str!("gravity"), jni_sig!("I"), JValue::Int(0x33));
+            let _ = env.call_method(
+                &content,
+                jni_str!("addView"),
+                jni_sig!("(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
+                &[JValue::Object(&ime_view), JValue::Object(&lp)],
+            );
+
+            let global_view = env.new_global_ref(&ime_view)?;
+            *ime_view_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(global_view);
+            IME_VIEW_READY.store(true, Ordering::Release);
+            Ok(true)
+        })();
+        match res {
+            Ok(ok) => ok,
+            Err(_) => {
+                clear_if_exception(env);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn clear_ime_view_focus_on_env(env: &mut jni::Env<'_>) {
+        if let Some(view) = ime_view_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = env.call_method(
+                view.as_ref(),
+                jni_str!("clearFocusOnly"),
+                jni_sig!("()V"),
+                &[],
+            );
+            clear_if_exception(env);
+        }
     }
 
     fn configure_system_bars(app: &AndroidApp) {
@@ -241,23 +548,168 @@ mod imp {
     }
 
     pub fn sync_soft_keyboard(wants_keyboard: bool) {
-        let Some(app) = ANDROID_APP.get() else {
-            return;
-        };
+        sync_soft_keyboard_focus(wants_keyboard, None);
+    }
+
+    pub fn sync_soft_keyboard_focus(wants_keyboard: bool, focused_id: Option<u64>) {
         // When an embedded Android WebView is visible, let Android's WebView manage the IME
         // so tapping text fields inside Microsoft Teams / Slack never gets closed by egui.
         if WEBVIEW_VISIBLE.load(Ordering::Relaxed) && !wants_keyboard {
-            KEYBOARD_SHOWN.store(false, Ordering::Relaxed);
+            if KEYBOARD_SHOWN.swap(false, Ordering::Relaxed) {
+                LAST_FOCUSED_ID.store(0, Ordering::Relaxed);
+                run_on_activity_main_thread(|env, _activity| {
+                    clear_ime_view_focus_on_env(env);
+                });
+            }
             return;
         }
+
         let was_shown = KEYBOARD_SHOWN.load(Ordering::Relaxed);
+        let focus_val = focused_id.unwrap_or(0);
+        let prev_focus = LAST_FOCUSED_ID.load(Ordering::Relaxed);
+
         if wants_keyboard && !was_shown {
             KEYBOARD_SHOWN.store(true, Ordering::Relaxed);
-            app.show_soft_input(true);
+            LAST_FOCUSED_ID.store(focus_val, Ordering::Relaxed);
+            run_on_activity_main_thread(|env, activity| {
+                if ensure_ime_view(env, activity) {
+                    if let Some(view) = ime_view_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let _ = env.call_method(
+                            view.as_ref(),
+                            jni_str!("showKeyboard"),
+                            jni_sig!("()V"),
+                            &[],
+                        );
+                        clear_if_exception(env);
+                        return;
+                    }
+                }
+                if let Some(app) = ANDROID_APP.get() {
+                    app.show_soft_input(true);
+                }
+            });
+        } else if wants_keyboard && was_shown && focus_val != 0 && focus_val != prev_focus {
+            LAST_FOCUSED_ID.store(focus_val, Ordering::Relaxed);
+            run_on_activity_main_thread(|env, _activity| {
+                if let Some(view) = ime_view_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    let _ = env.call_method(
+                        view.as_ref(),
+                        jni_str!("resetInput"),
+                        jni_sig!("()V"),
+                        &[],
+                    );
+                    clear_if_exception(env);
+                }
+            });
         } else if !wants_keyboard && was_shown {
             KEYBOARD_SHOWN.store(false, Ordering::Relaxed);
-            app.hide_soft_input(false);
+            LAST_FOCUSED_ID.store(0, Ordering::Relaxed);
+            ime_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            run_on_activity_main_thread(|env, _activity| {
+                if let Some(view) = ime_view_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    let _ = env.call_method(
+                        view.as_ref(),
+                        jni_str!("hideKeyboard"),
+                        jni_sig!("()V"),
+                        &[],
+                    );
+                    clear_if_exception(env);
+                    return;
+                }
+                if let Some(app) = ANDROID_APP.get() {
+                    app.hide_soft_input(false);
+                }
+            });
         }
+    }
+
+    pub fn sync_ime_text(text: &str, cursor_utf16: usize) {
+        let text_owned = text.to_owned();
+        let cursor = cursor_utf16.min(i32::MAX as usize) as i32;
+        run_on_activity_main_thread(move |env, activity| {
+            if !ensure_ime_view(env, activity) {
+                return;
+            }
+            let view_local = {
+                let guard = ime_view_slot().lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(|v| env.new_local_ref(v.as_ref()).ok())
+            };
+            let Some(view) = view_local else {
+                clear_if_exception(env);
+                return;
+            };
+            if let Ok(j_text) = env.new_string(&text_owned) {
+                let _ = env.call_method(
+                    &view,
+                    jni_str!("setTextFromApp"),
+                    jni_sig!("(Ljava/lang/String;I)V"),
+                    &[JValue::Object(&j_text), JValue::Int(cursor)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn ensure_keyboard_visible() {
+        if WEBVIEW_VISIBLE.load(Ordering::Relaxed) {
+            return;
+        }
+        KEYBOARD_SHOWN.store(true, Ordering::Relaxed);
+        run_on_activity_main_thread(|env, activity| {
+            if !ensure_ime_view(env, activity) {
+                return;
+            }
+            let view_local = {
+                let guard = ime_view_slot().lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(|v| env.new_local_ref(v.as_ref()).ok())
+            };
+            let Some(view) = view_local else {
+                clear_if_exception(env);
+                return;
+            };
+            let _ = env.call_method(
+                &view,
+                jni_str!("ensureKeyboardVisible"),
+                jni_sig!("()V"),
+                &[],
+            );
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn drain_ime_events(raw_input: &mut egui::RawInput) {
+        if IME_VIEW_READY.load(Ordering::Acquire) && KEYBOARD_SHOWN.load(Ordering::Relaxed) {
+            raw_input
+                .events
+                .retain(|ev| !matches!(ev, egui::Event::Text(_)));
+        }
+        let mut drained = {
+            let mut q = ime_queue().lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+        raw_input.events.append(&mut drained);
     }
 
     fn query_real_window_insets_px(app: &AndroidApp) -> Option<(f32, f32)> {
@@ -757,16 +1209,64 @@ mod imp {
 
     // ---------- Built-in Native Android WebView Engine ----------
 
-    fn webviews_map() -> &'static Mutex<HashMap<u64, Global<JObject<'static>>>> {
-        WEBVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn load_app_class<'local>(
+        env: &mut jni::Env<'local>,
+        activity: &JObject<'_>,
+        slot: &OnceLock<Mutex<Option<Global<JClass<'static>>>>>,
+        class_name: &str,
+    ) -> jni::errors::Result<Option<JClass<'local>>> {
+        let lock = slot.get_or_init(|| Mutex::new(None));
+        {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(global_cls) = guard.as_ref() {
+                let cls_ref: &JClass<'_> = global_cls.as_ref();
+                return Ok(Some(env.new_local_ref(cls_ref)?));
+            }
+        }
+        let loader = env
+            .call_method(
+                activity,
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        if loader.is_null() {
+            return Ok(None);
+        }
+        let j_name = env.new_string(class_name)?;
+        let cls_obj = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::Object(&j_name)],
+            )?
+            .l()?;
+        if cls_obj.is_null() {
+            return Ok(None);
+        }
+        let loaded_cls = env.cast_local::<JClass>(cls_obj)?;
+        let global_cls = env.new_global_ref(&loaded_cls)?;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(global_cls);
+        Ok(Some(loaded_cls))
     }
 
     fn webview_active_set() -> &'static Mutex<std::collections::HashSet<u64>> {
         WEBVIEW_ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
     }
 
-    fn webview_last_state() -> &'static Mutex<Option<(u64, i32, i32, i32, i32)>> {
+    fn webview_last_state() -> &'static Mutex<Option<(u64, u64, i32, i32, i32, i32)>> {
         WEBVIEW_LAST_STATE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn fnv1a_url_hash(url: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in url.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
     }
 
     pub fn android_webview_is_running(account_id: u64) -> bool {
@@ -777,12 +1277,12 @@ mod imp {
     }
 
     pub fn android_webview_sync(desired: Option<(u64, String, i32, i32, i32, i32)>) {
-        let Some(app) = ANDROID_APP.get() else {
+        if ANDROID_APP.get().is_none() {
             return;
-        };
+        }
         let next_key = desired
             .as_ref()
-            .map(|(id, _, x, y, w, h)| (*id, *x, *y, *w, *h));
+            .map(|(id, url, x, y, w, h)| (*id, fnv1a_url_hash(url), *x, *y, *w, *h));
         {
             let mut last = webview_last_state()
                 .lock()
@@ -802,237 +1302,54 @@ mod imp {
             WEBVIEW_VISIBLE.store(false, Ordering::Relaxed);
         }
 
-        let app_clone = app.clone();
-        app.run_on_java_main_thread(Box::new(move || {
-            let vm_ptr = app_clone.vm_as_ptr() as *mut jni::sys::JavaVM;
-            let act_ptr = app_clone.activity_as_ptr() as jni::sys::jobject;
-            if vm_ptr.is_null() || act_ptr.is_null() {
-                return;
+        run_on_activity_main_thread(move |env, activity| {
+            let res = (|| -> jni::errors::Result<()> {
+                let Some(cls) = load_app_class(
+                    env,
+                    activity,
+                    &WEBVIEW_HOST_CLS,
+                    "org.obsidianchat.app.OnyxWebViewHost",
+                )?
+                else {
+                    return Ok(());
+                };
+                if let Some((account_id, url, x, y, w, h)) = desired {
+                    clear_ime_view_focus_on_env(env);
+                    let j_url = env.new_string(&url)?;
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("sync"),
+                        jni_sig!("(Landroid/app/Activity;JLjava/lang/String;IIII)V"),
+                        &[
+                            JValue::Object(activity),
+                            JValue::Long(account_id as i64),
+                            JValue::Object(&j_url),
+                            JValue::Int(x),
+                            JValue::Int(y),
+                            JValue::Int(w),
+                            JValue::Int(h),
+                        ],
+                    )?;
+                } else {
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("hideAll"),
+                        jni_sig!("(Landroid/app/Activity;)V"),
+                        &[JValue::Object(activity)],
+                    )?;
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                clear_if_exception(env);
             }
-            let vm = unsafe { JavaVM::from_raw(vm_ptr) };
-            let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-                let activity = unsafe { JObject::from_raw(env, act_ptr) };
-                let res = (|| -> jni::errors::Result<()> {
-                    let mut map = webviews_map().lock().unwrap_or_else(|e| e.into_inner());
-                    let target_id = desired.as_ref().map(|d| d.0);
-
-                    // Hide all inactive WebViews
-                    for (&id, wv) in map.iter() {
-                        if target_id != Some(id) {
-                            let _ = env.call_method(
-                                wv.as_ref(),
-                                jni_str!("setVisibility"),
-                                jni_sig!("(I)V"),
-                                &[JValue::Int(8)], // View.GONE
-                            );
-                        }
-                    }
-
-                    let Some((account_id, url, x, y, w, h)) = desired else {
-                        if let Ok(cm_cls) = env.find_class(jni_str!("android/webkit/CookieManager")) {
-                            if let Ok(cm_val) = env.call_static_method(
-                                &cm_cls,
-                                jni_str!("getInstance"),
-                                jni_sig!("()Landroid/webkit/CookieManager;"),
-                                &[],
-                            ) {
-                                if let Ok(cm) = cm_val.l() {
-                                    if !cm.is_null() {
-                                        let _ = env.call_method(&cm, jni_str!("flush"), jni_sig!("()V"), &[]);
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    };
-
-                    if !map.contains_key(&account_id) {
-                        let window = env
-                            .call_method(
-                                &activity,
-                                jni_str!("getWindow"),
-                                jni_sig!("()Landroid/view/Window;"),
-                                &[],
-                            )?
-                            .l()?;
-                        let decor = env
-                            .call_method(
-                                &window,
-                                jni_str!("getDecorView"),
-                                jni_sig!("()Landroid/view/View;"),
-                                &[],
-                            )?
-                            .l()?;
-                        // android.R.id.content = 0x01020002
-                        let content = env
-                            .call_method(
-                                &decor,
-                                jni_str!("findViewById"),
-                                jni_sig!("(I)Landroid/view/View;"),
-                                &[JValue::Int(0x0102_0002)],
-                            )?
-                            .l()?;
-                        if content.is_null() {
-                            return Ok(());
-                        }
-
-                        let wv = env.new_object(
-                            jni_str!("android/webkit/WebView"),
-                            jni_sig!("(Landroid/content/Context;)V"),
-                            &[JValue::Object(&activity)],
-                        )?;
-                        let _ = env.call_method(
-                            &wv,
-                            jni_str!("setBackgroundColor"),
-                            jni_sig!("(I)V"),
-                            &[JValue::Int(0xFF0A_0C0F_u32 as i32)],
-                        );
-
-                        if let Ok(ws_val) = env.call_method(
-                            &wv,
-                            jni_str!("getSettings"),
-                            jni_sig!("()Landroid/webkit/WebSettings;"),
-                            &[],
-                        ) {
-                            if let Ok(ws) = ws_val.l() {
-                                if !ws.is_null() {
-                                    for (m, b) in [
-                                        (jni_str!("setJavaScriptEnabled"), true),
-                                        (jni_str!("setDomStorageEnabled"), true),
-                                        (jni_str!("setDatabaseEnabled"), true),
-                                        (jni_str!("setJavaScriptCanOpenWindowsAutomatically"), true),
-                                        (jni_str!("setSupportMultipleWindows"), false),
-                                        (jni_str!("setMediaPlaybackRequiresUserGesture"), false),
-                                        (jni_str!("setLoadWithOverviewMode"), true),
-                                        (jni_str!("setUseWideViewPort"), true),
-                                    ] {
-                                        let _ = env.call_method(&ws, m, jni_sig!("(Z)V"), &[JValue::Bool(b)]);
-                                    }
-                                    if let Ok(ua) = env.new_string(
-                                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-                                    ) {
-                                        let _ = env.call_method(
-                                            &ws,
-                                            jni_str!("setUserAgentString"),
-                                            jni_sig!("(Ljava/lang/String;)V"),
-                                            &[JValue::Object(&ua)],
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Ok(wvc) = env.new_object(
-                            jni_str!("android/webkit/WebViewClient"),
-                            jni_sig!("()V"),
-                            &[],
-                        ) {
-                            let _ = env.call_method(
-                                &wv,
-                                jni_str!("setWebViewClient"),
-                                jni_sig!("(Landroid/webkit/WebViewClient;)V"),
-                                &[JValue::Object(&wvc)],
-                            );
-                        }
-                        if let Ok(wcc) = env.new_object(
-                            jni_str!("android/webkit/WebChromeClient"),
-                            jni_sig!("()V"),
-                            &[],
-                        ) {
-                            let _ = env.call_method(
-                                &wv,
-                                jni_str!("setWebChromeClient"),
-                                jni_sig!("(Landroid/webkit/WebChromeClient;)V"),
-                                &[JValue::Object(&wcc)],
-                            );
-                        }
-                        if let Ok(cm_cls) = env.find_class(jni_str!("android/webkit/CookieManager")) {
-                            if let Ok(cm_val) = env.call_static_method(
-                                &cm_cls,
-                                jni_str!("getInstance"),
-                                jni_sig!("()Landroid/webkit/CookieManager;"),
-                                &[],
-                            ) {
-                                if let Ok(cm) = cm_val.l() {
-                                    if !cm.is_null() {
-                                        let _ = env.call_method(
-                                            &cm,
-                                            jni_str!("setAcceptCookie"),
-                                            jni_sig!("(Z)V"),
-                                            &[JValue::Bool(true)],
-                                        );
-                                        let _ = env.call_method(
-                                            &cm,
-                                            jni_str!("setAcceptThirdPartyCookies"),
-                                            jni_sig!("(Landroid/webkit/WebView;Z)V"),
-                                            &[JValue::Object(&wv), JValue::Bool(true)],
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        let lp = env.new_object(
-                            jni_str!("android/widget/FrameLayout$LayoutParams"),
-                            jni_sig!("(II)V"),
-                            &[JValue::Int(w.max(1)), JValue::Int(h.max(1))],
-                        )?;
-                        let _ = env.set_field(&lp, jni_str!("leftMargin"), jni_sig!("I"), JValue::Int(x.max(0)));
-                        let _ = env.set_field(&lp, jni_str!("topMargin"), jni_sig!("I"), JValue::Int(y.max(0)));
-                        let _ = env.set_field(&lp, jni_str!("gravity"), jni_sig!("I"), JValue::Int(0x33));
-                        let _ = env.call_method(
-                            &content,
-                            jni_str!("addView"),
-                            jni_sig!("(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
-                            &[JValue::Object(&wv), JValue::Object(&lp)],
-                        );
-
-                        let j_url = env.new_string(&url)?;
-                        let _ = env.call_method(
-                            &wv,
-                            jni_str!("loadUrl"),
-                            jni_sig!("(Ljava/lang/String;)V"),
-                            &[JValue::Object(&j_url)],
-                        );
-                        if let Ok(global_wv) = env.new_global_ref(&wv) {
-                            map.insert(account_id, global_wv);
-                        }
-                    }
-
-                    if let Some(wv) = map.get(&account_id) {
-                        let lp = env.new_object(
-                            jni_str!("android/widget/FrameLayout$LayoutParams"),
-                            jni_sig!("(II)V"),
-                            &[JValue::Int(w.max(1)), JValue::Int(h.max(1))],
-                        )?;
-                        let _ = env.set_field(&lp, jni_str!("leftMargin"), jni_sig!("I"), JValue::Int(x.max(0)));
-                        let _ = env.set_field(&lp, jni_str!("topMargin"), jni_sig!("I"), JValue::Int(y.max(0)));
-                        let _ = env.set_field(&lp, jni_str!("gravity"), jni_sig!("I"), JValue::Int(0x33));
-                        let _ = env.call_method(
-                            wv.as_ref(),
-                            jni_str!("setLayoutParams"),
-                            jni_sig!("(Landroid/view/ViewGroup$LayoutParams;)V"),
-                            &[JValue::Object(&lp)],
-                        );
-                        let _ = env.call_method(
-                            wv.as_ref(),
-                            jni_str!("setVisibility"),
-                            jni_sig!("(I)V"),
-                            &[JValue::Int(0)], // View.VISIBLE
-                        );
-                    }
-                    Ok(())
-                })();
-                std::mem::forget(activity);
-                res
-            });
-        }));
+        });
     }
 
     pub fn android_webview_nav(account_id: u64, action: AndroidWebNav) {
-        let Some(app) = ANDROID_APP.get() else {
+        if ANDROID_APP.get().is_none() {
             return;
-        };
+        }
         if matches!(action, AndroidWebNav::Close) {
             webview_active_set()
                 .lock()
@@ -1042,116 +1359,48 @@ mod imp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
         }
-        let app_clone = app.clone();
-        app.run_on_java_main_thread(Box::new(move || {
-            let vm_ptr = app_clone.vm_as_ptr() as *mut jni::sys::JavaVM;
-            if vm_ptr.is_null() {
-                return;
-            }
-            let vm = unsafe { JavaVM::from_raw(vm_ptr) };
-            let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-                let mut map = webviews_map().lock().unwrap_or_else(|e| e.into_inner());
-                match action {
-                    AndroidWebNav::Back => {
-                        if let Some(wv) = map.get(&account_id) {
-                            let can = env
-                                .call_method(
-                                    wv.as_ref(),
-                                    jni_str!("canGoBack"),
-                                    jni_sig!("()Z"),
-                                    &[],
-                                )?
-                                .z()
-                                .unwrap_or(false);
-                            if can {
-                                let _ = env.call_method(
-                                    wv.as_ref(),
-                                    jni_str!("goBack"),
-                                    jni_sig!("()V"),
-                                    &[],
-                                );
-                            }
-                        }
-                    }
-                    AndroidWebNav::Forward => {
-                        if let Some(wv) = map.get(&account_id) {
-                            let can = env
-                                .call_method(
-                                    wv.as_ref(),
-                                    jni_str!("canGoForward"),
-                                    jni_sig!("()Z"),
-                                    &[],
-                                )?
-                                .z()
-                                .unwrap_or(false);
-                            if can {
-                                let _ = env.call_method(
-                                    wv.as_ref(),
-                                    jni_str!("goForward"),
-                                    jni_sig!("()V"),
-                                    &[],
-                                );
-                            }
-                        }
-                    }
-                    AndroidWebNav::Reload => {
-                        if let Some(wv) = map.get(&account_id) {
-                            let _ = env.call_method(
-                                wv.as_ref(),
-                                jni_str!("reload"),
-                                jni_sig!("()V"),
-                                &[],
-                            );
-                        }
-                    }
-                    AndroidWebNav::LoadUrl(url) => {
-                        if let Some(wv) = map.get(&account_id) {
-                            let j_url = env.new_string(&url)?;
-                            let _ = env.call_method(
-                                wv.as_ref(),
-                                jni_str!("loadUrl"),
-                                jni_sig!("(Ljava/lang/String;)V"),
-                                &[JValue::Object(&j_url)],
-                            );
-                        }
-                    }
-                    AndroidWebNav::Close => {
-                        if let Some(wv) = map.remove(&account_id) {
-                            if let Ok(p_val) = env.call_method(
-                                wv.as_ref(),
-                                jni_str!("getParent"),
-                                jni_sig!("()Landroid/view/ViewParent;"),
-                                &[],
-                            ) {
-                                if let Ok(parent) = p_val.l() {
-                                    if !parent.is_null() {
-                                        let _ = env.call_method(
-                                            &parent,
-                                            jni_str!("removeView"),
-                                            jni_sig!("(Landroid/view/View;)V"),
-                                            &[JValue::Object(wv.as_ref())],
-                                        );
-                                    }
-                                }
-                            }
-                            let _ = env.call_method(
-                                wv.as_ref(),
-                                jni_str!("destroy"),
-                                jni_sig!("()V"),
-                                &[],
-                            );
-                        }
-                    }
-                }
+        let (code, url_str) = match action {
+            AndroidWebNav::Back => (0i32, String::new()),
+            AndroidWebNav::Forward => (1i32, String::new()),
+            AndroidWebNav::Reload => (2i32, String::new()),
+            AndroidWebNav::LoadUrl(url) => (3i32, url),
+            AndroidWebNav::Close => (4i32, String::new()),
+        };
+        run_on_activity_main_thread(move |env, activity| {
+            let res = (|| -> jni::errors::Result<()> {
+                let Some(cls) = load_app_class(
+                    env,
+                    activity,
+                    &WEBVIEW_HOST_CLS,
+                    "org.obsidianchat.app.OnyxWebViewHost",
+                )?
+                else {
+                    return Ok(());
+                };
+                let j_url = env.new_string(&url_str)?;
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("navigate"),
+                    jni_sig!("(Landroid/app/Activity;JILjava/lang/String;)V"),
+                    &[
+                        JValue::Object(activity),
+                        JValue::Long(account_id as i64),
+                        JValue::Int(code),
+                        JValue::Object(&j_url),
+                    ],
+                )?;
                 Ok(())
-            });
-        }));
+            })();
+            if res.is_err() {
+                clear_if_exception(env);
+            }
+        });
     }
 
     pub fn android_webview_close_all() {
-        let Some(app) = ANDROID_APP.get() else {
+        if ANDROID_APP.get().is_none() {
             return;
-        };
+        }
         WEBVIEW_VISIBLE.store(false, Ordering::Relaxed);
         webview_active_set()
             .lock()
@@ -1160,38 +1409,29 @@ mod imp {
         *webview_last_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        let app_clone = app.clone();
-        app.run_on_java_main_thread(Box::new(move || {
-            let vm_ptr = app_clone.vm_as_ptr() as *mut jni::sys::JavaVM;
-            if vm_ptr.is_null() {
-                return;
-            }
-            let vm = unsafe { JavaVM::from_raw(vm_ptr) };
-            let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-                let mut map = webviews_map().lock().unwrap_or_else(|e| e.into_inner());
-                for (_, wv) in map.drain() {
-                    if let Ok(p_val) = env.call_method(
-                        wv.as_ref(),
-                        jni_str!("getParent"),
-                        jni_sig!("()Landroid/view/ViewParent;"),
-                        &[],
-                    ) {
-                        if let Ok(parent) = p_val.l() {
-                            if !parent.is_null() {
-                                let _ = env.call_method(
-                                    &parent,
-                                    jni_str!("removeView"),
-                                    jni_sig!("(Landroid/view/View;)V"),
-                                    &[JValue::Object(wv.as_ref())],
-                                );
-                            }
-                        }
-                    }
-                    let _ = env.call_method(wv.as_ref(), jni_str!("destroy"), jni_sig!("()V"), &[]);
-                }
+        run_on_activity_main_thread(|env, activity| {
+            let res = (|| -> jni::errors::Result<()> {
+                let Some(cls) = load_app_class(
+                    env,
+                    activity,
+                    &WEBVIEW_HOST_CLS,
+                    "org.obsidianchat.app.OnyxWebViewHost",
+                )?
+                else {
+                    return Ok(());
+                };
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("closeAll"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                )?;
                 Ok(())
-            });
-        }));
+            })();
+            if res.is_err() {
+                clear_if_exception(env);
+            }
+        });
     }
 
     // ---------- Native Android Audio Playback, Mic Recording & Push Notifications ----------
@@ -1707,13 +1947,69 @@ mod imp {
             clear_if_exception(env);
         });
     }
+
+    pub fn render_emoji_rgba(cluster: &str, size_px: u32) -> Option<egui::ColorImage> {
+        let app = ANDROID_APP.get()?;
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return None;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut decoded: Option<egui::ColorImage> = None;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let res = (|| -> jni::errors::Result<Option<egui::ColorImage>> {
+                let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &EMOJI_RENDERER_CLS,
+                    "org.obsidianchat.app.OnyxEmojiRenderer",
+                )?
+                else {
+                    return Ok(None);
+                };
+                let j_cluster = env.new_string(cluster)?;
+                let arr_obj = env
+                    .call_static_method(
+                        &cls,
+                        jni_str!("renderEmojiRgba"),
+                        jni_sig!("(Ljava/lang/String;I)[B"),
+                        &[JValue::Object(&j_cluster), JValue::Int(size_px as i32)],
+                    )?
+                    .l()?;
+                if arr_obj.is_null() {
+                    return Ok(None);
+                }
+                let arr = env.cast_local::<JByteArray>(arr_obj)?;
+                let bytes = env.convert_byte_array(&arr)?;
+                Ok(parse_rgba_blob(&bytes))
+            })();
+            match res {
+                Ok(img) => decoded = img,
+                Err(_) => clear_if_exception(env),
+            }
+            std::mem::forget(activity);
+            Ok(())
+        });
+        decoded
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 mod imp {
     use super::AndroidWebNav;
 
+    pub fn register_egui_ctx(_ctx: egui::Context) {}
+    pub fn install_android_system_fonts(_ctx: &egui::Context) {}
+    pub fn drain_ime_events(_raw_input: &mut egui::RawInput) {}
     pub fn sync_soft_keyboard(_wants_keyboard: bool) {}
+    pub fn sync_soft_keyboard_focus(_wants_keyboard: bool, _focused_id: Option<u64>) {}
+    pub fn sync_ime_text(_text: &str, _cursor_utf16: usize) {}
+    pub fn ensure_keyboard_visible() {}
+    pub fn render_emoji_rgba(_cluster: &str, _size_px: u32) -> Option<egui::ColorImage> {
+        None
+    }
     pub fn safe_insets_dp(_pixels_per_point: f32) -> (f32, f32) {
         (0.0, 0.0)
     }
@@ -1763,7 +2059,81 @@ pub use imp::{
     acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
     android_notify_message, android_record_cancel, android_record_start, android_record_stop,
     android_webview_close_all, android_webview_is_running, android_webview_nav,
-    android_webview_sync, copy_and_open_whatsapp, copy_to_clipboard, open_url,
-    open_whatsapp_directly, release_pairing_wake_lock, safe_insets_dp, start_pairing_keepalive,
-    stop_pairing_keepalive, sync_soft_keyboard,
+    android_webview_sync, copy_and_open_whatsapp, copy_to_clipboard, drain_ime_events,
+    ensure_keyboard_visible, install_android_system_fonts, open_url, open_whatsapp_directly,
+    register_egui_ctx, release_pairing_wake_lock, render_emoji_rgba, safe_insets_dp,
+    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard,
+    sync_soft_keyboard_focus,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_ime_event, parse_rgba_blob};
+
+    #[test]
+    fn parses_android_emoji_rgba_blob() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&2u32.to_be_bytes());
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        blob.extend_from_slice(&[255, 128, 0, 255, 10, 20, 30, 200]);
+
+        let img = parse_rgba_blob(&blob).expect("valid RGBA blob should decode");
+        assert_eq!(img.size, [2, 1]);
+        assert_eq!(
+            img.pixels[0],
+            egui::Color32::from_rgba_unmultiplied(255, 128, 0, 255)
+        );
+        assert_eq!(
+            img.pixels[1],
+            egui::Color32::from_rgba_unmultiplied(10, 20, 30, 200)
+        );
+
+        assert!(parse_rgba_blob(&[0, 0, 0, 1]).is_none());
+        assert!(parse_rgba_blob(&[0, 0, 0, 0, 0, 0, 0, 1]).is_none());
+        assert!(parse_rgba_blob(&blob[..blob.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn decodes_turkish_and_multilingual_ime_events() {
+        let turkish = "çğıİöşüÇĞIİÖŞÜ — Merhaba!";
+        assert_eq!(
+            decode_ime_event(1, 0, 0, "şğ".to_owned()),
+            Some(egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "şğ".to_owned(),
+                active_range_chars: None,
+            }))
+        );
+        assert_eq!(
+            decode_ime_event(2, 0, 0, turkish.to_owned()),
+            Some(egui::Event::Ime(egui::ImeEvent::Commit(turkish.to_owned())))
+        );
+        assert_eq!(
+            decode_ime_event(3, 2, 1, String::new()),
+            Some(egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                before_chars: 2,
+                after_chars: 1,
+            }))
+        );
+        assert_eq!(decode_ime_event(3, 0, 0, String::new()), None);
+        assert_eq!(
+            decode_ime_event(4, 1, 0, String::new()),
+            Some(egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+        );
+        assert_eq!(
+            decode_ime_event(4, 3, 0, String::new()),
+            Some(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+        );
+    }
+}

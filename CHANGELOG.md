@@ -2,6 +2,17 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.0.3
+
+### What's New, Fixed & Optimized
+- **Android Multilingual Keyboard, Dictionary & Predictions**: Added a native Android `InputConnection` bridge (`OnyxImeView`) supporting Turkish (`ç ğ ı İ ö ş ü`) and other non-English keyboards, swipe typing, live dictionary suggestions, autocorrect, next-word prediction, single-tap full emoji-cluster Backspace, tap-to-reopen keyboard, and Android system fallback fonts.
+- **Android Full-Color Native Emojis**: Added `OnyxEmojiRenderer` using Android's system graphics engine so modern COLRv1 (`NotoColorEmoji`) and Samsung/OEM emojis, flags, skin tones, and ZWJ sequences render in full color everywhere.
+- **Android Embedded Web Apps Fixed**: Hosted Android `WebView`s (Teams, Messenger, Telegram, Discord, Slack, Instagram, Google Messages, Custom Web Apps) in a hardware-accelerated `WindowManager` sub-window (`OnyxWebViewHost`) above the OpenGL surface with Back/Reload/Home header controls and anti-redirect protection.
+- **WhatsApp & Beeper UX Polish**: Added a 180+ categorized/searchable/recent emoji picker (English & Turkish search), `:shortcode:` inline autocomplete, `+` any-emoji reactions, wrapped multi-line draft & poll emojis, Enter-for-newline toggle on phones, tap-a-message action menu on phones, floating jump-to-bottom button, unread messages divider, and Beeper-style "Direct Messages Only (Mute Groups)" mode.
+- **Performance, Memory & CI Release Fixes**: Fixed GitHub Actions Android APK builds across JDK 8–21, added zero-allocation emoji/search fast-paths and conversation scroll optimization, and capped emoji/link-preview/GIF caches to keep RAM and VRAM lean.
+
+---
+
 ## v2.0.2
 
 ### What's Fixed

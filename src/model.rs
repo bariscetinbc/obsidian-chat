@@ -218,10 +218,22 @@ pub struct AppSettings {
     pub whisper_api_url: String,
     #[serde(default)]
     pub whisper_api_key: String,
+
+    // Emoji, Notifications & Mobile Chat UX
+    #[serde(default = "default_enter_to_send")]
+    pub enter_to_send: bool,
+    #[serde(default)]
+    pub mute_groups_only: bool,
+    #[serde(default)]
+    pub recent_emojis: Vec<String>,
 }
 
 fn default_translate_lang() -> String {
     "en".to_owned()
+}
+
+fn default_enter_to_send() -> bool {
+    !cfg!(target_os = "android")
 }
 
 impl Default for AppSettings {
@@ -275,6 +287,10 @@ impl Default for AppSettings {
             translate_target_lang: default_translate_lang(),
             whisper_api_url: String::new(),
             whisper_api_key: String::new(),
+
+            enter_to_send: default_enter_to_send(),
+            mute_groups_only: false,
+            recent_emojis: Vec::new(),
         }
     }
 }

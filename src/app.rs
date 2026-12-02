@@ -295,6 +295,11 @@ pub struct ObsidianApp {
     pub status_compose_input: String,
     pub status_bg_index: usize,
     pub emoji_picker_tab: usize,
+    pub emoji_search_query: String,
+    pub emoji_category_idx: usize,
+    pub emoji_react_target_msg: Option<u64>,
+    pub open_chat_unread_divider: Option<(u64, u64, usize)>,
+    pub force_scroll_to_bottom_chat: Option<u64>,
     pub backup_password_input: String,
     pub backup_restore_password_input: String,
     pub pending_encrypted_backup_path: Option<PathBuf>,
@@ -645,6 +650,11 @@ impl ObsidianApp {
             status_compose_input: String::new(),
             status_bg_index: 0,
             emoji_picker_tab: 0,
+            emoji_search_query: String::new(),
+            emoji_category_idx: 0,
+            emoji_react_target_msg: None,
+            open_chat_unread_divider: None,
+            force_scroll_to_bottom_chat: None,
             backup_password_input: String::new(),
             backup_restore_password_input: String::new(),
             pending_encrypted_backup_path: None,
@@ -3220,6 +3230,16 @@ impl ObsidianApp {
         if !self.settings.notifications_enabled || self.settings.global_mute {
             return;
         }
+        if self.settings.mute_groups_only
+            && self
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                .is_some_and(|c| c.is_group)
+        {
+            return;
+        }
         if self.settings.notify_hide_when_locked && self.locked {
             return;
         }
@@ -3354,6 +3374,7 @@ impl ObsidianApp {
                     None
                 } else {
                     c.draft.clear();
+                    crate::android_bridge::sync_ime_text("", 0);
                     Some((c.name.clone(), body))
                 }
             });
@@ -4174,6 +4195,7 @@ impl ObsidianApp {
                 return;
             };
             chat.draft.clear();
+            crate::android_bridge::sync_ime_text("", 0);
             if is_live_connected {
                 live_target = chat.wa_jid.clone();
             }
@@ -4791,6 +4813,9 @@ impl ObsidianApp {
             let mut got = false;
             while let Ok((url, prev)) = rx.try_recv() {
                 self.link_preview_inflight.remove(&url);
+                if self.link_previews.len() >= 256 {
+                    self.link_previews.clear();
+                }
                 self.link_previews.insert(url, prev);
                 got = true;
             }
@@ -4888,6 +4913,9 @@ impl ObsidianApp {
             loop {
                 match rx.try_recv() {
                     Ok((url, path)) => {
+                        if self.gif_thumb_paths.len() >= 200 {
+                            self.gif_thumb_paths.clear();
+                        }
                         self.gif_thumb_paths.insert(url, path);
                         got = true;
                     }
@@ -5660,6 +5688,7 @@ impl ObsidianApp {
         let mut details_req: Option<(u64, String, Option<String>, bool)> = None;
         let mut chat_changed = false;
         let mut slide_dir = 1.0_f32;
+        let mut unread_divider: Option<(u64, u64, usize)> = None;
         let account_id = self.active_account_id;
         let is_connected = self.link_status(account_id).is_connected();
         let send_receipts = self.settings.send_read_receipts && is_connected;
@@ -5698,8 +5727,18 @@ impl ObsidianApp {
                         }
                     }
                 }
+                if chat.unread_count > 0 {
+                    let unread = chat.unread_count;
+                    let first_idx = chat.messages.len().saturating_sub(unread);
+                    if let Some(first_msg) = chat.messages.get(first_idx) {
+                        unread_divider = Some((chat_id, first_msg.id, unread));
+                    }
+                }
                 chat.unread_count = 0;
             }
+        }
+        if unread_divider.is_some() || chat_changed {
+            self.open_chat_unread_divider = unread_divider;
         }
         if chat_changed {
             self.chat_anim_start = self.last_time_sec;
@@ -5731,7 +5770,18 @@ impl ObsidianApp {
         self.replying_to = None;
         self.editing_message_id = None;
         self.emoji_picker_open = false;
+        self.emoji_react_target_msg = None;
         self.attach_menu_open = false;
+        self.dirty = true;
+    }
+
+    pub fn record_recent_emoji(&mut self, emoji: &str) {
+        if emoji.is_empty() {
+            return;
+        }
+        self.settings.recent_emojis.retain(|e| e != emoji);
+        self.settings.recent_emojis.insert(0, emoji.to_owned());
+        self.settings.recent_emojis.truncate(24);
         self.dirty = true;
     }
 
@@ -5773,6 +5823,7 @@ impl ObsidianApp {
                 return;
             }
             chat.draft.clear();
+            crate::android_bridge::sync_ime_text("", 0);
 
             if let Some(edit_id) = editing_id {
                 if let Some(existing) = chat.messages.iter_mut().find(|m| m.id == edit_id) {
@@ -5866,6 +5917,7 @@ impl ObsidianApp {
                 });
             }
         }
+        self.open_chat_unread_divider = None;
         self.dirty = true;
     }
 

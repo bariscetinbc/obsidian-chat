@@ -10,7 +10,11 @@ NDK_DIR="$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)"
 export ANDROID_NDK_ROOT="$NDK_DIR"
 export ANDROID_NDK_HOME="$NDK_DIR"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
-JAVA_BIN="$(dirname "$(find /usr/lib/jvm "$HOME" /opt -maxdepth 5 -type f -name javac 2>/dev/null | head -n 1)")"
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
+    JAVA_BIN="$JAVA_HOME/bin"
+else
+    JAVA_BIN="$(dirname "$(find /usr/lib/jvm "$HOME" /opt -maxdepth 5 -type f -name javac 2>/dev/null | sort -V | tail -n 1)")"
+fi
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 
@@ -27,8 +31,8 @@ BUILD_DIR="$APP_DIR/target/android-apk-build"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
-"$JAVA_BIN/javac" --release 8 -classpath "$ANDROID_JAR" -d "$BUILD_DIR/classes" \
-    "$APP_DIR/android/java/org/obsidianchat/app/PairingKeepAliveService.java"
+mapfile -t JAVA_FILES < <(find "$APP_DIR/android/java" -name '*.java' | sort)
+"$JAVA_BIN/javac" -source 1.8 -target 1.8 -Xlint:-options -classpath "$ANDROID_JAR" -d "$BUILD_DIR/classes" "${JAVA_FILES[@]}"
 
 mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name '*.class')
 "$BUILD_TOOLS/d8" --min-api 24 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
@@ -40,8 +44,8 @@ mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name '*.class')
     --manifest "$APP_DIR/android/AndroidManifest.xml" \
     --min-sdk-version 24 \
     --target-sdk-version 34 \
-    --version-code 20000200 \
-    --version-name 2.0.2 \
+    --version-code 20000300 \
+    --version-name 2.0.3 \
     -o "$BUILD_DIR/unaligned.apk" \
     "$BUILD_DIR/res.zip"
 

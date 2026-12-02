@@ -22,6 +22,10 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     let _ = eframe::run_native(
         "OnyxHub",
         options,
-        Box::new(|_cc| Ok(Box::new(app::ObsidianApp::new(None)))),
+        Box::new(|cc| {
+            android_bridge::register_egui_ctx(cc.egui_ctx.clone());
+            android_bridge::install_android_system_fonts(&cc.egui_ctx);
+            Ok(Box::new(app::ObsidianApp::new(None)))
+        }),
     );
 }

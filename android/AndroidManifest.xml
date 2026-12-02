@@ -19,6 +19,7 @@
         android:label="OnyxHub"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.ObsidianChat"
+        android:hardwareAccelerated="true"
         android:hasCode="true"
         android:extractNativeLibs="true"
         android:debuggable="false">
