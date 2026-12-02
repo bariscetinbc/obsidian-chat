@@ -1,4 +1,4 @@
-# Obsidian Chat
+# OnyxHub
 
 A darker native desktop multi-account messaging client built in Rust (`eframe`/`egui`) combining a pitch-dark obsidian interface with isolated multi-account support.
 
@@ -30,6 +30,6 @@ cargo build --release
 
 ## License
 
-Copyright (C) 2026 Obsidian Chat Contributors
+Copyright (C) 2026 OnyxHub Contributors
 
 This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version. See [LICENSE](LICENSE) for details.

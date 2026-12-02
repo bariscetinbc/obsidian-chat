@@ -81,7 +81,7 @@ public final class PairingKeepAliveService extends Service {
 
         builder
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Obsidian Chat — Linking WhatsApp")
+            .setContentTitle("OnyxHub — Linking WhatsApp")
             .setContentText("Keeping connection active while you confirm in WhatsApp…")
             .setOngoing(true);
 

@@ -602,7 +602,7 @@ impl ObsidianApp {
             notif_hub: None,
             force_quit: false,
             window_focused: true,
-            last_window_title: "Obsidian Chat".to_owned(),
+            last_window_title: "OnyxHub".to_owned(),
 
             live,
             link_statuses: HashMap::new(),
@@ -698,8 +698,7 @@ impl ObsidianApp {
                 LogEntry {
                     time: now_hhmm(),
                     level: "INFO",
-                    message: "Obsidian Chat initialized with native live WhatsApp engine."
-                        .to_owned(),
+                    message: "OnyxHub initialized with native live WhatsApp engine.".to_owned(),
                 },
                 LogEntry {
                     time: now_hhmm(),
@@ -1059,7 +1058,7 @@ impl ObsidianApp {
         self.log(
             "INFO",
             format!(
-                "Opened {} '{}' embedded inside Obsidian Chat.",
+                "Opened {} '{}' embedded inside OnyxHub.",
                 provider.label(),
                 acc_name
             ),
@@ -2140,13 +2139,15 @@ impl ObsidianApp {
                             }
                             self.dirty = true;
                         }
-                    } else if let Some(live) = &self.live {
-                        live.send(LiveCommand::FetchContactDetails {
-                            account_id,
-                            jid: group_jid,
-                            alt_jid: None,
-                            is_group: true,
-                        });
+                    } else if !group_jid.is_empty() && group_jid.ends_with("@g.us") {
+                        if let Some(live) = &self.live {
+                            live.send(LiveCommand::FetchContactDetails {
+                                account_id,
+                                jid: group_jid,
+                                alt_jid: None,
+                                is_group: true,
+                            });
+                        }
                     }
                     self.push_toast("Group Updated", message, "Groups");
                 }
@@ -3228,7 +3229,7 @@ impl ObsidianApp {
         let title = if self.settings.notify_show_name {
             format!("{sender} · {acc_name}")
         } else {
-            format!("Obsidian Chat · {acc_name}")
+            format!("OnyxHub · {acc_name}")
         };
         let body = if self.settings.notify_show_preview {
             preview.to_owned()
@@ -3591,7 +3592,7 @@ impl ObsidianApp {
         };
         let _ = std::fs::create_dir_all(&dir);
         let ts = chrono::Local::now().format("%Y-%m-%d-%H%M");
-        let fname = format!("obsidian-chat-backup-{ts}.json");
+        let fname = format!("onyxhub-backup-{ts}.json");
         let full = dir.join(&fname);
         match serde_json::to_string_pretty(&state) {
             Ok(json) => match std::fs::write(&full, json.as_bytes()) {
@@ -3740,7 +3741,7 @@ impl ObsidianApp {
             Err(e) => {
                 self.push_toast(
                     "Invalid Backup File",
-                    format!("Selected file is not a valid Obsidian Chat backup ({e})."),
+                    format!("Selected file is not a valid OnyxHub backup ({e})."),
                     "Backup",
                 );
             }
@@ -3777,7 +3778,7 @@ impl ObsidianApp {
         };
         let _ = std::fs::create_dir_all(&dir);
         let ts = chrono::Local::now().format("%Y-%m-%d-%H%M");
-        let fname = format!("obsidian-chat-backup-{ts}.obsbackup");
+        let fname = format!("onyxhub-backup-{ts}.obsbackup");
         let full = dir.join(&fname);
         match serde_json::to_vec(&state) {
             Ok(json) => match encrypt_backup_bytes(&json, &password) {
@@ -3886,7 +3887,7 @@ impl ObsidianApp {
         let Ok(raw) = String::from_utf8(bytes) else {
             self.push_toast(
                 "Invalid Backup File",
-                "Selected file is neither valid JSON nor an Obsidian encrypted backup.",
+                "Selected file is neither valid JSON nor an OnyxHub encrypted backup.",
                 "Backup",
             );
             return;
@@ -5008,7 +5009,7 @@ impl ObsidianApp {
                             self.log("INFO", format!("New release available: {latest_tag}"));
                             self.push_toast(
                                 "Update Available",
-                                format!("Obsidian Chat {latest_tag} is ready on GitHub."),
+                                format!("OnyxHub {latest_tag} is ready on GitHub."),
                                 "System",
                             );
                         }
@@ -5017,7 +5018,7 @@ impl ObsidianApp {
                                 self.push_toast(
                                     "Up to Date",
                                     format!(
-                                        "Obsidian Chat v{} is up to date ({latest_tag}).",
+                                        "OnyxHub v{} is up to date ({latest_tag}).",
                                         env!("CARGO_PKG_VERSION")
                                     ),
                                     "System",
@@ -5943,7 +5944,7 @@ impl ObsidianApp {
             .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
             .map(|c| {
                 let mut out = Vec::with_capacity(c.messages.len() + 4);
-                out.push(format!("Obsidian Chat Export — {}", c.name));
+                out.push(format!("OnyxHub Export — {}", c.name));
                 out.push(format!("Messages exported: {}", c.messages.len()));
                 out.push(String::new());
                 for m in &c.messages {
@@ -7026,6 +7027,7 @@ impl ObsidianApp {
             if let (Some(jid), Some(live)) = (target_jid, &self.live) {
                 live.send(LiveCommand::SendLocation {
                     account_id: acc_id,
+                    local_msg_id: msg_id,
                     jid,
                     lat,
                     lon,
@@ -7101,6 +7103,7 @@ impl ObsidianApp {
             if let (Some(jid), Some(live)) = (target_jid, &self.live) {
                 live.send(LiveCommand::SendSticker {
                     account_id: acc_id,
+                    local_msg_id: msg_id,
                     jid,
                     file_path: path,
                 });

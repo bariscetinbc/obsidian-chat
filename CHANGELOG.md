@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to **Obsidian Chat** are documented in this file.
+All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
+
+## v2.0.1
+
+### What's New & Fixed
+- **Rebranded to OnyxHub**: Updated desktop window titles, notifications, system tray menus, backups, WhatsApp linked-device names, settings, release workflow, and Android launcher label to **OnyxHub**.
+- **Full-Bleed Embedded Web Apps**: Removed the top web-app toolbar and address bar so Teams, Telegram, Discord, Slack, Messenger, Instagram, Google Messages, and custom web apps blend seamlessly with WhatsApp (right-click any account icon on the rail or press `Ctrl+R`/`F5` to reload and `Alt+Left`/`Alt+Right` to navigate).
+- **Full-Color Emojis Everywhere in Chats**: Group/contact headers, group sender names, quoted reply authors, the Contact/Group Info drawer, and Split-Screen view now render full-color emojis instead of fallback boxes.
+- **Code Review Reliability & Security Fixes**: Fixed outgoing poll vote double-counting, added delivery receipts for sent locations and stickers, capped poll-secret memory, scoped disappearing timers to group chats with a two-step Leave Group confirmation, hardened backup/translation/transcription error handling, and fixed Android `MediaPlayer`/`MediaRecorder` cleanup plus live playback status detection.
+
+---
 
 ## v2.0.0
 

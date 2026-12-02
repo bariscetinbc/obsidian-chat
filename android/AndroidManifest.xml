@@ -16,7 +16,7 @@
     </queries>
 
     <application
-        android:label="Obsidian Chat"
+        android:label="OnyxHub"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.ObsidianChat"
         android:hasCode="true"

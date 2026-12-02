@@ -79,7 +79,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         );
 
                         ui.label(
-                            RichText::new(format!("Obsidian Chat · {acc_name}"))
+                            RichText::new(format!("OnyxHub · {acc_name}"))
                                 .size(22.0)
                                 .strong()
                                 .color(palette.text),

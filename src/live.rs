@@ -547,6 +547,7 @@ pub enum LiveCommand {
     },
     SendLocation {
         account_id: u64,
+        local_msg_id: u64,
         jid: String,
         lat: f64,
         lon: f64,
@@ -555,6 +556,7 @@ pub enum LiveCommand {
     },
     SendSticker {
         account_id: u64,
+        local_msg_id: u64,
         jid: String,
         file_path: PathBuf,
     },
@@ -1994,6 +1996,9 @@ impl LiveManager {
                                                 let creator_jid = created.creator().to_string();
                                                 let secret = created.secret().as_bytes().to_vec();
                                                 if let Ok(mut guard) = poll_secrets.lock() {
+                                                    if guard.len() > 256 {
+                                                        guard.clear();
+                                                    }
                                                     guard.insert(
                                                         wa_id.clone(),
                                                         (
@@ -2081,6 +2086,7 @@ impl LiveManager {
                             }
                             LiveCommand::SendLocation {
                                 account_id,
+                                local_msg_id,
                                 jid,
                                 lat,
                                 lon,
@@ -2102,21 +2108,36 @@ impl LiveManager {
                                         loc.address = address;
                                         let mut wa_msg = wa::Message::default();
                                         wa_msg.location_message = MessageField::some(loc);
-                                        if let Err(err) = client.send_message(target, wa_msg).await {
-                                            emit(
+                                        match client.send_message(target, wa_msg).await {
+                                            Ok(res) => emit(
                                                 &tx,
                                                 &wk,
-                                                LiveEvent::Log {
-                                                    level: "WARN",
-                                                    message: format!("Send location failed: {err}"),
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: Some(res.message_id.to_string()),
+                                                    ok: true,
+                                                    error: None,
                                                 },
-                                            );
+                                            ),
+                                            Err(err) => emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: None,
+                                                    ok: false,
+                                                    error: Some(err.to_string()),
+                                                },
+                                            ),
                                         }
                                     });
                                 }
                             }
                             LiveCommand::SendSticker {
                                 account_id,
+                                local_msg_id,
                                 jid,
                                 file_path,
                             } => {
@@ -2129,6 +2150,20 @@ impl LiveManager {
                                             return;
                                         };
                                         let Ok(bytes) = tokio::fs::read(&file_path).await else {
+                                            emit(
+                                                &tx,
+                                                &wk,
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: None,
+                                                    ok: false,
+                                                    error: Some(
+                                                        "Could not read cached sticker file."
+                                                            .to_owned(),
+                                                    ),
+                                                },
+                                            );
                                             return;
                                         };
                                         let file_len = bytes.len() as u64;
@@ -2155,27 +2190,42 @@ impl LiveManager {
                                                 sm.is_animated = Some(false);
                                                 let mut wa_msg = wa::Message::default();
                                                 wa_msg.sticker_message = MessageField::some(sm);
-                                                if let Err(err) =
-                                                    client.send_message(target, wa_msg).await
-                                                {
-                                                    emit(
+                                                match client.send_message(target, wa_msg).await {
+                                                    Ok(res) => emit(
                                                         &tx,
                                                         &wk,
-                                                        LiveEvent::Log {
-                                                            level: "WARN",
-                                                            message: format!(
-                                                                "Send sticker failed: {err}"
-                                                            ),
+                                                        LiveEvent::MessageSent {
+                                                            account_id,
+                                                            local_msg_id,
+                                                            wa_id: Some(res.message_id.to_string()),
+                                                            ok: true,
+                                                            error: None,
                                                         },
-                                                    );
+                                                    ),
+                                                    Err(err) => emit(
+                                                        &tx,
+                                                        &wk,
+                                                        LiveEvent::MessageSent {
+                                                            account_id,
+                                                            local_msg_id,
+                                                            wa_id: None,
+                                                            ok: false,
+                                                            error: Some(err.to_string()),
+                                                        },
+                                                    ),
                                                 }
                                             }
                                             Err(err) => emit(
                                                 &tx,
                                                 &wk,
-                                                LiveEvent::Log {
-                                                    level: "WARN",
-                                                    message: format!("Sticker upload failed: {err}"),
+                                                LiveEvent::MessageSent {
+                                                    account_id,
+                                                    local_msg_id,
+                                                    wa_id: None,
+                                                    ok: false,
+                                                    error: Some(format!(
+                                                        "Sticker upload failed: {err}"
+                                                    )),
                                                 },
                                             ),
                                         }
@@ -2436,21 +2486,26 @@ impl LiveManager {
                                                 );
                                             }
                                             GroupAdminOp::SetDisappearing(secs) => {
-                                                let msg = match client
-                                                    .groups()
-                                                    .set_ephemeral(gjid.clone(), secs)
-                                                    .await
-                                                {
-                                                    Ok(()) => if secs == 0 {
-                                                        "Disappearing messages turned off."
-                                                            .to_owned()
-                                                    } else {
-                                                        "Disappearing messages timer updated."
-                                                            .to_owned()
-                                                    },
-                                                    Err(e) => format!(
-                                                        "Could not update disappearing timer: {e}"
-                                                    ),
+                                                let msg = if !group_jid.ends_with("@g.us") {
+                                                    "Disappearing timer is only supported on group chats."
+                                                        .to_owned()
+                                                } else {
+                                                    match client
+                                                        .groups()
+                                                        .set_ephemeral(gjid.clone(), secs)
+                                                        .await
+                                                    {
+                                                        Ok(()) => if secs == 0 {
+                                                            "Disappearing messages turned off."
+                                                                .to_owned()
+                                                        } else {
+                                                            "Disappearing messages timer updated."
+                                                                .to_owned()
+                                                        },
+                                                        Err(e) => format!(
+                                                            "Could not update disappearing timer: {e}"
+                                                        ),
+                                                    }
                                                 };
                                                 emit(
                                                     &tx,
@@ -2659,9 +2714,9 @@ fn zapfast_device_name() -> String {
         .unwrap_or_default();
     let host = host.trim();
     if host.is_empty() {
-        "Obsidian Chat".to_owned()
+        "OnyxHub".to_owned()
     } else {
-        format!("Obsidian Chat ({host})")
+        format!("OnyxHub ({host})")
     }
 }
 
@@ -3052,6 +3107,9 @@ impl EventHandler for BridgeEventHandler {
                                 }
                                 if !sp.secret.is_empty() && !wa_id.is_empty() {
                                     if let Ok(mut guard) = self.poll_secrets.lock() {
+                                        if guard.len() > 256 {
+                                            guard.clear();
+                                        }
                                         guard.insert(
                                             wa_id.clone(),
                                             (creator, sp.secret.clone(), sp.options.clone()),
@@ -3347,7 +3405,7 @@ impl EventHandler for BridgeEventHandler {
                                                 chat_jid: chat_jid.clone(),
                                                 poll_msg_id: poll_id,
                                                 voter_jid: if outgoing {
-                                                    "You".to_owned()
+                                                    "me".to_owned()
                                                 } else {
                                                     voter_primary
                                                 },
@@ -3485,6 +3543,9 @@ impl EventHandler for BridgeEventHandler {
                         sp.creator_jid = Some(sender_jid_str.clone());
                         if !sp.secret.is_empty() && !wa_id.is_empty() {
                             if let Ok(mut guard) = self.poll_secrets.lock() {
+                                if guard.len() > 256 {
+                                    guard.clear();
+                                }
                                 guard.insert(
                                     wa_id.clone(),
                                     (
@@ -4585,7 +4646,7 @@ pub fn self_test_live_qr() -> Result<String, String> {
             .with_backend(store)
             .with_device_props(
                 DevicePropsOverride::new()
-                    .with_os("Obsidian Chat")
+                    .with_os("OnyxHub")
                     .with_platform_type(wa::device_props::PlatformType::DESKTOP),
             )
             .with_event_handler(TestHandler(tx))

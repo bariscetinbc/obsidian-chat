@@ -966,7 +966,7 @@ impl TeamsManager {
                 Err(err) => {
                     self.last_error.insert(
                         account_id,
-                        format!("Could not embed web view inside Obsidian Chat: {err}"),
+                        format!("Could not embed web view inside OnyxHub: {err}"),
                     );
                     self.active_visible_id = None;
                 }

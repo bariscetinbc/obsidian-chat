@@ -1026,7 +1026,7 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 );
                 if let Some(hub) = &app.notif_hub {
                     hub.notify(
-                        "Obsidian Chat · Notifications Active".to_owned(),
+                        "OnyxHub · Notifications Active".to_owned(),
                         "Desktop notifications with inline reply are ready.".to_owned(),
                         Some((aid, cid)),
                         "Type a quick reply…".to_owned(),
@@ -1040,7 +1040,7 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 );
                 if let Some(hub) = &app.notif_hub {
                     hub.notify(
-                        "Obsidian Chat · Notifications Active".to_owned(),
+                        "OnyxHub · Notifications Active".to_owned(),
                         "Desktop notification banners are enabled.".to_owned(),
                         None,
                         String::new(),
@@ -1091,7 +1091,7 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui,
             palette,
             "Show system tray icon",
-            "Display the Obsidian Messages icon and quick menu in the desktop status bar.",
+            "Display the OnyxHub icon and quick menu in the desktop status bar.",
             &mut app.settings.show_tray_icon,
             &mut app.dirty,
         );
@@ -1099,7 +1099,7 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui,
             palette,
             "Minimize to tray when clicking X",
-            "Keep Obsidian Chat running in the background instead of closing when you click the window close button.",
+            "Keep OnyxHub running in the background instead of closing when you click the window close button.",
             &mut app.settings.close_to_tray,
             &mut app.dirty,
         );
@@ -1109,8 +1109,8 @@ fn page_system_tray(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             toggle_row(
                 ui,
                 palette,
-                "Launch Obsidian Chat on login",
-                "Automatically start Obsidian Chat in the background when you sign in to your computer.",
+                "Launch OnyxHub on login",
+                "Automatically start OnyxHub in the background when you sign in to your computer.",
                 &mut app.settings.start_on_login,
                 &mut app.dirty,
             );
@@ -1132,7 +1132,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             ui,
             palette,
             "Require passcode on launch",
-            "Lock the workspace behind a local passcode when Obsidian Chat starts.",
+            "Lock the workspace behind a local passcode when OnyxHub starts.",
             &mut app.settings.app_lock_enabled,
             &mut app.dirty,
         );
@@ -1411,9 +1411,9 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
 }
 
 fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "About Obsidian Chat", |ui| {
+    settings_card(ui, palette, "About OnyxHub", |ui| {
         ui.label(
-            RichText::new(concat!("Obsidian Chat v", env!("CARGO_PKG_VERSION")))
+            RichText::new(concat!("OnyxHub v", env!("CARGO_PKG_VERSION")))
                 .size(15.0)
                 .strong()
                 .color(palette.text),

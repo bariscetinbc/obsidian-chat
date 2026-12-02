@@ -261,7 +261,7 @@ impl Default for AppSettings {
             show_tray_icon: true,
             start_on_login: false,
 
-            download_folder: "~/Downloads/ObsidianChat".to_owned(),
+            download_folder: "~/Downloads/OnyxHub".to_owned(),
             webview_proxy_url: String::new(),
             app_lock_enabled: false,
             app_lock_pin: "1234".to_owned(),

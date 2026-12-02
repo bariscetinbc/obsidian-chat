@@ -20,7 +20,7 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
         ..Default::default()
     };
     let _ = eframe::run_native(
-        "Obsidian Chat",
+        "OnyxHub",
         options,
         Box::new(|_cc| Ok(Box::new(app::ObsidianApp::new(None)))),
     );

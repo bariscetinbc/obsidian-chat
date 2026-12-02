@@ -736,6 +736,30 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         }
     }
 
+    let web_acc_id = (app.view == MainView::Chats)
+        .then(|| {
+            app.active_account()
+                .filter(|a| a.provider.is_web_app())
+                .map(|a| a.id)
+        })
+        .flatten();
+
+    if let Some(wid) = web_acc_id {
+        if ctx.input(|i| i.key_pressed(egui::Key::F5))
+            || (ctrl && !alt && ctx.input(|i| i.key_pressed(egui::Key::R)))
+        {
+            app.reload_teams(wid);
+        }
+        if !ctrl && alt {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                app.teams.go_back(wid);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                app.teams.go_forward(wid);
+            }
+        }
+    }
+
     if !ctrl && alt {
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
             app.step_active_chat(-1);

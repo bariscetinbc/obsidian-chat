@@ -60,7 +60,7 @@ fn main() -> eframe::Result {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Obsidian Chat")
+        .with_title("OnyxHub")
         .with_app_id(obsidian_chat::desktop_services::LINUX_APP_ID)
         .with_icon(obsidian_chat::theme::window_icon_data())
         .with_inner_size(if mobile_preview {
@@ -100,7 +100,7 @@ fn main() -> eframe::Result {
     }
 
     eframe::run_native(
-        "Obsidian Chat",
+        "OnyxHub",
         options,
         Box::new(move |_cc| Ok(Box::new(ObsidianApp::new(screenshot_path)))),
     )

@@ -233,23 +233,24 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
                 ui.add_space(6.0);
 
-                let right_cluster_w = if is_mobile { 74.0 } else { 180.0 };
+                let right_cluster_w = if is_mobile { 74.0 } else { 228.0 };
                 let header_name_max_w = (ui.available_width() - right_cluster_w).max(80.0);
                 let name_resp = ui
                     .vertical(|ui| {
                         ui.set_max_width(header_name_max_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        let right_cluster_w = if is_mobile { 74.0 } else { 228.0 };
-                        let _ = right_cluster_w;
+                        let name_max_w = if chat_meta.disappearing_secs > 0 {
+                            (header_name_max_w - 44.0).max(60.0)
+                        } else {
+                            header_name_max_w
+                        };
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&chat_meta.name)
-                                        .size(14.5)
-                                        .strong()
-                                        .color(palette.text),
-                                )
-                                .truncate(),
+                            render_singleline_emoji_strong(
+                                ui,
+                                &chat_meta.name,
+                                14.5,
+                                palette.text,
+                                name_max_w,
                             );
                             if chat_meta.disappearing_secs > 0 {
                                 let d_lbl = match chat_meta.disappearing_secs {
@@ -285,9 +286,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else {
                             palette.secondary
                         };
-                        ui.add(
-                            egui::Label::new(RichText::new(status_line).size(11.0).color(sub_col))
-                                .truncate(),
+                        render_singleline_emoji_label(
+                            ui,
+                            status_line,
+                            11.0,
+                            sub_col,
+                            header_name_max_w,
                         );
                     })
                     .response
@@ -2969,11 +2973,12 @@ fn render_message_row(
                         };
                         ui.horizontal(|ui| {
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(sname)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(scol),
+                            render_singleline_emoji_strong(
+                                ui,
+                                sname,
+                                11.5,
+                                scol,
+                                (max_w - 24.0).max(100.0),
                             );
                         });
                         ui.add_space(2.0);
@@ -3185,12 +3190,7 @@ fn render_message_row(
                 Some((n, c)) => (n.as_str(), *c),
                 None => (msg.sender.as_str(), palette.accent),
             };
-            let w = ui
-                .painter()
-                .layout_no_wrap(sname.to_owned(), FontId::proportional(11.5), scol)
-                .size()
-                .x
-                + 4.0;
+            let w = measure_message_text_layout(ui, sname, 11.5, max_w).0 + 4.0;
             (w, Some((sname, scol)))
         } else {
             (0.0, None)
@@ -3263,11 +3263,12 @@ fn render_message_row(
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
                             if let Some((sname, scol)) = sender_header_info {
-                                ui.label(
-                                    RichText::new(sname)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(scol),
+                                render_singleline_emoji_strong(
+                                    ui,
+                                    sname,
+                                    11.5,
+                                    scol,
+                                    (snug_w - 8.0).max(80.0),
                                 );
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
@@ -3298,11 +3299,12 @@ fn render_message_row(
                         ui.spacing_mut().item_spacing.y = 3.0;
 
                         if let Some((sname, scol)) = sender_header_info {
-                            ui.label(
-                                RichText::new(sname)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(scol),
+                            render_singleline_emoji_strong(
+                                ui,
+                                sname,
+                                11.5,
+                                scol,
+                                (snug_w - 8.0).max(80.0),
                             );
                         }
 
@@ -3325,11 +3327,12 @@ fn render_message_row(
                                         );
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.label(
-                                                RichText::new(&reply.author)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(0xe0, 0x7b, 0xae)),
+                                            render_singleline_emoji_strong(
+                                                ui,
+                                                &reply.author,
+                                                11.5,
+                                                Color32::from_rgb(0xe0, 0x7b, 0xae),
+                                                (snug_w - 42.0).max(120.0),
                                             );
                                             render_singleline_emoji_label(
                                                 ui,
@@ -4445,9 +4448,34 @@ fn render_singleline_emoji_label(
     color: Color32,
     max_width: f32,
 ) {
+    render_singleline_emoji_label_styled(ui, text, size, color, max_width, false);
+}
+
+fn render_singleline_emoji_strong(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+) {
+    render_singleline_emoji_label_styled(ui, text, size, color, max_width, true);
+}
+
+fn render_singleline_emoji_label_styled(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+    strong: bool,
+) {
     let font = FontId::proportional(size);
     if !crate::emoji::contains_emoji(text) {
-        ui.label(RichText::new(text).size(size).color(color));
+        let mut rt = RichText::new(text).size(size).color(color);
+        if strong {
+            rt = rt.strong();
+        }
+        ui.add(egui::Label::new(rt).truncate());
         return;
     }
     let mut job = egui::text::LayoutJob::default();
@@ -4933,11 +4961,12 @@ fn show_contact_info_panel(
                             );
                         }
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(&chat.name)
-                                .size(16.5)
-                                .strong()
-                                .color(palette.text),
+                        render_singleline_emoji_strong(
+                            ui,
+                            &chat.name,
+                            16.5,
+                            palette.text,
+                            (ui.available_width() - 16.0).max(120.0),
                         );
                         if !chat.is_group && !chat.phone.is_empty() {
                             ui.label(
@@ -4984,14 +5013,15 @@ fn show_contact_info_panel(
                                 ui.set_width(ui.available_width());
                                 ui.label(RichText::new("About").size(11.0).color(palette.dim));
                                 ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(
-                                        chat.about
-                                            .as_deref()
-                                            .unwrap_or("No about status available"),
-                                    )
-                                    .size(12.5)
-                                    .color(palette.text),
+                                let mut bio_links = Vec::new();
+                                render_formatted_body(
+                                    ui,
+                                    palette,
+                                    chat.about
+                                        .as_deref()
+                                        .unwrap_or("No about status available"),
+                                    12.5,
+                                    &mut bio_links,
                                 );
                             });
                     } else {
@@ -5024,11 +5054,12 @@ fn show_contact_info_panel(
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&member_name)
-                                                            .size(12.2)
-                                                            .strong()
-                                                            .color(palette.text),
+                                                    render_singleline_emoji_strong(
+                                                        ui,
+                                                        &member_name,
+                                                        12.2,
+                                                        palette.text,
+                                                        (ui.available_width() - 60.0).max(100.0),
                                                     );
                                                     if is_admin {
                                                         Frame::new()
@@ -5178,19 +5209,44 @@ fn show_contact_info_panel(
                                     }
                                 }
                                 ui.add_space(4.0);
+                                let leave_confirm_id =
+                                    ui.scope_id().with(("confirm-leave-group", chat.id));
+                                let mut confirm_leave: bool = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp(leave_confirm_id))
+                                    .unwrap_or(false);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.small_button("Copy Invite Link").clicked() {
                                         admin_op = Some(crate::live::GroupAdminOp::FetchInviteLink);
                                     }
-                                    if ui
-                                        .small_button(
-                                            RichText::new("Leave Group").color(palette.danger),
-                                        )
-                                        .clicked()
-                                    {
-                                        admin_op = Some(crate::live::GroupAdminOp::LeaveGroup);
+                                    if !confirm_leave {
+                                        if ui
+                                            .small_button(
+                                                RichText::new("Leave Group").color(palette.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            confirm_leave = true;
+                                        }
+                                    } else {
+                                        if ui
+                                            .small_button(
+                                                RichText::new("Confirm Leave?")
+                                                    .strong()
+                                                    .color(palette.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            confirm_leave = false;
+                                            admin_op = Some(crate::live::GroupAdminOp::LeaveGroup);
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            confirm_leave = false;
+                                        }
                                     }
                                 });
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(leave_confirm_id, confirm_leave));
                             });
                     }
 
@@ -5639,42 +5695,44 @@ fn show_contact_info_panel(
                                 }
                             });
                             ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    RichText::new("Disappearing:")
-                                        .size(11.5)
-                                        .color(palette.secondary),
-                                );
-                                for (lbl, secs) in [
-                                    ("Off", 0u32),
-                                    ("24h", 86_400),
-                                    ("7d", 604_800),
-                                    ("90d", 7_776_000),
-                                ] {
-                                    let active = chat.disappearing_secs == secs;
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new(lbl).size(10.5).color(
-                                                if active {
-                                                    palette.on_accent
+                            if chat.is_group {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new("Disappearing:")
+                                            .size(11.5)
+                                            .color(palette.secondary),
+                                    );
+                                    for (lbl, secs) in [
+                                        ("Off", 0u32),
+                                        ("24h", 86_400),
+                                        ("7d", 604_800),
+                                        ("90d", 7_776_000),
+                                    ] {
+                                        let active = chat.disappearing_secs == secs;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new(lbl).size(10.5).color(
+                                                    if active {
+                                                        palette.on_accent
+                                                    } else {
+                                                        palette.text
+                                                    },
+                                                ))
+                                                .fill(if active {
+                                                    palette.accent
                                                 } else {
-                                                    palette.text
-                                                },
-                                            ))
-                                            .fill(if active {
-                                                palette.accent
-                                            } else {
-                                                palette.panel
-                                            })
-                                            .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .clicked()
-                                    {
-                                        set_disappearing = Some(secs);
+                                                    palette.panel
+                                                })
+                                                .corner_radius(CornerRadius::same(6)),
+                                            )
+                                            .clicked()
+                                        {
+                                            set_disappearing = Some(secs);
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
@@ -5856,11 +5914,12 @@ pub fn show_split_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(
-                        RichText::new(&chat_name)
-                            .size(13.5)
-                            .strong()
-                            .color(palette.text),
+                    render_singleline_emoji_strong(
+                        ui,
+                        &chat_name,
+                        13.5,
+                        palette.text,
+                        (ui.available_width() - 96.0).max(100.0),
                     );
                     ui.label(
                         RichText::new(format!("{acc_name} · {subtitle}"))
@@ -5945,11 +6004,12 @@ pub fn show_split_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 .show(ui, |ui| {
                                     ui.set_max_width((ui.available_width() * 0.85).max(160.0));
                                     if !m.outgoing {
-                                        ui.label(
-                                            RichText::new(&m.sender)
-                                                .size(10.5)
-                                                .strong()
-                                                .color(palette.accent),
+                                        render_singleline_emoji_strong(
+                                            ui,
+                                            &m.sender,
+                                            10.5,
+                                            palette.accent,
+                                            (ui.available_width() * 0.85 - 12.0).max(100.0),
                                         );
                                     }
                                     let text = if !m.body.trim().is_empty() {
@@ -5961,7 +6021,13 @@ pub fn show_split_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     } else {
                                         "[Media]".to_owned()
                                     };
-                                    ui.label(RichText::new(text).size(12.2).color(palette.text));
+                                    render_formatted_body(
+                                        ui,
+                                        palette,
+                                        &text,
+                                        12.2,
+                                        &mut Vec::new(),
+                                    );
                                     ui.label(
                                         RichText::new(&m.timestamp).size(9.5).color(palette.dim),
                                     );

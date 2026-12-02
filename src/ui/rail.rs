@@ -15,6 +15,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let mut ctx_edit_id: Option<u64> = None;
     let mut ctx_link_id: Option<u64> = None;
     let mut ctx_teams_open_id: Option<u64> = None;
+    let mut ctx_reload_id: Option<u64> = None;
+    let mut ctx_home_id: Option<u64> = None;
+    let mut ctx_back_id: Option<u64> = None;
+    let mut ctx_forward_id: Option<u64> = None;
     let mut ctx_logout_id: Option<u64> = None;
     let mut ctx_mute_id: Option<u64> = None;
     let mut ctx_delete_id: Option<u64> = None;
@@ -261,6 +265,22 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ctx_teams_open_id = Some(id);
                                 ui.close();
                             }
+                            if ui.button("Reload (Ctrl+R / F5)").clicked() {
+                                ctx_reload_id = Some(id);
+                                ui.close();
+                            }
+                            if ui.button("Go Home").clicked() {
+                                ctx_home_id = Some(id);
+                                ui.close();
+                            }
+                            if ui.button("Back (Alt+Left)").clicked() {
+                                ctx_back_id = Some(id);
+                                ui.close();
+                            }
+                            if ui.button("Forward (Alt+Right)").clicked() {
+                                ctx_forward_id = Some(id);
+                                ui.close();
+                            }
                         }
                         if ui.button("Edit Account").clicked() {
                             ctx_edit_id = Some(id);
@@ -289,7 +309,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             ctx_mute_id = Some(id);
                             ui.close();
                         }
-                        if logged_in {
+                        if logged_in || provider.is_web_app() {
                             ui.separator();
                             let lo_lbl = if provider == AccountProvider::WhatsApp {
                                 "Log Out & Clear Chats"
@@ -707,6 +727,32 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     if let Some(id) = ctx_teams_open_id {
         app.select_account(id);
         app.launch_teams(id, None);
+    }
+    if let Some(id) = ctx_reload_id {
+        app.select_account(id);
+        app.reload_teams(id);
+    }
+    if let Some(id) = ctx_home_id {
+        app.select_account(id);
+        if let Some(url) = app.accounts.iter().find(|a| a.id == id).map(|a| {
+            let raw = a.teams_url.trim();
+            if raw.is_empty() {
+                a.provider.default_url().to_owned()
+            } else {
+                raw.to_owned()
+            }
+        }) {
+            let home = crate::teams::normalize_teams_url(&url);
+            app.teams.navigate(id, &home);
+        }
+    }
+    if let Some(id) = ctx_back_id {
+        app.select_account(id);
+        app.teams.go_back(id);
+    }
+    if let Some(id) = ctx_forward_id {
+        app.select_account(id);
+        app.teams.go_forward(id);
     }
     if let Some(id) = ctx_logout_id {
         app.logout_account(id);

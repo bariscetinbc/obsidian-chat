@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-chat"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/bariscetinbc/obsidian-chat"
@@ -93,7 +93,7 @@ name = "com.whatsapp"
 name = "com.whatsapp.w4b"
 
 [package.metadata.android.application]
-label = "Obsidian Chat"
+label = "OnyxHub"
 icon = "@mipmap/ic_launcher"
 theme = "@style/Theme.ObsidianChat"
 

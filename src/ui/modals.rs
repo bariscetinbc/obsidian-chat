@@ -1182,7 +1182,7 @@ fn show_shortcuts_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &P
         .show(ctx, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Application & Window (Obsidian Chat)")
+                    RichText::new("Application & Window (OnyxHub)")
                         .size(13.5)
                         .strong()
                         .color(palette.accent),
@@ -1630,7 +1630,7 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                                 );
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("Obsidian Chat Locked")
+                                    RichText::new("OnyxHub Locked")
                                         .size(17.0)
                                         .strong()
                                         .color(palette.text),
@@ -1900,7 +1900,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 SwitcherAction::OpenSettings,
             ),
             (
-                "Lock Obsidian Chat Now",
+                "Lock OnyxHub Now",
                 "Hide all chats and web apps behind your passcode",
                 "Ctrl+L",
                 SwitcherAction::LockWindow,

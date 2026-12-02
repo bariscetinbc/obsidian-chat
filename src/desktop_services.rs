@@ -75,8 +75,8 @@ pub fn ensure_linux_desktop_icon() {
         let desktop_entry = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
-             Name=Obsidian Chat\n\
-             Comment=Obsidian Messages — darker native multi-account messaging client\n\
+             Name=OnyxHub\n\
+             Comment=OnyxHub — darker native multi-account messaging client\n\
              Exec={exe_str}\n\
              Icon={icon_value}\n\
              Categories=Network;InstantMessaging;Chat;\n\
@@ -113,9 +113,9 @@ pub enum TrayAction {
 /// Formats the native OS window title with total unread message count.
 pub fn format_window_title(unread_total: usize) -> String {
     if unread_total > 0 {
-        format!("({unread_total}) Obsidian Chat")
+        format!("({unread_total}) OnyxHub")
     } else {
-        "Obsidian Chat".to_owned()
+        "OnyxHub".to_owned()
     }
 }
 
@@ -330,7 +330,7 @@ fn run_linux_dbus_notify_loop(
                         "org.freedesktop.Notifications",
                         "Notify",
                         (
-                            "Obsidian Chat",
+                            "OnyxHub",
                             0u32,
                             icon_str.as_str(),
                             req.title.as_str(),
@@ -385,7 +385,7 @@ pub fn send_os_notification(title: String, body: String) {
                 #[cfg(target_os = "linux")]
                 {
                     let mut cmd = std::process::Command::new("notify-send");
-                    cmd.args(["--app-name=Obsidian Chat", "--urgency=normal"]);
+                    cmd.args(["--app-name=OnyxHub", "--urgency=normal"]);
                     if let Some(icon_p) = linux_desktop_icon_png_path().filter(|p| p.is_file()) {
                         cmd.arg(format!("--icon={}", icon_p.to_string_lossy()));
                     }
@@ -664,15 +664,19 @@ impl AudioPlayer {
     }
 
     pub fn is_finished(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        return !crate::android_bridge::android_audio_is_playing();
         #[cfg(not(target_os = "android"))]
-        if let Some(c) = &mut self.child {
-            if let Ok(Some(_)) = c.try_wait() {
-                self.child = None;
-                return true;
+        {
+            if let Some(c) = &mut self.child {
+                if let Ok(Some(_)) = c.try_wait() {
+                    self.child = None;
+                    return true;
+                }
+                return false;
             }
-            return false;
+            true
         }
-        true
     }
 }
 
@@ -1225,9 +1229,9 @@ mod tray_imp {
 
         fn title(&self) -> String {
             if self.unread > 0 {
-                format!("Obsidian Chat ({} unread)", self.unread)
+                format!("OnyxHub ({} unread)", self.unread)
             } else {
-                "Obsidian Chat".to_owned()
+                "OnyxHub".to_owned()
             }
         }
 
@@ -1260,7 +1264,7 @@ mod tray_imp {
             use ksni::menu::*;
             vec![
                 StandardItem {
-                    label: "Show Obsidian Chat".to_owned(),
+                    label: "Show OnyxHub".to_owned(),
                     activate: Box::new(|this: &mut Self| {
                         let _ = this.tx.send(TrayAction::ShowWindow);
                     }),
@@ -1278,7 +1282,7 @@ mod tray_imp {
                 .into(),
                 ksni::MenuItem::Separator,
                 StandardItem {
-                    label: "Quit Obsidian Chat".to_owned(),
+                    label: "Quit OnyxHub".to_owned(),
                     activate: Box::new(|this: &mut Self| {
                         let _ = this.tx.send(TrayAction::Quit);
                     }),
@@ -1360,9 +1364,9 @@ mod tray_imp {
     impl TrayManager {
         pub fn start() -> Self {
             let menu = Menu::new();
-            let show_item = MenuItem::new("Show Obsidian Chat", true, None);
+            let show_item = MenuItem::new("Show OnyxHub", true, None);
             let dnd_item = MenuItem::new("Toggle Do Not Disturb", true, None);
-            let quit_item = MenuItem::new("Quit Obsidian Chat", true, None);
+            let quit_item = MenuItem::new("Quit OnyxHub", true, None);
             let show_id = show_item.id().clone();
             let dnd_id = dnd_item.id().clone();
             let quit_id = quit_item.id().clone();
@@ -1373,7 +1377,7 @@ mod tray_imp {
             let rgba = build_tray_rgba(32, false);
             let tray = Icon::from_rgba(rgba, 32, 32).ok().and_then(|icon| {
                 TrayIconBuilder::new()
-                    .with_tooltip("Obsidian Chat")
+                    .with_tooltip("OnyxHub")
                     .with_menu(Box::new(menu))
                     .with_icon(icon)
                     .build()
@@ -1395,9 +1399,9 @@ mod tray_imp {
             self.last_unread = unread;
             if let Some(t) = &self.tray {
                 let tip = if unread > 0 {
-                    format!("Obsidian Chat ({unread} unread)")
+                    format!("OnyxHub ({unread} unread)")
                 } else {
-                    "Obsidian Chat".to_owned()
+                    "OnyxHub".to_owned()
                 };
                 let _ = t.set_tooltip(Some(&tip));
                 let rgba = build_tray_rgba(32, unread > 0);
@@ -1636,13 +1640,13 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create autostart folder: {e}"))?;
         let exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+            .map_err(|e| format!("Could not locate OnyxHub executable: {e}"))?;
         let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
-             Name=Obsidian Chat\n\
-             Comment=Obsidian Multi-Account Messaging\n\
+             Name=OnyxHub\n\
+             Comment=OnyxHub Multi-Account Messaging\n\
              Exec=\"{exe_escaped}\"\n\
              Icon=obsidian-chat\n\
              Terminal=false\n\
@@ -1669,7 +1673,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create LaunchAgents folder: {e}"))?;
         let exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+            .map_err(|e| format!("Could not locate OnyxHub executable: {e}"))?;
         let exe_xml = exe
             .to_string_lossy()
             .replace('&', "&amp;")
@@ -1704,7 +1708,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
             return Ok(());
         }
         let exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate Obsidian Chat executable: {e}"))?;
+            .map_err(|e| format!("Could not locate OnyxHub executable: {e}"))?;
         let quoted = format!("\"{}\"", exe.to_string_lossy());
         let status = std::process::Command::new("reg")
             .args([
@@ -1963,6 +1967,7 @@ pub fn search_gifs_async(query: String) -> mpsc::Receiver<Result<Vec<GifSearchIt
 }
 
 pub const ENCRYPTED_BACKUP_MAGIC: &[u8; 16] = b"OBSIDIAN_ENC_V1\0";
+const PBKDF2_ITERATIONS: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(99_999);
 
 pub fn is_encrypted_backup(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && &bytes[..16] == ENCRYPTED_BACKUP_MAGIC
@@ -1985,7 +1990,7 @@ pub fn encrypt_backup_bytes(plaintext: &[u8], password: &str) -> Result<Vec<u8>,
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        std::num::NonZeroU32::new(100_000).expect("non-zero"),
+        PBKDF2_ITERATIONS,
         &salt,
         password.as_bytes(),
         &mut key,
@@ -2027,7 +2032,7 @@ pub fn decrypt_backup_bytes(blob: &[u8], password: &str) -> Result<Vec<u8>, Stri
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        std::num::NonZeroU32::new(100_000).expect("non-zero"),
+        PBKDF2_ITERATIONS,
         salt,
         password.as_bytes(),
         &mut key,
@@ -2134,7 +2139,7 @@ pub fn translate_text_async(
             let agent: ureq::Agent = config.into();
             let res = agent
                 .get(&url)
-                .header("User-Agent", "ObsidianChat/2.0")
+                .header("User-Agent", "OnyxHub/2.0")
                 .call()
                 .map_err(|e| format!("Translation request failed: {e}"))
                 .and_then(|mut resp| {
@@ -2144,13 +2149,26 @@ pub fn translate_text_async(
                         .map_err(|e| format!("Could not read translation response: {e}"))?;
                     let val: serde_json::Value = serde_json::from_str(&body_str)
                         .map_err(|e| format!("Invalid translation JSON: {e}"))?;
+                    if val
+                        .get("responseStatus")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|code| code != 200)
+                    {
+                        let details = val
+                            .get("responseDetails")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Translation service returned an error.");
+                        return Err(details.to_owned());
+                    }
                     let translated = val
                         .get("responseData")
                         .and_then(|rd| rd.get("translatedText"))
                         .and_then(|v| v.as_str())
                         .map(decode_html_entities)
                         .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| {
+                            !s.is_empty() && !s.to_ascii_uppercase().starts_with("MYMEMORY WARNING")
+                        })
                         .ok_or_else(|| "No translation returned.".to_owned())?;
                     Ok(translated)
                 });
@@ -2183,14 +2201,17 @@ pub fn transcribe_voice_async(
                     .stderr(std::process::Stdio::null())
                     .status()
                 {
-                    if status.success() {
-                        if let Ok(txt) = std::fs::read_to_string(&txt_candidate) {
-                            let _ = std::fs::remove_file(&txt_candidate);
-                            let clean = txt.trim().to_owned();
-                            if !clean.is_empty() {
-                                let _ = tx.send(Ok(clean));
-                                return;
-                            }
+                    let txt_res = if status.success() {
+                        std::fs::read_to_string(&txt_candidate).ok()
+                    } else {
+                        None
+                    };
+                    let _ = std::fs::remove_file(&txt_candidate);
+                    if let Some(txt) = txt_res {
+                        let clean = txt.trim().to_owned();
+                        if !clean.is_empty() {
+                            let _ = tx.send(Ok(clean));
+                            return;
                         }
                     }
                 }
@@ -2198,7 +2219,7 @@ pub fn transcribe_voice_async(
             let endpoint = api_url.trim().to_owned();
             if endpoint.is_empty() {
                 let _ = tx.send(Err(
-                    "Install local whisper-cli or set a Whisper API URL in Settings → System & Backup."
+                    "Install local whisper-cli or set a Whisper API URL in Settings → Privacy & Downloads."
                         .to_owned(),
                 ));
                 return;
@@ -2211,15 +2232,35 @@ pub fn transcribe_voice_async(
                 let _ = tx.send(Err("Audio file is not downloaded yet.".to_owned()));
                 return;
             };
-            let boundary = format!("----ObsidianBoundary{}", chrono::Utc::now().timestamp_millis());
+            let boundary = format!("----OnyxHubBoundary{}", chrono::Utc::now().timestamp_millis());
             let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 512);
-            let fname = audio_path
+            let raw_fname = audio_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("voice.ogg");
+            let fname: String = raw_fname
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\0' | '\\'))
+                .collect();
+            let fname = if fname.is_empty() {
+                "voice.ogg".to_owned()
+            } else {
+                fname
+            };
+            let content_type = match audio_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("m4a") | Some("mp4") => "audio/mp4",
+                Some("mp3") => "audio/mpeg",
+                Some("wav") => "audio/wav",
+                _ => "audio/ogg",
+            };
             body.extend_from_slice(
                 format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: audio/ogg\r\n\r\n"
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: {content_type}\r\n\r\n"
                 )
                 .as_bytes(),
             );

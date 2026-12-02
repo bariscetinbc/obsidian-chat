@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Obsidian Chat
-Comment=Obsidian Messages — darker native multi-account messaging client
+Name=OnyxHub
+Comment=OnyxHub — darker native multi-account messaging client
 Exec=obsidian-chat
 Icon=obsidian-chat
 Categories=Network;InstantMessaging;Chat;

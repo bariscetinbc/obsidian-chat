@@ -477,7 +477,7 @@ mod imp {
                 return Err(jni::errors::Error::NullPtr("clipboard service"));
             }
 
-            let label = env.new_string("Obsidian Chat")?;
+            let label = env.new_string("OnyxHub")?;
             let content = env.new_string(text)?;
             let clip_cls = env.find_class(jni_str!("android/content/ClipData"))?;
             let clip = env
@@ -1225,51 +1225,60 @@ mod imp {
             let res = (|| -> jni::errors::Result<()> {
                 let mp =
                     env.new_object(jni_str!("android/media/MediaPlayer"), jni_sig!("()V"), &[])?;
-                let j_path = env.new_string(path)?;
-                env.call_method(
-                    &mp,
-                    jni_str!("setDataSource"),
-                    jni_sig!("(Ljava/lang/String;)V"),
-                    &[JValue::Object(&j_path)],
-                )?;
-                env.call_method(&mp, jni_str!("prepare"), jni_sig!("()V"), &[])?;
-                if start_secs > 0.05 {
-                    let ms = (start_secs * 1000.0).round() as i32;
-                    let _ = env.call_method(
+                let setup = (|| -> jni::errors::Result<()> {
+                    let j_path = env.new_string(path)?;
+                    env.call_method(
                         &mp,
-                        jni_str!("seekTo"),
-                        jni_sig!("(I)V"),
-                        &[JValue::Int(ms)],
-                    );
-                    clear_if_exception(env);
-                }
-                if AndroidApp::sdk_version() >= 23 && (speed - 1.0).abs() > 0.01 {
-                    if let Ok(params_val) = env.call_method(
-                        &mp,
-                        jni_str!("getPlaybackParams"),
-                        jni_sig!("()Landroid/media/PlaybackParams;"),
-                        &[],
-                    ) {
-                        if let Ok(params) = params_val.l() {
-                            if !params.is_null() {
-                                let _ = env.call_method(
-                                    &params,
-                                    jni_str!("setSpeed"),
-                                    jni_sig!("(F)Landroid/media/PlaybackParams;"),
-                                    &[JValue::Float(speed.clamp(0.5, 2.5))],
-                                );
-                                let _ = env.call_method(
-                                    &mp,
-                                    jni_str!("setPlaybackParams"),
-                                    jni_sig!("(Landroid/media/PlaybackParams;)V"),
-                                    &[JValue::Object(&params)],
-                                );
+                        jni_str!("setDataSource"),
+                        jni_sig!("(Ljava/lang/String;)V"),
+                        &[JValue::Object(&j_path)],
+                    )?;
+                    env.call_method(&mp, jni_str!("prepare"), jni_sig!("()V"), &[])?;
+                    if start_secs > 0.05 {
+                        let ms = (start_secs * 1000.0).round() as i32;
+                        let _ = env.call_method(
+                            &mp,
+                            jni_str!("seekTo"),
+                            jni_sig!("(I)V"),
+                            &[JValue::Int(ms)],
+                        );
+                        clear_if_exception(env);
+                    }
+                    if AndroidApp::sdk_version() >= 23 && (speed - 1.0).abs() > 0.01 {
+                        if let Ok(params_val) = env.call_method(
+                            &mp,
+                            jni_str!("getPlaybackParams"),
+                            jni_sig!("()Landroid/media/PlaybackParams;"),
+                            &[],
+                        ) {
+                            if let Ok(params) = params_val.l() {
+                                if !params.is_null() {
+                                    let _ = env.call_method(
+                                        &params,
+                                        jni_str!("setSpeed"),
+                                        jni_sig!("(F)Landroid/media/PlaybackParams;"),
+                                        &[JValue::Float(speed.clamp(0.5, 2.5))],
+                                    );
+                                    let _ = env.call_method(
+                                        &mp,
+                                        jni_str!("setPlaybackParams"),
+                                        jni_sig!("(Landroid/media/PlaybackParams;)V"),
+                                        &[JValue::Object(&params)],
+                                    );
+                                }
                             }
                         }
+                        clear_if_exception(env);
                     }
+                    env.call_method(&mp, jni_str!("start"), jni_sig!("()V"), &[])?;
+                    Ok(())
+                })();
+                if let Err(e) = setup {
                     clear_if_exception(env);
+                    let _ = env.call_method(&mp, jni_str!("release"), jni_sig!("()V"), &[]);
+                    clear_if_exception(env);
+                    return Err(e);
                 }
-                env.call_method(&mp, jni_str!("start"), jni_sig!("()V"), &[])?;
                 *guard = env.new_global_ref(&mp).ok();
                 played = true;
                 Ok(())
@@ -1280,6 +1289,36 @@ mod imp {
             Ok(())
         });
         played
+    }
+
+    pub fn android_audio_is_playing() -> bool {
+        let Some(app) = ANDROID_APP.get() else {
+            return false;
+        };
+        let Some(slot) = ANDROID_MEDIA_PLAYER.get() else {
+            return false;
+        };
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        if vm_ptr.is_null() {
+            return false;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut playing = false;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mp) = guard.as_ref() {
+                if let Ok(v) =
+                    env.call_method(mp.as_ref(), jni_str!("isPlaying"), jni_sig!("()Z"), &[])
+                {
+                    if let Ok(b) = v.z() {
+                        playing = b;
+                    }
+                }
+                clear_if_exception(env);
+            }
+            Ok(())
+        });
+        playing
     }
 
     pub fn android_audio_stop() {
@@ -1393,45 +1432,56 @@ mod imp {
                     jni_sig!("()V"),
                     &[],
                 )?;
-                env.call_method(
-                    &mr,
-                    jni_str!("setAudioSource"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(1)], // MIC
-                )?;
-                env.call_method(
-                    &mr,
-                    jni_str!("setOutputFormat"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(2)], // MPEG_4
-                )?;
-                env.call_method(
-                    &mr,
-                    jni_str!("setAudioEncoder"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(3)], // AAC
-                )?;
-                let _ = env.call_method(
-                    &mr,
-                    jni_str!("setAudioSamplingRate"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(16000)],
-                );
-                let _ = env.call_method(
-                    &mr,
-                    jni_str!("setAudioEncodingBitRate"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(32000)],
-                );
-                let j_out = env.new_string(out_path)?;
-                env.call_method(
-                    &mr,
-                    jni_str!("setOutputFile"),
-                    jni_sig!("(Ljava/lang/String;)V"),
-                    &[JValue::Object(&j_out)],
-                )?;
-                env.call_method(&mr, jni_str!("prepare"), jni_sig!("()V"), &[])?;
-                env.call_method(&mr, jni_str!("start"), jni_sig!("()V"), &[])?;
+                let setup = (|| -> jni::errors::Result<()> {
+                    env.call_method(
+                        &mr,
+                        jni_str!("setAudioSource"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(1)], // MIC
+                    )?;
+                    env.call_method(
+                        &mr,
+                        jni_str!("setOutputFormat"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(2)], // MPEG_4
+                    )?;
+                    env.call_method(
+                        &mr,
+                        jni_str!("setAudioEncoder"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(3)], // AAC
+                    )?;
+                    let _ = env.call_method(
+                        &mr,
+                        jni_str!("setAudioSamplingRate"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(16000)],
+                    );
+                    let _ = env.call_method(
+                        &mr,
+                        jni_str!("setAudioEncodingBitRate"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(32000)],
+                    );
+                    let j_out = env.new_string(out_path)?;
+                    env.call_method(
+                        &mr,
+                        jni_str!("setOutputFile"),
+                        jni_sig!("(Ljava/lang/String;)V"),
+                        &[JValue::Object(&j_out)],
+                    )?;
+                    env.call_method(&mr, jni_str!("prepare"), jni_sig!("()V"), &[])?;
+                    env.call_method(&mr, jni_str!("start"), jni_sig!("()V"), &[])?;
+                    Ok(())
+                })();
+                if let Err(e) = setup {
+                    clear_if_exception(env);
+                    let _ = env.call_method(&mr, jni_str!("reset"), jni_sig!("()V"), &[]);
+                    clear_if_exception(env);
+                    let _ = env.call_method(&mr, jni_str!("release"), jni_sig!("()V"), &[]);
+                    clear_if_exception(env);
+                    return Err(e);
+                }
                 *guard = env.new_global_ref(&mr).ok();
                 Ok(())
             })();
@@ -1686,6 +1736,10 @@ mod imp {
     pub fn android_audio_play(_path: &str, _start_secs: f32, _speed: f32) -> bool {
         false
     }
+    pub fn android_audio_is_playing() -> bool {
+        false
+    }
+
     pub fn android_audio_stop() {}
     pub fn android_record_start(_out_path: &str) -> Result<(), String> {
         Err("Not running on Android.".to_owned())
@@ -1706,9 +1760,10 @@ mod imp {
 #[cfg(target_os = "android")]
 pub use imp::init;
 pub use imp::{
-    acquire_pairing_wake_lock, android_audio_play, android_audio_stop, android_notify_message,
-    android_record_cancel, android_record_start, android_record_stop, android_webview_close_all,
-    android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
-    copy_to_clipboard, open_url, open_whatsapp_directly, release_pairing_wake_lock, safe_insets_dp,
-    start_pairing_keepalive, stop_pairing_keepalive, sync_soft_keyboard,
+    acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
+    android_notify_message, android_record_cancel, android_record_start, android_record_stop,
+    android_webview_close_all, android_webview_is_running, android_webview_nav,
+    android_webview_sync, copy_and_open_whatsapp, copy_to_clipboard, open_url,
+    open_whatsapp_directly, release_pairing_wake_lock, safe_insets_dp, start_pairing_keepalive,
+    stop_pairing_keepalive, sync_soft_keyboard,
 };
