@@ -1080,7 +1080,8 @@ pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
 pub fn open_local_file(path: &Path) {
     #[cfg(target_os = "android")]
     {
-        let _ = path;
+        let (mime, _) = classify_file(path);
+        let _ = crate::android_bridge::android_open_local_file(&path.to_string_lossy(), &mime);
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1120,6 +1121,7 @@ pub fn classify_file(path: &Path) -> (String, bool) {
         "png" => ("image/png".to_owned(), true),
         "jpg" | "jpeg" => ("image/jpeg".to_owned(), true),
         "webp" => ("image/webp".to_owned(), true),
+        "gif" => ("image/gif".to_owned(), true),
         "pdf" => ("application/pdf".to_owned(), false),
         "txt" | "md" | "log" => ("text/plain".to_owned(), false),
         "zip" => ("application/zip".to_owned(), false),
@@ -1154,7 +1156,13 @@ pub fn check_github_updates_async(
 
 fn fetch_latest_github_release(current_version: &str) -> UpdateCheckState {
     let url = "https://api.github.com/repos/bariscetinbc/onyxhub/releases/latest";
-    let resp = ureq::get(url)
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build();
+    let agent: ureq::Agent = config.into();
+    let resp = agent
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", &format!("ObsidianChat/{current_version}"))
         .call();
@@ -1216,13 +1224,21 @@ pub fn pick_platform_release_asset(assets: &[serde_json::Value]) -> Option<(Stri
     let preferred_suffixes: &[&str] = if cfg!(target_os = "android") {
         &["-android-arm64.apk", ".apk"]
     } else if cfg!(target_os = "windows") {
-        &["-windows-x86_64.zip", ".zip"]
+        &["-windows-x86_64.zip", "-windows-x86_64.exe", "-windows.zip"]
     } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             &["-macos-arm64.tar.gz", "-macos-x86_64.tar.gz"]
         } else {
             &["-macos-x86_64.tar.gz", "-macos-arm64.tar.gz"]
         }
+    } else if cfg!(target_arch = "aarch64") {
+        &[
+            "-linux-arm64.AppImage",
+            "-linux-aarch64.AppImage",
+            "-linux-arm64.deb",
+            "-linux-arm64.tar.gz",
+            "-linux-aarch64.tar.gz",
+        ]
     } else {
         &[
             "-linux-x86_64.AppImage",
@@ -1232,6 +1248,7 @@ pub fn pick_platform_release_asset(assets: &[serde_json::Value]) -> Option<(Stri
     };
 
     for suffix in preferred_suffixes {
+        let suffix_lc = suffix.to_ascii_lowercase();
         for asset in assets {
             let name = asset
                 .get("name")
@@ -1243,7 +1260,9 @@ pub fn pick_platform_release_asset(assets: &[serde_json::Value]) -> Option<(Stri
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if name.ends_with(suffix) && url.starts_with("https://") {
+            if name.to_ascii_lowercase().ends_with(&suffix_lc)
+                && url.starts_with("https://github.com/bariscetinbc/onyxhub/releases/download/")
+            {
                 return Some((url.to_owned(), name.to_owned()));
             }
         }
@@ -1256,6 +1275,7 @@ pub fn download_release_asset_async(
     url: String,
     dest_path: PathBuf,
 ) -> mpsc::Receiver<Result<PathBuf, String>> {
+    const MAX_BYTES: u64 = 150 * 1024 * 1024;
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("onyxhub-update-dl".to_owned())
@@ -1269,6 +1289,8 @@ pub fn download_release_asset_async(
                         .map_err(|e| format!("Could not prepare update folder: {e}"))?;
                 }
                 let config = ureq::Agent::config_builder()
+                    .https_only(true)
+                    .max_redirects(5)
                     .timeout_global(Some(std::time::Duration::from_secs(120)))
                     .build();
                 let agent: ureq::Agent = config.into();
@@ -1277,12 +1299,14 @@ pub fn download_release_asset_async(
                     .header("User-Agent", "OnyxHub-Updater")
                     .call()
                     .map_err(|e| format!("Download failed: {e}"))?;
-                let part_path = dest_path.with_extension("part");
-                {
+                let mut part_os = dest_path.as_os_str().to_os_string();
+                part_os.push(".part");
+                let part_path = PathBuf::from(part_os);
+                let write_res: Result<(), String> = (|| {
                     use std::io::{Read, Write};
                     let mut out = std::fs::File::create(&part_path)
                         .map_err(|e| format!("Could not create temp update file: {e}"))?;
-                    let mut reader = resp.body_mut().as_reader().take(150 * 1024 * 1024);
+                    let mut reader = resp.body_mut().as_reader().take(MAX_BYTES + 1);
                     let mut buf = [0u8; 32768];
                     let mut total = 0usize;
                     loop {
@@ -1293,17 +1317,26 @@ pub fn download_release_asset_async(
                             break;
                         }
                         total += n;
+                        if total > MAX_BYTES as usize {
+                            return Err("Downloaded update exceeded 150 MB size limit.".to_owned());
+                        }
                         out.write_all(&buf[..n])
                             .map_err(|e| format!("Write error saving update: {e}"))?;
                     }
                     if total < 1024 {
-                        let _ = std::fs::remove_file(&part_path);
                         return Err("Downloaded update file was unexpectedly empty.".to_owned());
                     }
                     let _ = out.sync_all();
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(err);
                 }
-                std::fs::rename(&part_path, &dest_path)
-                    .map_err(|e| format!("Could not finalize update file: {e}"))?;
+                if let Err(e) = std::fs::rename(&part_path, &dest_path) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(format!("Could not finalize update file: {e}"));
+                }
                 #[cfg(target_os = "linux")]
                 if dest_path
                     .file_name()
@@ -2514,26 +2547,37 @@ mod link_preview_tests {
 
     #[test]
     fn picks_platform_release_asset_correctly() {
+        let base = "https://github.com/bariscetinbc/onyxhub/releases/download/v2.5.0";
         let assets = vec![
             serde_json::json!({
                 "name": "onyxhub-v2.5.0-linux-x86_64.tar.gz",
-                "browser_download_url": "https://example.com/linux.tar.gz"
+                "browser_download_url": format!("{base}/onyxhub-v2.5.0-linux-x86_64.tar.gz")
             }),
             serde_json::json!({
                 "name": "onyxhub-v2.5.0-linux-x86_64.AppImage",
-                "browser_download_url": "https://example.com/OnyxHub.AppImage"
+                "browser_download_url": format!("{base}/onyxhub-v2.5.0-linux-x86_64.AppImage")
+            }),
+            serde_json::json!({
+                "name": "onyxhub-v2.5.0-linux-arm64.AppImage",
+                "browser_download_url": format!("{base}/onyxhub-v2.5.0-linux-arm64.AppImage")
             }),
             serde_json::json!({
                 "name": "onyxhub-v2.5.0-android-arm64.apk",
-                "browser_download_url": "https://example.com/OnyxHub.apk"
+                "browser_download_url": format!("{base}/onyxhub-v2.5.0-android-arm64.apk")
             }),
             serde_json::json!({
                 "name": "onyxhub-v2.5.0-windows-x86_64.zip",
-                "browser_download_url": "https://example.com/win.zip"
+                "browser_download_url": format!("{base}/onyxhub-v2.5.0-windows-x86_64.zip")
             }),
         ];
         let picked = pick_platform_release_asset(&assets).expect("platform asset should match");
-        assert!(picked.0.starts_with("https://"));
+        assert!(picked.0.starts_with(base));
         assert!(!picked.1.is_empty());
+
+        let untrusted = vec![serde_json::json!({
+            "name": "onyxhub-v2.5.0-linux-x86_64.AppImage",
+            "browser_download_url": "https://evil.example.com/OnyxHub.AppImage"
+        })];
+        assert!(pick_platform_release_asset(&untrusted).is_none());
     }
 }

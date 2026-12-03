@@ -18,11 +18,15 @@ pub enum AndroidNotifAction {
     Reply {
         account_id: u64,
         chat_id: u64,
+        chat_jid: String,
         text: String,
+        already_sent_headless: bool,
     },
     MarkRead {
         account_id: u64,
         chat_id: u64,
+        chat_jid: String,
+        already_sent_headless: bool,
     },
 }
 
@@ -105,7 +109,7 @@ fn parse_rgba_blob(bytes: &[u8]) -> Option<egui::ColorImage> {
 mod imp {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
     use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
@@ -116,10 +120,12 @@ mod imp {
         AndroidNotifAction, AndroidWebNav, IncomingShare, decode_ime_event, parse_rgba_blob,
     };
 
-    static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
-    static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
+    static ANDROID_APP: OnceLock<RwLock<Option<AndroidApp>>> = OnceLock::new();
+    static EGUI_CTX: OnceLock<RwLock<Option<egui::Context>>> = OnceLock::new();
     static KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
+    static IME_TEXT_SYNCED: AtomicBool = AtomicBool::new(false);
     static WEBVIEW_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static BIOMETRIC_AVAIL_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
     static IME_VIEW: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
     static EMOJI_RENDERER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
     static WEBVIEW_HOST_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
@@ -148,19 +154,57 @@ mod imp {
     static ANDROID_MEDIA_RECORDER: OnceLock<Mutex<Option<Global<JObject<'static>>>>> =
         OnceLock::new();
 
+    fn get_android_app() -> Option<AndroidApp> {
+        ANDROID_APP
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn get_egui_ctx() -> Option<egui::Context> {
+        EGUI_CTX
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn init(app: AndroidApp) {
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
         if !vm_ptr.is_null() {
             APP_VM_PTR.store(vm_ptr, Ordering::Release);
         }
-        let _ = ANDROID_APP.set(app.clone());
+        *ANDROID_APP
+            .get_or_init(|| RwLock::new(None))
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+
+        // Reset Activity-bound UI/IME state cleanly when NativeActivity is recreated
+        // while OnyxBackgroundService kept the process alive.
+        *ime_view_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        IME_VIEW_READY.store(false, Ordering::Release);
+        KEYBOARD_SHOWN.store(false, Ordering::Release);
+        IME_TEXT_SYNCED.store(false, Ordering::Release);
+        LAST_FOCUSED_ID.store(0, Ordering::Release);
+        WEBVIEW_VISIBLE.store(false, Ordering::Release);
+        *webview_last_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(cache) = INSETS_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.0 = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
+            }
+        }
         configure_system_bars(&app);
     }
 
     fn get_java_vm() -> Option<JavaVM> {
         let mut ptr = APP_VM_PTR.load(Ordering::Acquire);
         if ptr.is_null() {
-            if let Some(app) = ANDROID_APP.get() {
+            if let Some(app) = get_android_app() {
                 ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
                 if !ptr.is_null() {
                     APP_VM_PTR.store(ptr, Ordering::Release);
@@ -224,7 +268,10 @@ mod imp {
     }
 
     pub fn register_egui_ctx(ctx: egui::Context) {
-        let _ = EGUI_CTX.set(ctx);
+        *EGUI_CTX
+            .get_or_init(|| RwLock::new(None))
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ctx);
     }
 
     pub fn install_android_system_fonts(ctx: &egui::Context) {
@@ -318,7 +365,7 @@ mod imp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(ev);
-                if let Some(ctx) = EGUI_CTX.get() {
+                if let Some(ctx) = get_egui_ctx() {
                     ctx.request_repaint();
                 }
             }
@@ -419,12 +466,20 @@ mod imp {
                 &[JValue::Int(1), JValue::Int(1)],
             )?;
             let _ = env.set_field(&lp, jni_str!("gravity"), jni_sig!("I"), JValue::Int(0x33));
-            let _ = env.call_method(
+            clear_if_exception(env);
+            env.call_method(
                 &content,
                 jni_str!("addView"),
                 jni_sig!("(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
                 &[JValue::Object(&ime_view), JValue::Object(&lp)],
+            )?;
+            let _ = env.call_static_method(
+                &ime_cls,
+                jni_str!("installInsetsWatcher"),
+                jni_sig!("(Landroid/view/View;)V"),
+                &[JValue::Object(&decor)],
             );
+            clear_if_exception(env);
 
             let global_view = env.new_global_ref(&ime_view)?;
             *ime_view_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(global_view);
@@ -553,6 +608,7 @@ mod imp {
                     }
                     Ok(())
                 })();
+                clear_if_exception(env);
                 std::mem::forget(activity);
                 res
             });
@@ -560,7 +616,7 @@ mod imp {
     }
 
     pub fn acquire_pairing_wake_lock() {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return;
         };
         let slot = PAIRING_WAKELOCK.get_or_init(|| Mutex::new(None));
@@ -617,13 +673,14 @@ mod imp {
                 }
                 Ok(())
             })();
+            clear_if_exception(env);
             std::mem::forget(activity);
             res
         });
     }
 
     pub fn release_pairing_wake_lock() {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return;
         };
         let Some(slot) = PAIRING_WAKELOCK.get() else {
@@ -648,6 +705,7 @@ mod imp {
             {
                 let _ = env.call_method(wl.as_ref(), jni_str!("release"), jni_sig!("()V"), &[]);
             }
+            clear_if_exception(env);
             Ok(())
         });
     }
@@ -694,29 +752,32 @@ mod imp {
                         return;
                     }
                 }
-                if let Some(app) = ANDROID_APP.get() {
+                if let Some(app) = get_android_app() {
                     app.show_soft_input(true);
                 }
             });
         } else if wants_keyboard && was_shown && focus_val != 0 && focus_val != prev_focus {
             LAST_FOCUSED_ID.store(focus_val, Ordering::Relaxed);
-            run_on_activity_main_thread(|env, _activity| {
-                if let Some(view) = ime_view_slot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    let _ = env.call_method(
-                        view.as_ref(),
-                        jni_str!("resetInput"),
-                        jni_sig!("()V"),
-                        &[],
-                    );
-                    clear_if_exception(env);
-                }
-            });
+            if !IME_TEXT_SYNCED.swap(false, Ordering::AcqRel) {
+                run_on_activity_main_thread(|env, _activity| {
+                    if let Some(view) = ime_view_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let _ = env.call_method(
+                            view.as_ref(),
+                            jni_str!("resetInput"),
+                            jni_sig!("()V"),
+                            &[],
+                        );
+                        clear_if_exception(env);
+                    }
+                });
+            }
         } else if !wants_keyboard && was_shown {
             KEYBOARD_SHOWN.store(false, Ordering::Relaxed);
+            IME_TEXT_SYNCED.store(false, Ordering::Relaxed);
             LAST_FOCUSED_ID.store(0, Ordering::Relaxed);
             bump_insets_refresh_window();
             ime_queue()
@@ -738,14 +799,16 @@ mod imp {
                     clear_if_exception(env);
                     return;
                 }
-                if let Some(app) = ANDROID_APP.get() {
+                if let Some(app) = get_android_app() {
                     app.hide_soft_input(false);
                 }
             });
         }
+        IME_TEXT_SYNCED.store(false, Ordering::Release);
     }
 
     pub fn sync_ime_text(text: &str, cursor_utf16: usize) {
+        IME_TEXT_SYNCED.store(true, Ordering::Release);
         let text_owned = text.to_owned();
         let cursor = cursor_utf16.min(i32::MAX as usize) as i32;
         run_on_activity_main_thread(move |env, activity| {
@@ -937,10 +1000,30 @@ mod imp {
                 }
                 Ok(())
             })();
+            clear_if_exception(env);
             std::mem::forget(activity);
             res
         });
         out
+    }
+
+    pub(crate) fn on_insets_changed(ime_visible: bool) {
+        if !ime_visible {
+            KEYBOARD_SHOWN.store(false, Ordering::Relaxed);
+        }
+        bump_insets_refresh_window();
+        if let Some(ctx) = get_egui_ctx() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn is_insets_refresh_active() -> bool {
+        INSETS_FAST_UNTIL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|deadline| Instant::now() < deadline)
     }
 
     fn bump_insets_refresh_window() {
@@ -954,24 +1037,22 @@ mod imp {
                     .unwrap_or_else(Instant::now);
             }
         }
+        if let Some(ctx) = get_egui_ctx() {
+            ctx.request_repaint();
+        }
     }
 
     /// Returns `(top_dp, bottom_dp)` safe-area padding so the Android status bar,
     /// camera cutout, and 3-button / gesture navigation bar never cover the app UI.
     pub fn safe_insets_dp(pixels_per_point: f32) -> (f32, f32) {
         let ppp = pixels_per_point.max(1.0);
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return (32.0, 48.0);
         };
         let ttl = {
-            let fast = INSETS_FAST_UNTIL
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .is_some_and(|deadline| Instant::now() < deadline);
+            let fast = is_insets_refresh_active();
             if fast {
-                Duration::from_millis(150)
+                Duration::from_millis(120)
             } else {
                 Duration::from_millis(2500)
             }
@@ -991,12 +1072,18 @@ mod imp {
             }
         }
 
+        let win_h_px = app.native_window().map(|w| w.height()).unwrap_or(0);
+        let max_bot_dp = if win_h_px > 0 {
+            ((win_h_px as f32 / ppp) * 0.75).clamp(420.0, 720.0)
+        } else {
+            520.0
+        };
         let computed = if let Some((top_px, bot_px)) =
-            query_real_window_insets_px(app).filter(|(t, b)| *t > 0.0 || *b > 0.0)
+            query_real_window_insets_px(&app).filter(|(t, b)| *t > 0.0 || *b > 0.0)
         {
             (
                 (top_px / ppp).clamp(24.0, 80.0),
-                (bot_px / ppp).clamp(16.0, 420.0),
+                (bot_px / ppp).clamp(16.0, max_bot_dp),
             )
         } else {
             let rect = app.content_rect();
@@ -1005,9 +1092,8 @@ mod imp {
             } else {
                 32.0
             };
-            let win_h = app.native_window().map(|w| w.height()).unwrap_or(0);
-            let bot_dp = if win_h > rect.bottom && rect.bottom > 0 {
-                ((win_h - rect.bottom) as f32 / ppp).clamp(16.0, 120.0)
+            let bot_dp = if win_h_px > rect.bottom && rect.bottom > 0 {
+                ((win_h_px - rect.bottom) as f32 / ppp).clamp(16.0, 120.0)
             } else {
                 48.0
             };
@@ -1029,7 +1115,7 @@ mod imp {
     fn run_on_activity_main_thread(
         f: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) + Send + 'static,
     ) -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return false;
         };
         let app_clone = app.clone();
@@ -1418,7 +1504,7 @@ mod imp {
     }
 
     pub fn android_webview_sync(desired: Option<(u64, String, i32, i32, i32, i32)>) {
-        if ANDROID_APP.get().is_none() {
+        if get_android_app().is_none() {
             return;
         }
         let next_key = desired
@@ -1488,7 +1574,7 @@ mod imp {
     }
 
     pub fn android_webview_nav(account_id: u64, action: AndroidWebNav) {
-        if ANDROID_APP.get().is_none() {
+        if get_android_app().is_none() {
             return;
         }
         if matches!(action, AndroidWebNav::Close) {
@@ -1539,7 +1625,7 @@ mod imp {
     }
 
     pub fn android_webview_close_all() {
-        if ANDROID_APP.get().is_none() {
+        if get_android_app().is_none() {
             return;
         }
         WEBVIEW_VISIBLE.store(false, Ordering::Relaxed);
@@ -1590,7 +1676,7 @@ mod imp {
     }
 
     pub fn android_audio_play(path: &str, start_secs: f32, speed: f32) -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return false;
         };
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
@@ -1673,7 +1759,7 @@ mod imp {
     }
 
     pub fn android_audio_is_playing() -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return false;
         };
         let Some(slot) = ANDROID_MEDIA_PLAYER.get() else {
@@ -1703,7 +1789,7 @@ mod imp {
     }
 
     pub fn android_audio_stop() {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return;
         };
         let Some(slot) = ANDROID_MEDIA_PLAYER.get() else {
@@ -1747,7 +1833,7 @@ mod imp {
     }
 
     pub fn android_record_start(out_path: &str) -> Result<(), String> {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return Err("Android runtime not initialized.".to_owned());
         };
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
@@ -1881,7 +1967,7 @@ mod imp {
     }
 
     pub fn android_record_stop() -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return false;
         };
         let Some(slot) = ANDROID_MEDIA_RECORDER.get() else {
@@ -1902,7 +1988,7 @@ mod imp {
     }
 
     pub fn android_record_cancel() {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return;
         };
         let Some(slot) = ANDROID_MEDIA_RECORDER.get() else {
@@ -1942,30 +2028,39 @@ mod imp {
     }
 
     pub fn android_notify_message(title: &str, body: &str) {
-        android_notify_chat_message(0, 0, title, body);
+        android_notify_chat_message(0, 0, "", title, body);
     }
 
-    pub fn android_notify_chat_message(account_id: u64, chat_id: u64, title: &str, body: &str) {
+    pub fn android_notify_chat_message(
+        account_id: u64,
+        chat_id: u64,
+        chat_jid: &str,
+        title: &str,
+        body: &str,
+    ) {
         let Some(vm) = get_java_vm() else {
             return;
         };
+        let chat_jid = chat_jid.to_owned();
         let title = title.to_owned();
         let body = body.to_owned();
         let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let _ = (|| -> jni::errors::Result<()> {
                 if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
+                    let j_jid = env.new_string(&chat_jid)?;
                     let j_title = env.new_string(&title)?;
                     let j_body = env.new_string(&body)?;
                     let _ = env.call_static_method(
                         &cls,
                         jni_str!("postMessageNotification"),
                         jni_sig!(
-                            "(Landroid/content/Context;JJLjava/lang/String;Ljava/lang/String;)V"
+                            "(Landroid/content/Context;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
                         ),
                         &[
                             JValue::Object(&ctx),
                             JValue::Long(account_id as i64),
                             JValue::Long(chat_id as i64),
+                            JValue::Object(&j_jid),
                             JValue::Object(&j_title),
                             JValue::Object(&j_body),
                         ],
@@ -1981,7 +2076,7 @@ mod imp {
     pub(crate) fn push_notif_action(action: AndroidNotifAction) {
         let q = NOTIF_ACTION_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
         q.lock().unwrap_or_else(|e| e.into_inner()).push(action);
-        if let Some(ctx) = EGUI_CTX.get() {
+        if let Some(ctx) = get_egui_ctx() {
             ctx.request_repaint();
         }
     }
@@ -1996,7 +2091,7 @@ mod imp {
 
     pub(crate) fn mark_biometric_unlocked() {
         BIOMETRIC_UNLOCKED.store(true, Ordering::Release);
-        if let Some(ctx) = EGUI_CTX.get() {
+        if let Some(ctx) = get_egui_ctx() {
             ctx.request_repaint();
         }
     }
@@ -2006,7 +2101,20 @@ mod imp {
     }
 
     pub fn android_biometric_available() -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let cache = BIOMETRIC_AVAIL_CACHE.get_or_init(|| {
+            Mutex::new((
+                Instant::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .unwrap_or_else(Instant::now),
+                false,
+            ))
+        });
+        if let Ok(guard) = cache.lock() {
+            if guard.0.elapsed() < Duration::from_secs(5) {
+                return guard.1;
+            }
+        }
+        let Some(app) = get_android_app() else {
             return false;
         };
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
@@ -2040,6 +2148,9 @@ mod imp {
             std::mem::forget(activity);
             Ok(())
         });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), avail);
+        }
         avail
     }
 
@@ -2062,6 +2173,20 @@ mod imp {
         });
     }
 
+    pub fn android_cancel_biometric_unlock() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &BIOMETRIC_CLS,
+                "org.obsidianchat.app.OnyxBiometricHelper",
+            ) {
+                let _ = env.call_static_method(&cls, jni_str!("cancel"), jni_sig!("()V"), &[]);
+            }
+            clear_if_exception(env);
+        });
+    }
+
     pub fn poll_android_incoming_share() -> Option<IncomingShare> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2073,7 +2198,7 @@ mod imp {
         }
         LAST_SHARE_POLL_MS.store(now_ms, Ordering::Relaxed);
 
-        let app = ANDROID_APP.get()?;
+        let app = get_android_app()?;
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
         let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
         if vm_ptr.is_null() || act_ptr.is_null() {
@@ -2140,7 +2265,7 @@ mod imp {
     }
 
     pub fn android_updates_dir() -> Option<PathBuf> {
-        let app = ANDROID_APP.get()?;
+        let app = get_android_app()?;
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
         let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
         if vm_ptr.is_null() || act_ptr.is_null() {
@@ -2185,7 +2310,7 @@ mod imp {
     }
 
     pub fn android_install_apk(path: &str) -> bool {
-        let Some(app) = ANDROID_APP.get() else {
+        let Some(app) = get_android_app() else {
             return false;
         };
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
@@ -2221,6 +2346,52 @@ mod imp {
             Ok(())
         });
         started
+    }
+
+    pub fn android_open_local_file(path: &str, mime: &str) -> bool {
+        let Some(app) = get_android_app() else {
+            return false;
+        };
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return false;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut opened = false;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let _ = (|| -> jni::errors::Result<()> {
+                if let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &FILE_PROVIDER_CLS,
+                    "org.obsidianchat.app.OnyxFileProvider",
+                )? {
+                    let j_path = env.new_string(path)?;
+                    let j_mime = env.new_string(mime)?;
+                    if let Ok(v) = env.call_static_method(
+                        &cls,
+                        jni_str!("openFileWithChooser"),
+                        jni_sig!(
+                            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z"
+                        ),
+                        &[
+                            JValue::Object(&activity),
+                            JValue::Object(&j_path),
+                            JValue::Object(&j_mime),
+                        ],
+                    ) {
+                        opened = v.z().unwrap_or(false);
+                    }
+                }
+                Ok(())
+            })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            Ok(())
+        });
+        opened
     }
 
     pub fn set_android_background_enabled(enabled: bool) {
@@ -2380,7 +2551,7 @@ mod imp {
     }
 
     pub fn render_emoji_rgba(cluster: &str, size_px: u32) -> Option<egui::ColorImage> {
-        let app = ANDROID_APP.get()?;
+        let app = get_android_app()?;
         let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
         let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
         if vm_ptr.is_null() || act_ptr.is_null() {
@@ -2455,6 +2626,9 @@ mod imp {
     pub fn render_emoji_rgba(_cluster: &str, _size_px: u32) -> Option<egui::ColorImage> {
         None
     }
+    pub fn is_insets_refresh_active() -> bool {
+        false
+    }
     pub fn safe_insets_dp(_pixels_per_point: f32) -> (f32, f32) {
         (0.0, 0.0)
     }
@@ -2490,7 +2664,13 @@ mod imp {
     }
     pub fn android_record_cancel() {}
     pub fn android_notify_message(_title: &str, _body: &str) {}
-    pub fn android_notify_chat_message(_account_id: u64, _chat_id: u64, _title: &str, _body: &str) {
+    pub fn android_notify_chat_message(
+        _account_id: u64,
+        _chat_id: u64,
+        _chat_jid: &str,
+        _title: &str,
+        _body: &str,
+    ) {
     }
     pub fn drain_android_notif_actions() -> Vec<AndroidNotifAction> {
         Vec::new()
@@ -2499,6 +2679,7 @@ mod imp {
         false
     }
     pub fn android_request_biometric_unlock() {}
+    pub fn android_cancel_biometric_unlock() {}
     pub fn take_android_biometric_unlocked() -> bool {
         false
     }
@@ -2509,6 +2690,9 @@ mod imp {
         None
     }
     pub fn android_install_apk(_path: &str) -> bool {
+        false
+    }
+    pub fn android_open_local_file(_path: &str, _mime: &str) -> bool {
         false
     }
     pub fn set_android_background_enabled(_enabled: bool) {}
@@ -2560,6 +2744,16 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxBackgroundService_nativeSta
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxImeView_nativeOnInsetsChanged<'local>(
+    _unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    ime_visible: jni::sys::jboolean,
+) {
+    imp::on_insets_changed(ime_visible);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_obsidianchat_app_OnyxNotificationActionReceiver_nativeOnNotificationAction<
     'local,
 >(
@@ -2569,6 +2763,7 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxNotificationActionReceiver_
     data_dir: jni::objects::JString<'local>,
     account_id: jni::sys::jlong,
     chat_id: jni::sys::jlong,
+    chat_jid_arg: jni::objects::JString<'local>,
     kind: jni::sys::jint,
     reply_text: jni::objects::JString<'local>,
 ) {
@@ -2584,7 +2779,12 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxNotificationActionReceiver_
         }
         let aid = account_id.max(0) as u64;
         let cid = chat_id.max(0) as u64;
-        if aid > 0 && cid > 0 {
+        let chat_jid = if chat_jid_arg.is_null() {
+            String::new()
+        } else {
+            chat_jid_arg.try_to_string(env).unwrap_or_default()
+        };
+        if aid > 0 && (cid > 0 || !chat_jid.is_empty()) {
             if kind == 1 {
                 let text = if reply_text.is_null() {
                     String::new()
@@ -2592,19 +2792,30 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxNotificationActionReceiver_
                     reply_text.try_to_string(env).unwrap_or_default()
                 };
                 if !text.trim().is_empty() {
-                    if crate::live::is_ui_backgrounded() {
-                        crate::live::dispatch_headless_quick_reply(aid, cid, &text);
-                    }
+                    let already_sent_headless = if crate::live::is_ui_backgrounded() {
+                        crate::live::dispatch_headless_quick_reply(aid, cid, &chat_jid, &text)
+                    } else {
+                        false
+                    };
                     imp::push_notif_action(AndroidNotifAction::Reply {
                         account_id: aid,
                         chat_id: cid,
+                        chat_jid,
                         text,
+                        already_sent_headless,
                     });
                 }
             } else if kind == 2 {
+                let already_sent_headless = if crate::live::is_ui_backgrounded() {
+                    crate::live::dispatch_headless_mark_read(aid, cid, &chat_jid)
+                } else {
+                    false
+                };
                 imp::push_notif_action(AndroidNotifAction::MarkRead {
                     account_id: aid,
                     chat_id: cid,
+                    chat_jid,
+                    already_sent_headless,
                 });
             }
         }
@@ -2628,19 +2839,19 @@ pub extern "system" fn Java_org_obsidianchat_app_OnyxBiometricHelper_nativeOnBio
 pub use imp::init;
 pub use imp::{
     acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
-    android_background_is_running, android_biometric_available,
+    android_background_is_running, android_biometric_available, android_cancel_biometric_unlock,
     android_has_notification_permission, android_install_apk,
     android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
-    android_record_cancel, android_record_start, android_record_stop,
+    android_open_local_file, android_record_cancel, android_record_start, android_record_stop,
     android_request_biometric_unlock, android_request_ignore_battery_optimizations,
     android_request_notification_permission, android_updates_dir, android_webview_close_all,
     android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
     copy_to_clipboard, drain_android_notif_actions, drain_ime_events, ensure_keyboard_visible,
-    install_android_system_fonts, move_task_to_back, open_url, open_whatsapp_directly,
-    poll_android_incoming_share, register_egui_ctx, release_pairing_wake_lock, render_emoji_rgba,
-    safe_insets_dp, set_android_background_enabled, start_pairing_keepalive,
-    stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard, sync_soft_keyboard_focus,
-    take_android_biometric_unlocked,
+    install_android_system_fonts, is_insets_refresh_active, move_task_to_back, open_url,
+    open_whatsapp_directly, poll_android_incoming_share, register_egui_ctx,
+    release_pairing_wake_lock, render_emoji_rgba, safe_insets_dp, set_android_background_enabled,
+    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard,
+    sync_soft_keyboard_focus, take_android_biometric_unlocked,
 };
 
 #[cfg(test)]

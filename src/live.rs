@@ -483,6 +483,7 @@ pub enum LiveCommand {
         is_image: bool,
         gif_playback: bool,
         thumb_bytes: Option<Vec<u8>>,
+        reply_to: Option<QuotedReply>,
     },
     SendVoiceNote {
         account_id: u64,
@@ -504,6 +505,7 @@ pub enum LiveCommand {
         account_id: u64,
         jid: String,
         wa_ids: Vec<String>,
+        sender_jid: Option<String>,
     },
     SyncContactsAndGroups {
         account_id: u64,
@@ -628,6 +630,7 @@ pub(crate) struct BgNotifyConfig {
     pub quiet_hours_end: String,
     pub account_names: HashMap<u64, String>,
     pub muted_accounts: HashSet<u64>,
+    pub muted_chat_jids: HashSet<(u64, String)>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub chat_ids_by_jid: HashMap<(u64, String), u64>,
 }
@@ -652,18 +655,40 @@ pub fn is_ui_backgrounded() -> bool {
     if !UI_ATTACHED.load(Ordering::Acquire) {
         return true;
     }
-    epoch_millis_now().saturating_sub(UI_LAST_TICK_MS.load(Ordering::Acquire)) > 2500
+    epoch_millis_now().saturating_sub(UI_LAST_TICK_MS.load(Ordering::Acquire)) > 9500
 }
 
 pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
     let mut chat_ids_by_jid = HashMap::new();
+    let mut muted_chat_jids = HashSet::new();
     for acc in accounts {
         for chat in &acc.chats {
             if let Some(j) = &chat.wa_jid {
                 chat_ids_by_jid.insert((acc.id, j.clone()), chat.id);
+                if chat.muted {
+                    muted_chat_jids.insert((acc.id, j.clone()));
+                }
             }
             if let Some(aj) = &chat.alt_jid {
                 chat_ids_by_jid.insert((acc.id, aj.clone()), chat.id);
+                if chat.muted {
+                    muted_chat_jids.insert((acc.id, aj.clone()));
+                }
+            }
+        }
+        for (lid, pn) in &acc.lid_pn_map {
+            if let Some(&cid) = chat_ids_by_jid
+                .get(&(acc.id, pn.clone()))
+                .or_else(|| chat_ids_by_jid.get(&(acc.id, lid.clone())))
+            {
+                chat_ids_by_jid.entry((acc.id, lid.clone())).or_insert(cid);
+                chat_ids_by_jid.entry((acc.id, pn.clone())).or_insert(cid);
+            }
+            if muted_chat_jids.contains(&(acc.id, pn.clone()))
+                || muted_chat_jids.contains(&(acc.id, lid.clone()))
+            {
+                muted_chat_jids.insert((acc.id, lid.clone()));
+                muted_chat_jids.insert((acc.id, pn.clone()));
             }
         }
     }
@@ -678,6 +703,7 @@ pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
         quiet_hours_end: settings.quiet_hours_end.clone(),
         account_names: accounts.iter().map(|a| (a.id, a.name.clone())).collect(),
         muted_accounts: accounts.iter().filter(|a| a.muted).map(|a| a.id).collect(),
+        muted_chat_jids,
         chat_ids_by_jid,
     };
     let slot = BG_NOTIFY_CONFIG.get_or_init(|| Mutex::new(BgNotifyConfig::default()));
@@ -699,10 +725,19 @@ fn parse_hhmm_mins(s: &str) -> Option<u16> {
 pub(crate) fn should_send_bg_notification(
     cfg: &BgNotifyConfig,
     account_id: u64,
+    chat_jid: &str,
+    alt_jid: Option<&str>,
     is_group: bool,
     cur_mins: u16,
 ) -> bool {
     if !cfg.enabled || cfg.global_mute || cfg.muted_accounts.contains(&account_id) {
+        return false;
+    }
+    if cfg
+        .muted_chat_jids
+        .contains(&(account_id, chat_jid.to_owned()))
+        || alt_jid.is_some_and(|aj| cfg.muted_chat_jids.contains(&(account_id, aj.to_owned())))
+    {
         return false;
     }
     if cfg.mute_groups_only && is_group {
@@ -813,12 +848,15 @@ impl LiveManager {
                             _ = watch_tick.tick() => {
                                 // ZapFast LinkWatch: recover silently wedged sockets after sleep/network switch
                                 for sess in sessions.values() {
-                                    if sess.connected.load(std::sync::atomic::Ordering::Relaxed)
+                                    if sess.connected.load(Ordering::Relaxed)
                                         && !sess.client.is_socket_connected()
+                                        && !sess.reconnecting.swap(true, Ordering::AcqRel)
                                     {
                                         let client = sess.client.clone();
+                                        let reconnecting = sess.reconnecting.clone();
                                         tokio::spawn(async move {
                                             client.reconnect_immediately().await;
+                                            reconnecting.store(false, Ordering::Release);
                                         });
                                     }
                                 }
@@ -971,31 +1009,27 @@ impl LiveManager {
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
+                                    let connected = sess.connected.clone();
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
+                                        if !connected.load(Ordering::Acquire) {
+                                            for _ in 0..30 {
+                                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                                if connected.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         let parsed: Result<Jid, _> = jid.parse();
                                         match parsed {
                                             Ok(target) => {
                                                 let send_res = if let Some(ref qr) = reply_to
-                                                    && let Some(ref stanza_id) = qr.wa_id
-                                                    && !stanza_id.is_empty()
+                                                    && let Some(ctx_info) = build_reply_context_info(qr)
                                                 {
-                                                    let mut quoted = wa::Message::default();
-                                                    quoted.conversation = Some(qr.preview.clone());
-                                                    let mut ctx_info = wa::ContextInfo::default();
-                                                    ctx_info.stanza_id = Some(stanza_id.clone());
-                                                    if let Some(ref part) = qr.participant {
-                                                        if !part.is_empty() {
-                                                            ctx_info.participant =
-                                                                Some(part.clone());
-                                                        }
-                                                    }
-                                                    ctx_info.quoted_message =
-                                                        MessageField::some(quoted);
                                                     let mut ext =
                                                         wa::message::ExtendedTextMessage::default();
-                                                    ext.text = Some(text);
+                                                    ext.text = Some(text.clone());
                                                     ext.context_info =
                                                         MessageField::some(ctx_info);
                                                     let mut wa_msg = wa::Message::default();
@@ -1003,17 +1037,53 @@ impl LiveManager {
                                                         MessageField::some(ext);
                                                     client.send_message(target, wa_msg).await
                                                 } else {
-                                                    client.send_text(target, text).await
+                                                    client.send_text(target, text.clone()).await
                                                 };
                                                 match send_res {
                                                     Ok(res) => {
+                                                        let wa_id_str = res.message_id.to_string();
+                                                        if !UI_ATTACHED.load(Ordering::Acquire) {
+                                                            let now_secs = chrono::Utc::now().timestamp();
+                                                            append_live_journal(JournalEvent::InboundMessage {
+                                                                account_id,
+                                                                chat_jid: jid.clone(),
+                                                                alt_jid: None,
+                                                                chat_name: String::new(),
+                                                                is_group: jid.ends_with("@g.us"),
+                                                                msg: Box::new(LiveMessageData {
+                                                                    wa_id: wa_id_str.clone(),
+                                                                    sender: "You".to_owned(),
+                                                                    sender_jid: None,
+                                                                    sender_alt_jid: None,
+                                                                    body: text,
+                                                                    outgoing: true,
+                                                                    timestamp_secs: now_secs,
+                                                                    time_label: chrono::Local::now()
+                                                                        .format("%H:%M")
+                                                                        .to_string(),
+                                                                    status: DeliveryStatus::Sent,
+                                                                    media_caption: None,
+                                                                    media_path: None,
+                                                                    media_spec: None,
+                                                                    attachment: None,
+                                                                    voice_note: None,
+                                                                    reply_to: None,
+                                                                    location: None,
+                                                                    contact_card: None,
+                                                                    poll: None,
+                                                                    delivered_by: Vec::new(),
+                                                                    read_by: Vec::new(),
+                                                                    reactions: Vec::new(),
+                                                                }),
+                                                            });
+                                                        }
                                                         emit(
                                                             &tx,
                                                             &wk,
                                                             LiveEvent::MessageSent {
                                                                 account_id,
                                                                 local_msg_id,
-                                                                wa_id: Some(res.message_id.to_string()),
+                                                                wa_id: Some(wa_id_str),
                                                                 ok: true,
                                                                 error: None,
                                                             },
@@ -1049,6 +1119,18 @@ impl LiveManager {
                                             }
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MessageSent {
+                                            account_id,
+                                            local_msg_id,
+                                            wa_id: None,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::SendMedia {
@@ -1062,6 +1144,7 @@ impl LiveManager {
                                 is_image,
                                 gif_playback,
                                 thumb_bytes: custom_thumb,
+                                reply_to,
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
@@ -1092,6 +1175,9 @@ impl LiveManager {
                                                     .await
                                                 {
                                                     Ok(up) => {
+                                                        let reply_ctx = reply_to
+                                                            .as_ref()
+                                                            .and_then(build_reply_context_info);
                                                         let mut wa_msg = wa::Message::default();
                                                         if is_gif_video {
                                                             let mut vm = wa::message::VideoMessage::default();
@@ -1116,6 +1202,9 @@ impl LiveManager {
                                                             if let Some(t) = thumb_bytes {
                                                                 vm.jpeg_thumbnail = Some(t);
                                                             }
+                                                            if let Some(ctx_info) = reply_ctx {
+                                                                vm.context_info = MessageField::some(ctx_info);
+                                                            }
                                                             wa_msg.video_message = MessageField::some(vm);
                                                         } else if is_image {
                                                             let mut im = wa::message::ImageMessage::default();
@@ -1139,6 +1228,9 @@ impl LiveManager {
                                                             if let Some(t) = thumb_bytes {
                                                                 im.jpeg_thumbnail = Some(t);
                                                             }
+                                                            if let Some(ctx_info) = reply_ctx {
+                                                                im.context_info = MessageField::some(ctx_info);
+                                                            }
                                                             wa_msg.image_message = MessageField::some(im);
                                                         } else {
                                                             let mut dm = wa::message::DocumentMessage::default();
@@ -1156,6 +1248,9 @@ impl LiveManager {
                                                             dm.title = Some(filename);
                                                             if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
                                                                 dm.caption = Some(cap);
+                                                            }
+                                                            if let Some(ctx_info) = reply_ctx {
+                                                                dm.context_info = MessageField::some(ctx_info);
                                                             }
                                                             wa_msg.document_message = MessageField::some(dm);
                                                         }
@@ -1210,6 +1305,18 @@ impl LiveManager {
                                             ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MessageSent {
+                                            account_id,
+                                            local_msg_id,
+                                            wa_id: None,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::SendVoiceNote {
@@ -1308,6 +1415,18 @@ impl LiveManager {
                                             ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MessageSent {
+                                            account_id,
+                                            local_msg_id,
+                                            wa_id: None,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::DownloadMedia {
@@ -1430,14 +1549,19 @@ impl LiveManager {
                                 account_id,
                                 jid,
                                 wa_ids,
+                                sender_jid,
                             } => {
                                 if let Some(sess) = sessions.get(&account_id) {
                                     let client = sess.client.clone();
                                     tokio::spawn(async move {
                                         if let Ok(target) = jid.parse::<Jid>() {
+                                            let sender_parsed =
+                                                sender_jid.as_deref().and_then(|s| s.parse::<Jid>().ok());
                                             let refs: Vec<&str> =
                                                 wa_ids.iter().map(|s| s.as_str()).collect();
-                                            let _ = client.mark_as_read(&target, None, &refs).await;
+                                            let _ = client
+                                                .mark_as_read(&target, sender_parsed.as_ref(), &refs)
+                                                .await;
                                         }
                                     });
                                 }
@@ -2194,8 +2318,22 @@ impl LiveManager {
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
-                                        let Ok(target) = jid.parse::<Jid>() else {
-                                            return;
+                                        let target = match jid.parse::<Jid>() {
+                                            Ok(t) => t,
+                                            Err(err) => {
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::MessageSent {
+                                                        account_id,
+                                                        local_msg_id,
+                                                        wa_id: None,
+                                                        ok: false,
+                                                        error: Some(format!("Invalid recipient JID: {err}")),
+                                                    },
+                                                );
+                                                return;
+                                            }
                                         };
                                         let mut loc = wa::message::LocationMessage::default();
                                         loc.degrees_latitude = Some(lat);
@@ -2229,6 +2367,18 @@ impl LiveManager {
                                             ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MessageSent {
+                                            account_id,
+                                            local_msg_id,
+                                            wa_id: None,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::SendSticker {
@@ -2242,8 +2392,22 @@ impl LiveManager {
                                     let tx = evt_tx.clone();
                                     let wk = worker_waker.clone();
                                     tokio::spawn(async move {
-                                        let Ok(target) = jid.parse::<Jid>() else {
-                                            return;
+                                        let target = match jid.parse::<Jid>() {
+                                            Ok(t) => t,
+                                            Err(err) => {
+                                                emit(
+                                                    &tx,
+                                                    &wk,
+                                                    LiveEvent::MessageSent {
+                                                        account_id,
+                                                        local_msg_id,
+                                                        wa_id: None,
+                                                        ok: false,
+                                                        error: Some(format!("Invalid recipient JID: {err}")),
+                                                    },
+                                                );
+                                                return;
+                                            }
                                         };
                                         let Ok(bytes) = tokio::fs::read(&file_path).await else {
                                             emit(
@@ -2326,6 +2490,18 @@ impl LiveManager {
                                             ),
                                         }
                                     });
+                                } else {
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::MessageSent {
+                                            account_id,
+                                            local_msg_id,
+                                            wa_id: None,
+                                            ok: false,
+                                            error: Some("Account session is offline.".to_owned()),
+                                        },
+                                    );
                                 }
                             }
                             LiveCommand::CreateGroup {
@@ -2724,7 +2900,13 @@ impl LiveManager {
                                 }
                             }
                             LiveCommand::Disconnect { account_id } => {
-                                sessions.remove(&account_id);
+                                if let Some(sess) = sessions.remove(&account_id) {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        sess.handle.shutdown(),
+                                    )
+                                    .await;
+                                }
                                 emit(
                                     &evt_tx,
                                     &worker_waker,
@@ -2740,7 +2922,11 @@ impl LiveManager {
                             } => {
                                 if let Some(sess) = sessions.remove(&account_id) {
                                     let _ = sess.client.logout().await;
-                                    drop(sess.handle);
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        sess.handle.shutdown(),
+                                    )
+                                    .await;
                                 }
                                 let _ = std::fs::remove_file(&db_path);
                                 let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
@@ -2792,7 +2978,8 @@ async fn start_or_relink_session(
     worker_waker: &UiWaker,
 ) {
     if let Some(prev) = sessions.remove(&account_id) {
-        drop(prev.handle);
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), prev.handle.shutdown()).await;
     }
     emit(
         evt_tx,
@@ -2845,6 +3032,7 @@ async fn start_or_relink_session(
                             handle,
                             client,
                             connected: connected_flag,
+                            reconnecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                             pairing_phone,
                             pair_code_needs_refresh,
                             poll_secrets,
@@ -2905,22 +3093,28 @@ pub fn start_headless_background_sync() {
     }
 }
 
-pub fn dispatch_headless_quick_reply(account_id: u64, chat_id: u64, raw_text: &str) {
+pub fn dispatch_headless_quick_reply(
+    account_id: u64,
+    chat_id: u64,
+    chat_jid_fallback: &str,
+    raw_text: &str,
+) -> bool {
     let text = raw_text.trim().to_owned();
     if text.is_empty() {
-        return;
+        return false;
     }
-    let Some(state) = crate::model::load_state() else {
-        return;
-    };
-    let Some(wa_jid) = state
-        .accounts
-        .iter()
-        .find(|a| a.id == account_id)
-        .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
-        .and_then(|c| c.wa_jid.clone())
-    else {
-        return;
+    let wa_jid = crate::model::load_state()
+        .and_then(|state| {
+            state
+                .accounts
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.chats.into_iter().find(|c| c.id == chat_id))
+                .and_then(|c| c.wa_jid)
+        })
+        .or_else(|| (!chat_jid_fallback.is_empty()).then_some(chat_jid_fallback.to_owned()));
+    let Some(wa_jid) = wa_jid else {
+        return false;
     };
     let live = LiveManager::global();
     if has_saved_session(account_id) {
@@ -2937,6 +3131,83 @@ pub fn dispatch_headless_quick_reply(account_id: u64, chat_id: u64, raw_text: &s
         text,
         reply_to: None,
     });
+    true
+}
+
+pub fn dispatch_headless_mark_read(account_id: u64, chat_id: u64, chat_jid_fallback: &str) -> bool {
+    let Some(state) = crate::model::load_state() else {
+        return false;
+    };
+    if !state.settings.send_read_receipts {
+        return false;
+    }
+    let chat_opt = state
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .and_then(|a| {
+            if chat_id > 0 {
+                a.chats.iter().find(|c| c.id == chat_id)
+            } else {
+                a.chats
+                    .iter()
+                    .find(|c| c.wa_jid.as_deref() == Some(chat_jid_fallback))
+            }
+        });
+    let Some(wa_jid) = chat_opt
+        .and_then(|c| c.wa_jid.clone())
+        .or_else(|| (!chat_jid_fallback.is_empty()).then_some(chat_jid_fallback.to_owned()))
+    else {
+        return false;
+    };
+    let live = LiveManager::global();
+    if has_saved_session(account_id) {
+        live.send(LiveCommand::EnsureConnected {
+            account_id,
+            db_path: session_db_path(account_id),
+        });
+    }
+    if let Some(chat) = chat_opt {
+        let mut by_sender: HashMap<Option<String>, Vec<String>> = HashMap::new();
+        for m in chat.messages.iter().rev().take(60) {
+            if !m.outgoing {
+                if let Some(wid) = &m.wa_id {
+                    let s = if chat.is_group {
+                        m.sender_jid.clone()
+                    } else {
+                        None
+                    };
+                    by_sender.entry(s).or_default().push(wid.clone());
+                }
+            }
+        }
+        for (sender_jid, wa_ids) in by_sender {
+            if !wa_ids.is_empty() {
+                live.send(LiveCommand::MarkRead {
+                    account_id,
+                    jid: wa_jid.clone(),
+                    wa_ids,
+                    sender_jid,
+                });
+            }
+        }
+    }
+    true
+}
+
+fn build_reply_context_info(qr: &QuotedReply) -> Option<wa::ContextInfo> {
+    let stanza_id = qr.wa_id.as_deref().filter(|s| !s.is_empty())?;
+    let mut quoted = wa::Message::default();
+    quoted.conversation = Some(qr.preview.clone());
+    let mut ctx_info = wa::ContextInfo::default();
+    ctx_info.stanza_id = Some(stanza_id.to_owned());
+    if let Some(ref part) = qr.participant {
+        if !part.is_empty() {
+            ctx_info.participant = Some(part.clone());
+        }
+    }
+    ctx_info.quoted_message = MessageField::some(quoted);
+    Some(ctx_info)
 }
 
 type PollSecretsMap = Arc<Mutex<HashMap<String, (String, Vec<u8>, Vec<String>)>>>;
@@ -2945,6 +3216,7 @@ struct ActiveSession {
     handle: BotHandle,
     client: Arc<Client>,
     connected: Arc<std::sync::atomic::AtomicBool>,
+    reconnecting: Arc<std::sync::atomic::AtomicBool>,
     pairing_phone: Arc<Mutex<Option<String>>>,
     pair_code_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
     poll_secrets: PollSecretsMap,
@@ -3857,7 +4129,14 @@ impl EventHandler for BridgeEventHandler {
                             .unwrap_or_default();
                         let now = Local::now();
                         let cur_mins = (now.hour() * 60 + now.minute()) as u16;
-                        if should_send_bg_notification(&cfg, self.account_id, is_group, cur_mins) {
+                        if should_send_bg_notification(
+                            &cfg,
+                            self.account_id,
+                            &chat_jid,
+                            alt_jid.as_deref(),
+                            is_group,
+                            cur_mins,
+                        ) {
                             record_bg_notified(&live_msg.wa_id);
                             let acc_label = cfg
                                 .account_names
@@ -3907,6 +4186,7 @@ impl EventHandler for BridgeEventHandler {
                                 crate::android_bridge::android_notify_chat_message(
                                     self.account_id,
                                     resolved_chat_id,
+                                    &chat_jid,
                                     &title,
                                     &body,
                                 );
@@ -5020,23 +5300,82 @@ mod bg_sync_tests {
             quiet_hours_end: "07:30".to_owned(),
             account_names: HashMap::new(),
             muted_accounts: HashSet::from([9]),
+            muted_chat_jids: HashSet::from([(1, "muted@s.whatsapp.net".to_owned())]),
             chat_ids_by_jid: HashMap::new(),
         };
 
         // Allowed DM at 14:00
-        assert!(should_send_bg_notification(&cfg, 1, false, 14 * 60));
+        assert!(should_send_bg_notification(
+            &cfg,
+            1,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            14 * 60
+        ));
+        // Suppressed individually muted chat
+        assert!(!should_send_bg_notification(
+            &cfg,
+            1,
+            "muted@s.whatsapp.net",
+            None,
+            false,
+            14 * 60
+        ));
         // Suppressed group when mute_groups_only=true
-        assert!(!should_send_bg_notification(&cfg, 1, true, 14 * 60));
+        assert!(!should_send_bg_notification(
+            &cfg,
+            1,
+            "grp@g.us",
+            None,
+            true,
+            14 * 60
+        ));
         // Suppressed muted account
-        assert!(!should_send_bg_notification(&cfg, 9, false, 14 * 60));
+        assert!(!should_send_bg_notification(
+            &cfg,
+            9,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            14 * 60
+        ));
         // Suppressed during overnight quiet hours (23:30 and 06:00)
-        assert!(!should_send_bg_notification(&cfg, 1, false, 23 * 60 + 30));
-        assert!(!should_send_bg_notification(&cfg, 1, false, 6 * 60));
+        assert!(!should_send_bg_notification(
+            &cfg,
+            1,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            23 * 60 + 30
+        ));
+        assert!(!should_send_bg_notification(
+            &cfg,
+            1,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            6 * 60
+        ));
         // Allowed right at quiet-hours end boundary (07:30)
-        assert!(should_send_bg_notification(&cfg, 1, false, 7 * 60 + 30));
+        assert!(should_send_bg_notification(
+            &cfg,
+            1,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            7 * 60 + 30
+        ));
         // Suppressed when global_mute=true
         cfg.global_mute = true;
-        assert!(!should_send_bg_notification(&cfg, 1, false, 14 * 60));
+        assert!(!should_send_bg_notification(
+            &cfg,
+            1,
+            "alice@s.whatsapp.net",
+            None,
+            false,
+            14 * 60
+        ));
     }
 
     #[test]

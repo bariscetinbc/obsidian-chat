@@ -123,47 +123,134 @@ pub fn chat_matches_query(chat: &Chat, query_lower: &str) -> bool {
 }
 
 /// Computes a cross-account contact deduplication key for Unified Chat merging.
-pub fn normalized_contact_key(chat: &Chat) -> String {
-    if !chat.is_group {
-        let mut digits: String = chat.phone.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() < 7 {
-            if let Some(jid) = &chat.wa_jid {
-                let user = jid.split('@').next().unwrap_or("");
+/// Returns `None` if the chat has no reliable cross-account identifier and should never merge.
+pub fn normalized_contact_key(chat: &Chat) -> Option<String> {
+    if chat.is_group {
+        if let Some(jid) = chat
+            .wa_jid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("grp_jid:{}", jid.to_lowercase()));
+        }
+        return None;
+    }
+
+    let mut digits: String = chat.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 7 {
+        for jid in [chat.wa_jid.as_deref(), chat.alt_jid.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let lower = jid.trim().to_ascii_lowercase();
+            if lower.ends_with("@s.whatsapp.net") {
+                let user = lower.split('@').next().unwrap_or("");
                 let jid_digits: String = user.chars().filter(|c| c.is_ascii_digit()).collect();
                 if jid_digits.len() >= 7 {
                     digits = jid_digits;
+                    break;
                 }
             }
         }
-        if digits.len() >= 7 {
-            let start = digits.len().saturating_sub(10);
-            return format!("pn:{}", &digits[start..]);
-        }
     }
-    let prefix = if chat.is_group { "grp" } else { "dm" };
-    format!("{prefix}:{}", chat.display_name().trim().to_lowercase())
+    if digits.len() >= 7 {
+        let start = digits.len().saturating_sub(10);
+        return Some(format!("pn:{}", &digits[start..]));
+    }
+
+    let name = chat.display_name().trim().to_lowercase();
+    if name.is_empty() {
+        None
+    } else {
+        Some(format!("dm:{name}"))
+    }
 }
 
-/// Deduplicates already-sorted `(acc_idx, chat_idx, pinned, last_ts)` Unified Chat rows
-/// by `normalized_contact_key`, returning `(acc_idx, chat_idx, pinned, last_ts, merged_count)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedChatRow {
+    pub acc_idx: usize,
+    pub chat_idx: usize,
+    pub pinned: bool,
+    pub last_ts: i64,
+    pub merged_count: usize,
+    pub total_unread: usize,
+    /// All `(account_id, chat_id)` pairs merged into this row (representative first or sorted by recency).
+    pub merged_targets: Vec<(u64, u64)>,
+}
+
+/// Deduplicates `(acc_idx, chat_idx, pinned, last_ts)` Unified Chat rows across distinct accounts
+/// by `normalized_contact_key`, aggregating unread badges, preserving pinned status, selecting
+/// the freshest representative chat, and keeping every merged `(account_id, chat_id)` reachable.
 pub fn merge_unified_chat_rows(
     accounts: &[crate::model::Account],
     rows: Vec<(usize, usize, bool, i64)>,
-) -> Vec<(usize, usize, bool, i64, usize)> {
-    let mut index_by_key: HashMap<String, usize> = HashMap::new();
-    let mut out: Vec<(usize, usize, bool, i64, usize)> = Vec::with_capacity(rows.len());
+) -> Vec<UnifiedChatRow> {
+    struct Bucket {
+        row: UnifiedChatRow,
+        seen_accounts: Vec<usize>,
+        rep_unread: usize,
+    }
+
+    let mut buckets: Vec<Bucket> = Vec::with_capacity(rows.len());
+    let mut index_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+
     for (acc_idx, chat_idx, pinned, last_ts) in rows {
-        let Some(chat) = accounts.get(acc_idx).and_then(|a| a.chats.get(chat_idx)) else {
+        let Some(acc) = accounts.get(acc_idx) else {
             continue;
         };
-        let key = normalized_contact_key(chat);
-        if let Some(&pos) = index_by_key.get(&key) {
-            out[pos].4 += 1;
+        let Some(chat) = acc.chats.get(chat_idx) else {
+            continue;
+        };
+        let target = (acc.id, chat.id);
+        let key_opt = normalized_contact_key(chat);
+
+        let matched_pos = key_opt.as_ref().and_then(|key| {
+            index_by_key.get(key).and_then(|positions| {
+                positions
+                    .iter()
+                    .copied()
+                    .find(|&pos| !buckets[pos].seen_accounts.contains(&acc_idx))
+            })
+        });
+
+        if let Some(pos) = matched_pos {
+            let b = &mut buckets[pos];
+            b.seen_accounts.push(acc_idx);
+            b.row.merged_count += 1;
+            b.row.total_unread += chat.unread_count;
+            b.row.pinned |= pinned;
+            b.row.merged_targets.push(target);
+            let better = (last_ts, chat.unread_count > 0) > (b.row.last_ts, b.rep_unread > 0);
+            if better {
+                b.row.acc_idx = acc_idx;
+                b.row.chat_idx = chat_idx;
+                b.row.last_ts = last_ts;
+                b.rep_unread = chat.unread_count;
+            }
         } else {
-            index_by_key.insert(key, out.len());
-            out.push((acc_idx, chat_idx, pinned, last_ts, 1));
+            let pos = buckets.len();
+            if let Some(key) = key_opt {
+                index_by_key.entry(key).or_default().push(pos);
+            }
+            buckets.push(Bucket {
+                row: UnifiedChatRow {
+                    acc_idx,
+                    chat_idx,
+                    pinned,
+                    last_ts,
+                    merged_count: 1,
+                    total_unread: chat.unread_count,
+                    merged_targets: vec![target],
+                },
+                seen_accounts: vec![acc_idx],
+                rep_unread: chat.unread_count,
+            });
         }
     }
+
+    let mut out: Vec<UnifiedChatRow> = buckets.into_iter().map(|b| b.row).collect();
+    out.sort_by_key(|r| (std::cmp::Reverse(r.pinned), std::cmp::Reverse(r.last_ts)));
     out
 }
 
@@ -943,17 +1030,42 @@ mod tests {
         c1.phone = "+90 555 111 2233".to_owned();
         c1.nickname = Some("Plumber".to_owned());
         c1.notes = "Fixed kitchen sink".to_owned();
+        c1.unread_count = 1;
+        c1.pinned = true;
         assert!(chat_matches_query(&c1, "plumber"));
         assert!(chat_matches_query(&c1, "kitchen"));
         assert!(!chat_matches_query(&c1, "nonexistent"));
 
+        // Account 2 has a fresher unpinned chat for the same phone number via @s.whatsapp.net alt_jid,
+        // plus an unnamed/LID-only chat and another group sharing display name.
         let mut c2 = c1.clone();
         c2.id = 20;
-        c2.phone = "905551112233".to_owned();
+        c2.phone = String::new();
+        c2.wa_jid = Some("12345678901234@lid".to_owned());
+        c2.alt_jid = Some("905551112233@s.whatsapp.net".to_owned());
+        c2.unread_count = 4;
+        c2.pinned = false;
+
         let mut c3 = base_chat(Vec::new());
         c3.id = 30;
         c3.name = "Bob".to_owned();
         c3.phone = "+1 555 999 0000".to_owned();
+        c3.unread_count = 2;
+
+        // Same-account phone duplicate must not merge with c2.
+        let mut c4 = c2.clone();
+        c4.id = 40;
+        c4.unread_count = 1;
+
+        // Distinct groups with identical name must not merge.
+        let mut g1 = base_chat(Vec::new());
+        g1.id = 50;
+        g1.name = "Family".to_owned();
+        g1.is_group = true;
+        g1.wa_jid = Some("111@g.us".to_owned());
+        let mut g2 = g1.clone();
+        g2.id = 51;
+        g2.wa_jid = Some("222@g.us".to_owned());
 
         let mk_acc = |id: u64, chats: Vec<Chat>| Account {
             id,
@@ -975,13 +1087,29 @@ mod tests {
             chats,
             active_chat_id: None,
         };
-        let accounts = vec![mk_acc(1, vec![c1]), mk_acc(2, vec![c2, c3])];
+        let accounts = vec![mk_acc(1, vec![c1, g1]), mk_acc(2, vec![c2, c3, c4, g2])];
         let merged = merge_unified_chat_rows(
             &accounts,
-            vec![(0, 0, false, 300), (1, 0, false, 200), (1, 1, false, 100)],
+            vec![
+                (0, 0, true, 100),
+                (1, 0, false, 500),
+                (1, 1, false, 200),
+                (1, 2, false, 150),
+                (0, 1, false, 90),
+                (1, 3, false, 80),
+            ],
         );
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0], (0, 0, false, 300, 2));
-        assert_eq!(merged[1], (1, 1, false, 100, 1));
+        assert_eq!(merged.len(), 5);
+        // Merged Alice keeps pinned=true, picks fresher (1, 0) ts=500, sums 1+4=5 unreads, holds both targets.
+        assert_eq!(merged[0].acc_idx, 1);
+        assert_eq!(merged[0].chat_idx, 0);
+        assert!(merged[0].pinned);
+        assert_eq!(merged[0].last_ts, 500);
+        assert_eq!(merged[0].merged_count, 2);
+        assert_eq!(merged[0].total_unread, 5);
+        assert_eq!(merged[0].merged_targets, vec![(1, 10), (2, 20)]);
+        // Groups stay separate.
+        assert!(merged.iter().any(|r| r.acc_idx == 0 && r.chat_idx == 1));
+        assert!(merged.iter().any(|r| r.acc_idx == 1 && r.chat_idx == 3));
     }
 }

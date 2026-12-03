@@ -705,148 +705,98 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
                         });
                     } else {
-                        ui.horizontal(|ui| {
-                            profile_identity(ui, (card_inner_w * 0.40).max(130.0));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Delete")
-                                                    .size(12.0)
-                                                    .color(palette.danger),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(Stroke::new(1.0, palette.danger))
-                                            .corner_radius(CornerRadius::same(7)),
+                        profile_identity(ui, card_inner_w);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            ui.label(RichText::new("Enabled").size(11.5).color(palette.dim));
+                            if toggle_switch(ui, palette, &mut acc.enabled).changed() {
+                                changed = true;
+                            }
+                            ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
+                            if toggle_switch(ui, palette, &mut acc.muted).changed() {
+                                changed = true;
+                            }
+                            ui.label(RichText::new("Tone").size(11.5).color(palette.dim));
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(acc.notify_sound.label())
+                                            .size(11.0)
+                                            .color(palette.text),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.outline))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Click to cycle notification sound for this account")
+                                .clicked()
+                            {
+                                let all = crate::model::NotificationTone::all();
+                                let cur =
+                                    all.iter().position(|&t| t == acc.notify_sound).unwrap_or(0);
+                                acc.notify_sound = all[(cur + 1) % all.len()];
+                                crate::desktop_services::play_notification_tone(acc.notify_sound);
+                                changed = true;
+                            }
+                            if acc_count > 1 {
+                                if ui
+                                    .add_enabled(
+                                        idx > 0,
+                                        egui::Button::new(RichText::new("Up").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account up in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx - 1));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        idx + 1 < acc_count,
+                                        egui::Button::new(RichText::new("Down").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account down in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx + 1));
+                                }
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                edit_id = Some(acc_id);
+                            }
+                            if is_logged_in
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Log Out")
+                                                .size(12.0)
+                                                .color(palette.warning),
                                         )
-                                        .clicked()
-                                    {
-                                        del_id = Some(acc_id);
-                                    }
-                                    if is_logged_in
-                                        && ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Log Out")
-                                                        .size(12.0)
-                                                        .color(palette.warning),
-                                                )
-                                                .fill(palette.panel)
-                                                .stroke(Stroke::new(1.0, palette.warning))
-                                                .corner_radius(CornerRadius::same(7)),
-                                            )
-                                            .on_hover_text(
-                                                "Log out and clear all local chats/session data",
-                                            )
-                                            .clicked()
-                                    {
-                                        logout_id = Some(acc_id);
-                                    }
-                                    if ui.small_button("Edit").clicked() {
-                                        edit_id = Some(acc_id);
-                                    }
-                                    if acc_count > 1 {
-                                        if ui
-                                            .add_enabled(
-                                                idx + 1 < acc_count,
-                                                egui::Button::new(RichText::new("Down").size(11.0)),
-                                            )
-                                            .on_hover_text("Move account down in left rail")
-                                            .clicked()
-                                        {
-                                            move_req = Some((idx, idx + 1));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                idx > 0,
-                                                egui::Button::new(RichText::new("Up").size(11.0)),
-                                            )
-                                            .on_hover_text("Move account up in left rail")
-                                            .clicked()
-                                        {
-                                            move_req = Some((idx, idx - 1));
-                                        }
-                                    }
-                                    ui.label(RichText::new("Tone").size(11.5).color(palette.dim));
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(acc.notify_sound.label())
-                                                    .size(11.0)
-                                                    .color(palette.text),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(Stroke::new(1.0, palette.outline))
-                                            .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .on_hover_text(
-                                            "Click to cycle notification sound for this account",
-                                        )
-                                        .clicked()
-                                    {
-                                        let all = crate::model::NotificationTone::all();
-                                        let cur = all
-                                            .iter()
-                                            .position(|&t| t == acc.notify_sound)
-                                            .unwrap_or(0);
-                                        acc.notify_sound = all[(cur + 1) % all.len()];
-                                        crate::desktop_services::play_notification_tone(
-                                            acc.notify_sound,
-                                        );
-                                        changed = true;
-                                    }
-                                    ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
-                                    if toggle_switch(ui, palette, &mut acc.muted).changed() {
-                                        changed = true;
-                                    }
-                                    ui.label(
-                                        RichText::new("Enabled").size(11.5).color(palette.dim),
-                                    );
-                                    if toggle_switch(ui, palette, &mut acc.enabled).changed() {
-                                        changed = true;
-                                    }
-                                },
-                            );
+                                        .fill(palette.panel)
+                                        .stroke(Stroke::new(1.0, palette.warning))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_text("Log out and clear all local chats/session data")
+                                    .clicked()
+                            {
+                                logout_id = Some(acc_id);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Delete").size(12.0).color(palette.danger),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.danger))
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                del_id = Some(acc_id);
+                            }
                         });
                     }
                 });
-        }
-        toggle_row(
-            ui,
-            palette,
-            "Automatic away reply",
-            "Send one automatic reply per chat (30-min cooldown) to new 1-on-1 messages.",
-            &mut app.settings.away_reply_enabled,
-            &mut app.dirty,
-        );
-        if app.settings.away_reply_enabled {
-            toggle_row(
-                ui,
-                palette,
-                "Only reply during Quiet Hours",
-                "Restrict automatic away replies to your configured Quiet Hours window.",
-                &mut app.settings.away_reply_only_quiet_hours,
-                &mut app.dirty,
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Away reply message")
-                    .size(12.0)
-                    .color(palette.secondary),
-            );
-            if ui
-                .add(
-                    TextEdit::multiline(&mut app.settings.away_reply_message)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Thanks for reaching out — I'm away right now…"),
-                )
-                .changed()
-            {
-                app.dirty = true;
-            }
         }
     });
 
@@ -1208,7 +1158,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 &mut app.dirty,
             );
             if app.settings.floating_panel_enabled {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Display mode")
                             .size(13.0)
@@ -1858,41 +1808,6 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 }
             });
         }
-        toggle_row(
-            ui,
-            palette,
-            "Automatic away reply",
-            "Send one automatic reply per chat (30-min cooldown) to new 1-on-1 messages.",
-            &mut app.settings.away_reply_enabled,
-            &mut app.dirty,
-        );
-        if app.settings.away_reply_enabled {
-            toggle_row(
-                ui,
-                palette,
-                "Only reply during Quiet Hours",
-                "Restrict automatic away replies to your configured Quiet Hours window.",
-                &mut app.settings.away_reply_only_quiet_hours,
-                &mut app.dirty,
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Away reply message")
-                    .size(12.0)
-                    .color(palette.secondary),
-            );
-            if ui
-                .add(
-                    TextEdit::multiline(&mut app.settings.away_reply_message)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Thanks for reaching out — I'm away right now…"),
-                )
-                .changed()
-            {
-                app.dirty = true;
-            }
-        }
     });
 
     settings_card(ui, palette, "Downloads", |ui| {
@@ -1932,32 +1847,61 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
         #[cfg(not(target_os = "android"))]
         {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            if ui.available_width() < 460.0 {
                 ui.label(
                     RichText::new("Web apps proxy")
                         .size(13.0)
                         .color(palette.text),
                 );
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut app.settings.webview_proxy_url)
-                            .desired_width(250.0)
-                            .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
-                    )
-                    .changed()
-                {
-                    app.dirty = true;
-                }
-                if ui.button("Apply & Reload").clicked() {
-                    app.teams.close_all();
-                    app.dirty = true;
-                    app.push_toast(
-                        "Proxy Updated",
-                        "Embedded web apps will reconnect with the updated proxy setting.",
-                        "Network",
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut app.settings.webview_proxy_url)
+                                .desired_width((ui.available_width() - 120.0).max(120.0))
+                                .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
+                        )
+                        .changed()
+                    {
+                        app.dirty = true;
+                    }
+                    if ui.button("Apply & Reload").clicked() {
+                        app.teams.close_all();
+                        app.dirty = true;
+                        app.push_toast(
+                            "Proxy Updated",
+                            "Embedded web apps will reconnect with the updated proxy setting.",
+                            "Network",
+                        );
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Web apps proxy")
+                            .size(13.0)
+                            .color(palette.text),
                     );
-                }
-            });
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut app.settings.webview_proxy_url)
+                                .desired_width(ui.available_width().clamp(160.0, 260.0))
+                                .hint_text("Optional: socks5://127.0.0.1:1080 or http://..."),
+                        )
+                        .changed()
+                    {
+                        app.dirty = true;
+                    }
+                    if ui.button("Apply & Reload").clicked() {
+                        app.teams.close_all();
+                        app.dirty = true;
+                        app.push_toast(
+                            "Proxy Updated",
+                            "Embedded web apps will reconnect with the updated proxy setting.",
+                            "Network",
+                        );
+                    }
+                });
+            }
             ui.label(
                 RichText::new("Leave blank for direct connection. Useful if your ISP resets TLS connections to sites like Discord.")
                     .size(11.0)
@@ -2040,99 +1984,107 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("Update Available: {latest_tag}"))
+                                .size(13.0)
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        if let Some(name) = asset_name.as_deref() {
                             ui.label(
-                                RichText::new(format!("Update Available: {latest_tag}"))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(palette.accent),
+                                RichText::new(format!("Package: {name}"))
+                                    .size(11.5)
+                                    .color(palette.secondary),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Open Download Page")
-                                                    .size(12.0)
-                                                    .color(palette.text),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(Stroke::new(1.0, palette.outline_strong))
-                                            .corner_radius(CornerRadius::same(8)),
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = app.teams.open_in_system_browser(&release_url);
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(url) = download_url.clone() {
+                                let name = asset_name
+                                    .clone()
+                                    .unwrap_or_else(|| "onyxhub-update".to_owned());
+                                match &app.update_download_state {
+                                    crate::desktop_services::UpdateDownloadState::Downloading(msg) => {
+                                        ui.label(
+                                            RichText::new(format!("Downloading {msg}…"))
+                                                .size(12.0)
+                                                .color(palette.accent),
+                                        );
                                     }
-                                    if let Some(url) = download_url.clone() {
-                                        let name = asset_name
-                                            .clone()
-                                            .unwrap_or_else(|| "onyxhub-update".to_owned());
-                                        match &app.update_download_state {
-                                            crate::desktop_services::UpdateDownloadState::Downloading(msg) => {
-                                                ui.label(
-                                                    RichText::new(msg.as_str())
+                                    crate::desktop_services::UpdateDownloadState::Ready(path) => {
+                                        let path = path.clone();
+                                        let btn_lbl = if cfg!(target_os = "android") {
+                                            "Install APK"
+                                        } else {
+                                            "Open Update Package"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_lbl)
                                                         .size(12.0)
-                                                        .color(palette.accent),
-                                                );
-                                            }
-                                            crate::desktop_services::UpdateDownloadState::Ready(path) => {
-                                                let path = path.clone();
-                                                let btn_lbl = if cfg!(target_os = "android") {
-                                                    "Install APK"
-                                                } else {
-                                                    "Open Update Package"
-                                                };
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(btn_lbl)
-                                                                .size(12.0)
-                                                                .strong()
-                                                                .color(palette.on_accent),
-                                                        )
-                                                        .fill(palette.accent)
-                                                        .corner_radius(CornerRadius::same(8)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if cfg!(target_os = "android") {
-                                                        if !crate::android_bridge::android_install_apk(
-                                                            &path.to_string_lossy(),
-                                                        ) {
-                                                            app.push_toast(
-                                                                "Install Permission Needed",
-                                                                "Allow OnyxHub to install unknown apps, then tap Install APK again.",
-                                                                "Updater",
-                                                            );
-                                                        }
-                                                    } else {
-                                                        crate::desktop_services::open_local_file(&path);
-                                                    }
+                                                        .strong()
+                                                        .color(palette.on_accent),
+                                                )
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if cfg!(target_os = "android") {
+                                                if !crate::android_bridge::android_install_apk(
+                                                    &path.to_string_lossy(),
+                                                ) {
+                                                    app.push_toast(
+                                                        "Install Permission Needed",
+                                                        "Allow OnyxHub to install unknown apps, then tap Install APK again.",
+                                                        "Updater",
+                                                    );
                                                 }
-                                            }
-                                            _ => {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(format!("Download & Install ({name})"))
-                                                                .size(12.0)
-                                                                .strong()
-                                                                .color(palette.on_accent),
-                                                        )
-                                                        .fill(palette.accent)
-                                                        .corner_radius(CornerRadius::same(8)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    app.start_one_tap_update(url, name);
-                                                }
+                                            } else {
+                                                crate::desktop_services::open_local_file(&path);
                                             }
                                         }
                                     }
-                                },
-                            );
+                                    _ => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(if cfg!(target_os = "android") {
+                                                        "Download APK"
+                                                    } else {
+                                                        "Download & Install"
+                                                    })
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.on_accent),
+                                                )
+                                                .fill(palette.accent)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.start_one_tap_update(url, name);
+                                        }
+                                    }
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Open Download Page")
+                                            .size(12.0)
+                                            .color(palette.text),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.outline_strong))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                let _ = app.teams.open_in_system_browser(&release_url);
+                            }
                         });
                         if let crate::desktop_services::UpdateDownloadState::Error(err) =
                             &app.update_download_state

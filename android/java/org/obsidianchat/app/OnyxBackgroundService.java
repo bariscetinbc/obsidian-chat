@@ -135,7 +135,7 @@ public final class OnyxBackgroundService extends Service {
     }
 
     public static void postMessageNotification(Context ctx, String title, String body) {
-        postMessageNotification(ctx, 0L, 0L, title, body);
+        postMessageNotification(ctx, 0L, 0L, "", title, body);
     }
 
     public static void postMessageNotification(
@@ -145,9 +145,21 @@ public final class OnyxBackgroundService extends Service {
         String title,
         String body
     ) {
+        postMessageNotification(ctx, accountId, chatId, "", title, body);
+    }
+
+    public static void postMessageNotification(
+        Context ctx,
+        long accountId,
+        long chatId,
+        String chatJid,
+        String title,
+        String body
+    ) {
         if (ctx == null) {
             return;
         }
+        String safeJid = chatJid != null ? chatJid : "";
         Context appCtx = ctx.getApplicationContext();
         NotificationManager nm = (NotificationManager) appCtx.getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) {
@@ -180,11 +192,12 @@ public final class OnyxBackgroundService extends Service {
             builder.setCategory(Notification.CATEGORY_MESSAGE);
         }
 
-        if (accountId > 0 && chatId > 0) {
+        if (accountId > 0 && (chatId > 0 || !safeJid.isEmpty())) {
             Intent replyIntent = new Intent(appCtx, OnyxNotificationActionReceiver.class);
             replyIntent.setAction(OnyxNotificationActionReceiver.ACTION_REPLY);
             replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_ACCOUNT_ID, accountId);
             replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_ID, chatId);
+            replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_JID, safeJid);
             replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_NOTIF_ID, notifId);
             int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 31) {
@@ -205,6 +218,7 @@ public final class OnyxBackgroundService extends Service {
             readIntent.setAction(OnyxNotificationActionReceiver.ACTION_MARK_READ);
             readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_ACCOUNT_ID, accountId);
             readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_ID, chatId);
+            readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_JID, safeJid);
             readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_NOTIF_ID, notifId);
             int readFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 23) {
@@ -241,11 +255,6 @@ public final class OnyxBackgroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!isEnabled(this)) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-
         ensureBackgroundChannel();
         Notification notification = buildForegroundNotification();
 
@@ -269,6 +278,12 @@ public final class OnyxBackgroundService extends Service {
                 stopSelf();
                 return START_NOT_STICKY;
             }
+        }
+
+        if (!isEnabled(this)) {
+            sRunning = false;
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         sRunning = true;
@@ -327,6 +342,12 @@ public final class OnyxBackgroundService extends Service {
             builder.setContentIntent(pi);
         }
         return builder.build();
+    }
+
+    @Override
+    public void onTimeout(int startId) {
+        sRunning = false;
+        stopSelf();
     }
 
     @Override

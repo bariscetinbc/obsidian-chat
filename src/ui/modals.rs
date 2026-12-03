@@ -54,10 +54,11 @@ fn show_sheet_or_window(
         }
         let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         let sheet_w = (screen.width() - 16.0).clamp(250.0, max_w.max(440.0));
-        let sheet_h = (screen.height() - safe_top - safe_bottom - 44.0)
-            .clamp(200.0, (max_h + 72.0).max(340.0));
+        let avail_h = (screen.height() - safe_top - safe_bottom - 16.0).max(120.0);
+        let sheet_h = avail_h.min((max_h + 72.0).max(340.0));
         let mut close_btn = false;
         Window::new(title)
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -217,7 +218,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         );
                     }
                     crate::live::LiveLinkStatus::QrCode(qr_payload) => {
-                        if !app.pair_use_phone_mode {
+                        if !app.pair_use_phone_mode && !cfg!(target_os = "android") {
                             let qr_px = (ui.available_height() - 135.0).clamp(140.0, 192.0);
                             render_qr_card_sized(ui, qr_payload, qr_px);
                             ui.label(
@@ -263,7 +264,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                                     .desired_width((ui.available_width() - 16.0).clamp(160.0, 240.0))
                                     .hint_text("+1 555 123 4567"),
                             );
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -368,7 +369,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             .color(palette.secondary),
                         );
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Pause Connection").clicked() {
                                 trigger_disconnect = true;
                             }
@@ -1177,26 +1178,39 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
                                 let scale = ((box_w - 16.0) / ts.x.max(1.0))
                                     .min((box_h - 12.0) / ts.y.max(1.0))
                                     .min(1.0);
-                                let disp = vec2((ts.x * scale).max(60.0), (ts.y * scale).max(60.0));
+                                let disp = vec2((ts.x * scale).max(1.0), (ts.y * scale).max(1.0));
                                 ui.add(
                                     egui::Image::new((tex.id(), disp))
                                         .corner_radius(CornerRadius::same(8)),
                                 );
                             } else {
+                                let decode_failed = att
+                                    .preview_path
+                                    .as_deref()
+                                    .is_none_or(|p| app.media_textures.get(p) == Some(&None));
                                 ui.label(
-                                    RichText::new("Loading preview…")
-                                        .size(12.5)
-                                        .color(palette.secondary),
+                                    RichText::new(if decode_failed {
+                                        "Unable to preview image"
+                                    } else {
+                                        "Loading preview…"
+                                    })
+                                    .size(12.5)
+                                    .color(palette.secondary),
                                 );
                             }
                         });
                     });
                 });
 
+            let has_valid_preview = att
+                .preview_path
+                .as_deref()
+                .is_some_and(|p| app.media_textures.get(p) != Some(&None));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(
+                    .add_enabled(
+                        has_valid_preview,
                         egui::Button::new(
                             RichText::new("Rotate 90°").size(12.0).color(palette.text),
                         )
@@ -1255,6 +1269,12 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
     );
 
     if !open || do_cancel {
+        if let Some(p) = att.preview_path.as_deref() {
+            let pb = std::path::Path::new(p);
+            if pb.components().any(|c| c.as_os_str() == "shared_inbox") {
+                let _ = std::fs::remove_file(pb);
+            }
+        }
         app.attachment_preview_open = false;
         app.attachment_caption.clear();
         app.pending_attachment = None;
@@ -1735,151 +1755,182 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(4, 7, 10, 246),
             );
+            let (safe_top, safe_bottom) =
+                crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let usable_rect = egui::Rect::from_min_max(
+                pos2(rect.left(), rect.top() + safe_top),
+                pos2(rect.right(), rect.bottom() - safe_bottom),
+            );
+            let card_w = (usable_rect.width() - 24.0).clamp(260.0, 340.0);
+            let card_h = (usable_rect.height() - 16.0).clamp(200.0, 500.0);
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(
-                    rect.center(),
-                    vec2(
-                        (rect.width() - 24.0).clamp(260.0, 340.0),
-                        (rect.height() - 24.0).clamp(320.0, 410.0),
-                    ),
+                    usable_rect.center(),
+                    vec2(card_w, card_h),
                 )),
                 |ui| {
                     Frame::new()
                         .fill(palette.panel)
                         .stroke(Stroke::new(1.2, palette.outline_strong))
                         .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::same(22))
+                        .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                let (ic, _) =
-                                    ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(ic.center(), 21.0, palette.accent_dim);
-                                paint_icon(
-                                    ui.painter(),
-                                    ic.shrink(11.0),
-                                    Icon::Lock,
-                                    palette.accent,
-                                );
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("OnyxHub Locked")
-                                        .size(17.0)
-                                        .strong()
-                                        .color(palette.text),
-                                );
-                                ui.label(
-                                    RichText::new("Enter your passcode to unlock")
-                                        .size(12.0)
-                                        .color(palette.secondary),
-                                );
-                                ui.add_space(10.0);
-                                let resp = ui.add(
-                                    TextEdit::singleline(&mut app.lock_pin_input)
-                                        .password(true)
-                                        .desired_width(196.0)
-                                        .hint_text("Passcode"),
-                                );
-                                if !resp.has_focus() {
-                                    resp.request_focus();
-                                }
-                                ui.add_space(10.0);
+                            ScrollArea::vertical()
+                                .id_salt("obsidian-lock-scroll")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        let (ic, _) = ui
+                                            .allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                                        ui.painter()
+                                            .circle_filled(ic.center(), 21.0, palette.accent_dim);
+                                        paint_icon(
+                                            ui.painter(),
+                                            ic.shrink(11.0),
+                                            Icon::Lock,
+                                            palette.accent,
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("OnyxHub Locked")
+                                                .size(17.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new("Enter your passcode to unlock")
+                                                .size(12.0)
+                                                .color(palette.secondary),
+                                        );
+                                        ui.add_space(10.0);
+                                        let resp = ui.add(
+                                            TextEdit::singleline(&mut app.lock_pin_input)
+                                                .password(true)
+                                                .desired_width(196.0)
+                                                .hint_text("Passcode"),
+                                        );
+                                        #[cfg(not(target_os = "android"))]
+                                        if !resp.has_focus() {
+                                            resp.request_focus();
+                                        }
+                                        let _ = resp;
+                                        ui.add_space(10.0);
 
-                                // Tactile numeric keypad for quick mouse / touch PIN entry
-                                let keypad = [
-                                    ["1", "2", "3"],
-                                    ["4", "5", "6"],
-                                    ["7", "8", "9"],
-                                    ["C", "0", "⌫"],
-                                ];
-                                for row_keys in keypad {
-                                    ui.horizontal(|ui| {
-                                        let row_w = 3.0 * 58.0 + 2.0 * 8.0;
-                                        let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                                        ui.add_space(pad);
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        for k in row_keys {
+                                        // Tactile numeric keypad for quick mouse / touch PIN entry
+                                        let keypad = [
+                                            ["1", "2", "3"],
+                                            ["4", "5", "6"],
+                                            ["7", "8", "9"],
+                                            ["C", "0", "⌫"],
+                                        ];
+                                        for row_keys in keypad {
+                                            ui.horizontal(|ui| {
+                                                let row_w = 3.0 * 58.0 + 2.0 * 8.0;
+                                                let pad =
+                                                    ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                                ui.add_space(pad);
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                for k in row_keys {
+                                                    if ui
+                                                        .add_sized(
+                                                            vec2(58.0, 34.0),
+                                                            egui::Button::new(
+                                                                RichText::new(k)
+                                                                    .size(14.0)
+                                                                    .strong()
+                                                                    .color(palette.text),
+                                                            )
+                                                            .fill(palette.surface)
+                                                            .stroke(Stroke::new(
+                                                                1.0,
+                                                                palette.outline,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(8)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        app.lock_error = None;
+                                                        match k {
+                                                            "C" => app.lock_pin_input.clear(),
+                                                            "⌫" => {
+                                                                app.lock_pin_input.pop();
+                                                            }
+                                                            digit => {
+                                                                app.lock_pin_input.push_str(digit)
+                                                            }
+                                                        }
+                                                        crate::android_bridge::sync_ime_text(
+                                                            &app.lock_pin_input,
+                                                            app.lock_pin_input
+                                                                .encode_utf16()
+                                                                .count(),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+                                        }
+
+                                        ui.add_space(4.0);
+                                        let submit = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            || ui
+                                                .add_sized(
+                                                    vec2(190.0, 34.0),
+                                                    egui::Button::new(
+                                                        RichText::new("Unlock")
+                                                            .size(13.5)
+                                                            .strong()
+                                                            .color(palette.on_accent),
+                                                    )
+                                                    .fill(palette.accent)
+                                                    .corner_radius(CornerRadius::same(9)),
+                                                )
+                                                .clicked();
+                                        if submit {
+                                            if app.lock_pin_input == app.settings.app_lock_pin
+                                                || app.settings.app_lock_pin.is_empty()
+                                            {
+                                                app.locked = false;
+                                                app.lock_pin_input.clear();
+                                                app.lock_error = None;
+                                                app.biometric_auto_prompted = false;
+                                                app.last_activity_at = std::time::Instant::now();
+                                                crate::android_bridge::sync_ime_text("", 0);
+                                                crate::android_bridge::android_cancel_biometric_unlock();
+                                            } else {
+                                                app.lock_pin_input.clear();
+                                                app.lock_error =
+                                                    Some("Incorrect passcode".to_owned());
+                                                crate::android_bridge::sync_ime_text("", 0);
+                                            }
+                                        }
+                                        if let Some(err) = &app.lock_error {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(err).size(11.5).color(palette.danger),
+                                            );
+                                        }
+                                        if bio_ready {
+                                            ui.add_space(8.0);
                                             if ui
                                                 .add_sized(
-                                                    vec2(58.0, 34.0),
+                                                    vec2(190.0, 34.0),
                                                     egui::Button::new(
-                                                        RichText::new(k)
-                                                            .size(14.0)
-                                                            .strong()
-                                                            .color(palette.text),
+                                                        RichText::new("Unlock with Biometrics")
+                                                            .size(12.5)
+                                                            .color(palette.accent),
                                                     )
                                                     .fill(palette.surface)
-                                                    .stroke(Stroke::new(1.0, palette.outline))
-                                                    .corner_radius(CornerRadius::same(8)),
+                                                    .stroke(Stroke::new(1.0, palette.accent))
+                                                    .corner_radius(CornerRadius::same(9)),
                                                 )
                                                 .clicked()
                                             {
-                                                app.lock_error = None;
-                                                match k {
-                                                    "C" => app.lock_pin_input.clear(),
-                                                    "⌫" => {
-                                                        app.lock_pin_input.pop();
-                                                    }
-                                                    digit => app.lock_pin_input.push_str(digit),
-                                                }
+                                                crate::android_bridge::android_request_biometric_unlock();
                                             }
                                         }
                                     });
-                                    ui.add_space(6.0);
-                                }
-
-                                ui.add_space(4.0);
-                                let submit = ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    || ui
-                                        .add_sized(
-                                            vec2(190.0, 34.0),
-                                            egui::Button::new(
-                                                RichText::new("Unlock")
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(palette.on_accent),
-                                            )
-                                            .fill(palette.accent)
-                                            .corner_radius(CornerRadius::same(9)),
-                                        )
-                                        .clicked();
-                                if submit {
-                                    if app.lock_pin_input == app.settings.app_lock_pin
-                                        || app.settings.app_lock_pin.is_empty()
-                                    {
-                                        app.locked = false;
-                                        app.lock_pin_input.clear();
-                                        app.lock_error = None;
-                                        app.last_activity_at = std::time::Instant::now();
-                                    } else {
-                                        app.lock_pin_input.clear();
-                                        app.lock_error = Some("Incorrect passcode".to_owned());
-                                    }
-                                }
-                                if let Some(err) = &app.lock_error {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(err).size(11.5).color(palette.danger));
-                                }
-                                if bio_ready {
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add_sized(
-                                            vec2(190.0, 34.0),
-                                            egui::Button::new(
-                                                RichText::new("Unlock with Biometrics")
-                                                    .size(12.5)
-                                                    .color(palette.accent),
-                                            )
-                                            .fill(palette.surface)
-                                            .stroke(Stroke::new(1.0, palette.accent))
-                                            .corner_radius(CornerRadius::same(9)),
-                                        )
-                                        .clicked()
-                                    {
-                                        crate::android_bridge::android_request_biometric_unlock();
-                                    }
-                                }
-                            });
+                                });
                         });
                 },
             );
@@ -1988,7 +2039,7 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
         _ => 0,
     };
     let active_search = crate::search::is_active(&parsed_q, tab_filter);
-    if q.len() >= min_msg_len || (active_search && tab >= 2) {
+    if active_search && (tab >= 2 || q.len() >= min_msg_len) {
         let mut msg_hits = 0usize;
         'acc_loop: for acc in &app.accounts {
             let acc_col = acc.color();
@@ -2541,8 +2592,10 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     let total = items.len();
     let current = items[current_idx].clone();
 
-    // Auto-request full-res photo when viewing a thumbnail or uncached image
-    if !current.is_video && (current.path.is_empty() || current.path.contains("_thumb_")) {
+    let path_exists = !current.path.is_empty() && std::path::Path::new(&current.path).is_file();
+
+    // Auto-request full-res photo when viewing a thumbnail, deleted file, or uncached image
+    if !current.is_video && (!path_exists || current.path.contains("_thumb_")) {
         if let (Some(wid), Some(spec)) = (current.wa_id.clone(), current.spec.clone()) {
             let need_req = app
                 .lightbox_image
@@ -2784,7 +2837,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                 {
                                     save_copy = true;
                                 }
-                                if main_tex.is_some() {
+                                if main_tex.is_some() && !current.is_video {
                                     if ui.button("-").clicked() {
                                         if let Some(lb) = app.lightbox_image.as_mut() {
                                             lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
@@ -2925,7 +2978,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                         {
                                             save_copy = true;
                                         }
-                                        if main_tex.is_some() {
+                                        if main_tex.is_some() && !current.is_video {
                                             if ui
                                                 .button("+")
                                                 .on_hover_text("Zoom in (Ctrl + Scroll or Ctrl +)")
@@ -3015,7 +3068,10 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                 1.0
                             };
 
-                            if (scroll_zoom_factor - 1.0).abs() > 0.001 && main_tex.is_some() {
+                            if (scroll_zoom_factor - 1.0).abs() > 0.001
+                                && main_tex.is_some()
+                                && !current.is_video
+                            {
                                 if let Some(lb) = app.lightbox_image.as_mut() {
                                     let old_zoom = lb.zoom.clamp(1.0, 5.0);
                                     let new_zoom = (old_zoom * scroll_zoom_factor).clamp(1.0, 5.0);
@@ -3140,10 +3196,17 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                 Color32::WHITE,
                             );
                         } else if !current.is_video {
+                            let failed = (!path_exists && current.spec.is_none())
+                                || (path_exists
+                                    && app.media_textures.get(&current.path) == Some(&None));
                             ui.painter().text(
                                 media_box.center(),
                                 Align2::CENTER_CENTER,
-                                "Loading full-resolution image…",
+                                if failed {
+                                    "Image unavailable"
+                                } else {
+                                    "Loading full-resolution image…"
+                                },
                                 FontId::proportional(13.5),
                                 palette.secondary,
                             );
@@ -3362,13 +3425,25 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                                                 Color32::from_rgb(0x13, 0x1e, 0x24),
                                             );
                                             if let Some(tex) = strip_textures[i].as_ref() {
+                                                let ts = tex.size_vec2();
+                                                let aspect = ts.x / ts.y.max(1.0);
+                                                let uv = if aspect > 1.0 {
+                                                    let crop = (1.0 - 1.0 / aspect) * 0.5;
+                                                    egui::Rect::from_min_max(
+                                                        pos2(crop, 0.0),
+                                                        pos2(1.0 - crop, 1.0),
+                                                    )
+                                                } else {
+                                                    let crop = (1.0 - aspect) * 0.5;
+                                                    egui::Rect::from_min_max(
+                                                        pos2(0.0, crop),
+                                                        pos2(1.0, 1.0 - crop),
+                                                    )
+                                                };
                                                 ui.painter().image(
                                                     tex.id(),
                                                     tr.shrink(2.0),
-                                                    egui::Rect::from_min_max(
-                                                        pos2(0.0, 0.0),
-                                                        pos2(1.0, 1.0),
-                                                    ),
+                                                    uv,
                                                     if is_active {
                                                         Color32::WHITE
                                                     } else {
@@ -3466,7 +3541,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     }
 
     if save_copy {
-        let needs_remote_download = (current.path.is_empty()
+        let needs_remote_download = (!path_exists
             || current.path.contains("_thumb_")
             || (current.is_video && !is_video_ready))
             && current.wa_id.is_some()
@@ -3487,30 +3562,60 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     false,
                 );
             }
-        } else if let Ok(bytes) = std::fs::read(&current.path) {
-            let default_name = if current.is_video {
-                "obsidian_video.mp4"
-            } else {
-                "obsidian_photo.jpg"
-            };
-            let fname = std::path::Path::new(&current.path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(default_name)
-                .to_owned();
-            let raw_dir = app.settings.download_folder.trim();
-            let dir = if let Some(rest) = raw_dir.strip_prefix("~/") {
-                std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(|h| std::path::PathBuf::from(h).join(rest))
-                    .unwrap_or_else(|| std::path::PathBuf::from(raw_dir))
-            } else {
-                std::path::PathBuf::from(raw_dir)
-            };
-            let _ = std::fs::create_dir_all(&dir);
-            let dest = dir.join(&fname);
-            if std::fs::write(&dest, &bytes).is_ok() {
-                app.record_download_at(&fname, bytes.len() as u64, &dest.to_string_lossy());
+        } else {
+            match std::fs::read(&current.path) {
+                Ok(bytes) => {
+                    let default_name = if current.is_video {
+                        "obsidian_video.mp4"
+                    } else {
+                        "obsidian_photo.jpg"
+                    };
+                    let fname = std::path::Path::new(&current.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(default_name)
+                        .to_owned();
+                    let raw_dir = app.settings.download_folder.trim();
+                    let dir = if raw_dir.is_empty() {
+                        crate::model::app_data_dir().join("downloads")
+                    } else if let Some(rest) = raw_dir.strip_prefix("~/") {
+                        std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(|h| std::path::PathBuf::from(h).join(rest))
+                            .unwrap_or_else(|| std::path::PathBuf::from(raw_dir))
+                    } else {
+                        std::path::PathBuf::from(raw_dir)
+                    };
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        app.push_toast(
+                            "Save Failed",
+                            format!("Could not create folder: {err}"),
+                            "Downloads",
+                        );
+                    } else {
+                        let dest = dir.join(&fname);
+                        if let Err(err) = std::fs::write(&dest, &bytes) {
+                            app.push_toast(
+                                "Save Failed",
+                                format!("Could not save file: {err}"),
+                                "Downloads",
+                            );
+                        } else {
+                            app.record_download_at(
+                                &fname,
+                                bytes.len() as u64,
+                                &dest.to_string_lossy(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    app.push_toast(
+                        "Save Failed",
+                        format!("Media file could not be read: {err}"),
+                        "Downloads",
+                    );
+                }
             }
         }
     }
@@ -4881,27 +4986,21 @@ fn show_incoming_share_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette
     let Some(share) = app.pending_incoming_share.clone() else {
         return;
     };
-    let screen = ctx.content_rect();
-    let max_w = (screen.width() - 28.0).min(420.0);
-    let max_h = (screen.height() - 48.0).min(540.0);
     let mut open = true;
     let mut picked: Option<(u64, u64)> = None;
     let mut cancel = false;
 
-    egui::Window::new("Share to OnyxHub")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(max_w, max_h))
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Share to OnyxHub",
+        420.0,
+        480.0,
+        14,
+        16,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             let mut summary = String::new();
             if let Some(p) = &share.file_path {
                 let fname = std::path::Path::new(p)
@@ -4921,7 +5020,9 @@ fn show_incoming_share_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette
             if summary.is_empty() {
                 summary.push_str("Choose a chat to receive this shared item.");
             }
-            ui.label(RichText::new(summary).size(12.0).color(palette.secondary));
+            ui.add(
+                egui::Label::new(RichText::new(summary).size(12.0).color(palette.secondary)).wrap(),
+            );
             ui.add_space(6.0);
             ui.add(
                 TextEdit::singleline(&mut app.share_picker_query)
@@ -4952,9 +5053,10 @@ fn show_incoming_share_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette
                 }
             }
             candidates.sort_by_key(|r| std::cmp::Reverse(r.4));
+            let scroll_h = (ui.available_height() - 44.0).max(80.0);
             ScrollArea::vertical()
                 .id_salt("incoming-share-chats")
-                .max_height((max_h - 140.0).max(160.0))
+                .max_height(scroll_h)
                 .show(ui, |ui| {
                     if candidates.is_empty() {
                         ui.label(
@@ -4987,12 +5089,12 @@ fn show_incoming_share_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette
             if ui.button("Cancel").clicked() {
                 cancel = true;
             }
-        });
+        },
+    );
 
     if let Some((aid, cid)) = picked {
         app.apply_incoming_share_to_chat(aid, cid);
     } else if !open || cancel {
-        app.pending_incoming_share = None;
-        app.share_picker_query.clear();
+        app.clear_pending_incoming_share();
     }
 }

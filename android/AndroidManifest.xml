@@ -32,7 +32,7 @@
         android:debuggable="false">
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="org.obsidianchat.app.OnyxMainActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"

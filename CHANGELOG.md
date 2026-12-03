@@ -2,6 +2,17 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.5.1
+
+### Reliability, Media, Gestures & Keyboard Polish
+- **Android Warm-Launch & Background Fixes**: Added `OnyxMainActivity` (`onNewIntent`) so sharing from other apps works even when OnyxHub is already open, hardened `OnyxBackgroundService` foreground startup/timeout handling and notification quick-reply/mark-read actions by chat JID, added unknown-app-sources permission prompting for in-app APK updates via `OnyxFileProvider`, and stabilized Activity lifecycle re-initialization across Android bridge components.
+- **Media, Lightbox & Document Handling**: Preserved natural photo and sticker aspect ratios in chat bubbles without cropping distortion, prevented non-image documents from failing image texture loading, added missing-file feedback and disabled image zoom controls for video placeholders in the lightbox, prioritized opening already-cached documents before re-downloading, and added Android file-chooser opening for local files.
+- **Gestures & Back Navigation**: Unified mobile back navigation top-down across overlays, sheets, search bars, contact info, and chat view; added overlay/edge guards for swipe-to-reply and swipe-to-pin/archive; eliminated stale swipe and long-press state leaks; and kept FABs/scrims properly ordered behind sheets.
+- **Keyboard & IME Sync**: Synced Android soft keyboard insets and cursor offsets across mid-draft taps, `@mention` completions, quick replies, formatting markers, Tab completions, Enter-to-send, and Lock Screen passcode/biometric controls.
+- **Delivery Status, Away Replies & Unified View**: Fixed 1-on-1/group read receipt progression and open-chat read syncing, excluded journal replays/open chats/self-messages from away auto-replies, scoped unified contact merging strictly to real phone JIDs and groups while aggregating unread/pin state across accounts, and polished mobile/desktop UI scaling.
+
+---
+
 ## v2.5.0
 
 ### Major Feature Release

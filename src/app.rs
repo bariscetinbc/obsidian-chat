@@ -10,12 +10,12 @@ use crate::desktop_services::{
     AudioPlayer, DesktopNotificationHub, GifSearchItem, LinkPreview, NotificationReplyEvent,
     TrayManager, UpdateCheckState, UpdateDownloadState, VoiceRecorder, check_github_updates_async,
     classify_file, decrypt_backup_bytes, download_release_asset_async, encrypt_backup_bytes,
-    fetch_link_preview_sync, fetch_tenor_media_bytes, is_encrypted_backup, open_local_file,
-    parse_maps_coords, pick_file_async, play_notification_tone, read_clipboard_image_png,
-    search_gifs_async, send_os_notification, transcribe_voice_async, translate_text_async,
+    fetch_link_preview_sync, fetch_tenor_media_bytes, is_encrypted_backup, parse_maps_coords,
+    pick_file_async, play_notification_tone, read_clipboard_image_png, search_gifs_async,
+    send_os_notification, transcribe_voice_async, translate_text_async,
 };
 #[cfg(not(target_os = "android"))]
-use crate::desktop_services::{TrayAction, format_window_title};
+use crate::desktop_services::{TrayAction, format_window_title, open_local_file};
 use crate::live::{
     GroupAdminOp, JournalEvent, LiveChatSync, LiveCommand, LiveEvent, LiveLinkStatus, LiveManager,
     LiveMessageData, has_saved_session, live_journal_seq, load_live_journal, media_cache_path,
@@ -836,7 +836,7 @@ impl ObsidianApp {
                             msg,
                         } => {
                             app.ingest_inbound_message(
-                                account_id, chat_jid, alt_jid, chat_name, is_group, *msg,
+                                account_id, chat_jid, alt_jid, chat_name, is_group, *msg, true,
                             );
                         }
                         JournalEvent::MessageEdited {
@@ -895,6 +895,12 @@ impl ObsidianApp {
                                         m.media_spec = None;
                                         m.attachment = None;
                                         m.voice_note = None;
+                                        m.location = None;
+                                        m.contact_card = None;
+                                        m.poll = None;
+                                        m.voice_transcript = None;
+                                        m.translated_body = None;
+                                        m.reactions.clear();
                                         app.dirty = true;
                                     }
                                 }
@@ -926,6 +932,7 @@ impl ObsidianApp {
         // - If the active WhatsApp account is not linked yet, start connecting immediately so
         //   its live QR code renders directly inside the main workspace pane.
         if !is_screenshot {
+            sweep_old_shared_inbox_files();
             #[cfg(target_os = "android")]
             crate::android_bridge::set_android_background_enabled(app.settings.run_in_background);
             if !app.accounts.is_empty() {
@@ -1760,7 +1767,7 @@ impl ObsidianApp {
                         continue;
                     }
                     self.ingest_inbound_message(
-                        account_id, chat_jid, alt_jid, chat_name, is_group, *msg,
+                        account_id, chat_jid, alt_jid, chat_name, is_group, *msg, false,
                     );
                 }
                 LiveEvent::MessageEdited {
@@ -1807,6 +1814,12 @@ impl ObsidianApp {
                                 m.media_spec = None;
                                 m.attachment = None;
                                 m.voice_note = None;
+                                m.location = None;
+                                m.contact_card = None;
+                                m.poll = None;
+                                m.voice_transcript = None;
+                                m.translated_body = None;
+                                m.reactions.clear();
                                 self.dirty = true;
                             }
                         }
@@ -1971,6 +1984,12 @@ impl ObsidianApp {
                                 if !is_group {
                                     for m in chat.messages.iter_mut().rev() {
                                         if m.outgoing && m.timestamp_secs <= read_ts {
+                                            if m.wa_id
+                                                .as_deref()
+                                                .is_some_and(|w| matched_ids.contains(w))
+                                            {
+                                                continue;
+                                            }
                                             let next = m.status.advance(DeliveryStatus::Read);
                                             if next == m.status {
                                                 break;
@@ -2528,13 +2547,7 @@ impl ObsidianApp {
                                 push_unique_actor(&mut prev.delivered_by, &c, &acc.lid_pn_map);
                             }
                             if prev.outgoing {
-                                if existing.is_group
-                                    && (!lm.delivered_by.is_empty() || !lm.read_by.is_empty())
-                                {
-                                    prev.status = lm.status;
-                                } else {
-                                    prev.status = prev.status.advance(lm.status);
-                                }
+                                prev.status = prev.status.advance(lm.status);
                             }
                             if prev.reactions.is_empty() && !lm.reactions.is_empty() {
                                 prev.reactions = lm.reactions;
@@ -2739,6 +2752,7 @@ impl ObsidianApp {
         self.dirty = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_inbound_message(
         &mut self,
         account_id: u64,
@@ -2747,17 +2761,21 @@ impl ObsidianApp {
         chat_name: String,
         is_group: bool,
         lm: LiveMessageData,
+        from_journal_replay: bool,
     ) {
         let new_chat_id = self.alloc_id();
         let new_msg_id = self.alloc_id();
         let is_active_account = self.active_account_id == account_id;
+        let is_live_connected = self.link_status(account_id).is_connected();
         let my_digits = self.account_own_digits(account_id);
         let away_cfg_enabled = self.settings.away_reply_enabled;
         let away_cfg_only_quiet = self.settings.away_reply_only_quiet_hours;
         let away_cfg_in_quiet = self.in_quiet_hours();
         let away_cfg_msg = self.settings.away_reply_message.trim().to_owned();
+        let send_read_receipts = self.settings.send_read_receipts;
         let mut notify_info: Option<(u64, u64, String, String, String, String)> = None;
         let mut away_reply_target: Option<(u64, u64, String)> = None;
+        let mut open_chat_mark_read: Option<(String, String, Option<String>)> = None;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if !acc.live_synced {
@@ -2897,9 +2915,20 @@ impl ObsidianApp {
             // Deduplicate our own outgoing echo if it arrives before MessageSent populated wa_id
             if lm.outgoing {
                 if let Some(local_dup) = chat.messages.iter_mut().rev().take(6).find(|m| {
+                    let kind_matches = if lm.voice_note.is_some() {
+                        m.voice_note.is_some()
+                    } else if lm.attachment.is_some() {
+                        m.attachment.is_some()
+                    } else if lm.location.is_some() {
+                        m.location.is_some() || (m.body.is_empty() && lm.body == "Location shared")
+                    } else if lm.media_caption.is_some() {
+                        m.media_caption.is_some() || m.media_path.is_some()
+                    } else {
+                        m.body == lm.body
+                    };
                     m.outgoing
                         && m.wa_id.is_none()
-                        && m.body == lm.body
+                        && kind_matches
                         && (lm.timestamp_secs - m.timestamp_secs).abs() <= 120
                 }) {
                     local_dup.wa_id = Some(lm.wa_id);
@@ -2939,9 +2968,20 @@ impl ObsidianApp {
                 "New message".to_owned()
             };
             let is_recent_msg = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 300;
-            if !lm.outgoing && !is_open_chat {
+            if !lm.outgoing && is_open_chat && !from_journal_replay {
+                if send_read_receipts && is_live_connected && !lm.wa_id.is_empty() {
+                    if let Some(cjid) = chat.wa_jid.clone() {
+                        let sender_j = if is_group_chat {
+                            lm.sender_jid.clone()
+                        } else {
+                            None
+                        };
+                        open_chat_mark_read = Some((cjid, lm.wa_id.clone(), sender_j));
+                    }
+                }
+            } else if !lm.outgoing && !is_open_chat {
                 chat.unread_count += 1;
-                if is_recent_msg && !acc_muted && !chat.muted {
+                if !from_journal_replay && is_recent_msg && !acc_muted && !chat.muted {
                     notify_info = Some((
                         account_id,
                         chat.id,
@@ -2952,7 +2992,23 @@ impl ObsidianApp {
                     ));
                 }
             }
-            if !is_group_chat && !acc_muted && !chat.muted {
+            let is_self_chat = !my_digits.is_empty()
+                && (jid_user_digits(&chat_jid) == my_digits
+                    || alt_jid
+                        .as_deref()
+                        .is_some_and(|a| jid_user_digits(a) == my_digits)
+                    || lm
+                        .sender_jid
+                        .as_deref()
+                        .is_some_and(|s| jid_user_digits(s) == my_digits));
+            if !from_journal_replay
+                && !is_open_chat
+                && !is_self_chat
+                && is_live_connected
+                && !is_group_chat
+                && !acc_muted
+                && !chat.muted
+            {
                 let fresh_for_away = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 120;
                 let cooldown_elapsed = self
                     .away_replied_chats
@@ -3057,13 +3113,23 @@ impl ObsidianApp {
             }
         }
 
+        if let Some((jid, wa_id, sender_jid)) = open_chat_mark_read {
+            if let Some(live) = &self.live {
+                live.send(LiveCommand::MarkRead {
+                    account_id,
+                    jid,
+                    wa_ids: vec![wa_id],
+                    sender_jid,
+                });
+            }
+        }
         if let Some((acc_id, cid, title, body, acc_name, wa_id)) = notify_info {
             if !crate::live::take_bg_notified(&wa_id) {
                 self.notify_incoming_message(acc_id, cid, &title, &body, &acc_name);
             }
         }
         if let Some((acc_id, cid, reply_text)) = away_reply_target {
-            self.send_quick_reply(acc_id, cid, &reply_text);
+            self.send_quick_reply_internal(acc_id, cid, &reply_text, false, true);
             self.away_replied_chats
                 .insert((acc_id, cid), Instant::now());
         }
@@ -3577,7 +3643,18 @@ impl ObsidianApp {
             send_os_notification(title.clone(), body.clone());
         }
         #[cfg(target_os = "android")]
-        crate::android_bridge::android_notify_chat_message(account_id, chat_id, &title, &body);
+        {
+            let chat_jid = self
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                .and_then(|c| c.wa_jid.as_deref())
+                .unwrap_or("");
+            crate::android_bridge::android_notify_chat_message(
+                account_id, chat_id, chat_jid, &title, &body,
+            );
+        }
         if self.settings.notification_sound {
             let tone = self
                 .accounts
@@ -3598,6 +3675,17 @@ impl ObsidianApp {
     /// Sends a reply directly to any account/chat (e.g. from a desktop or in-app notification)
     /// without switching away from the user's current chat or web app.
     pub fn send_quick_reply(&mut self, account_id: u64, chat_id: u64, raw_text: &str) {
+        self.send_quick_reply_internal(account_id, chat_id, raw_text, true, true);
+    }
+
+    pub(crate) fn send_quick_reply_internal(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        raw_text: &str,
+        clear_unread: bool,
+        send_over_live: bool,
+    ) {
         let text = raw_text.trim().to_owned();
         if text.is_empty() {
             return;
@@ -3605,13 +3693,15 @@ impl ObsidianApp {
         let msg_id = self.alloc_id();
         let now_secs = chrono::Utc::now().timestamp();
         let time = now_hhmm();
-        let is_live = self.link_status(account_id).is_connected();
+        let is_live = send_over_live && self.link_status(account_id).is_connected();
         let mut target_jid: Option<String> = None;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if let Some(chat) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
                 target_jid = chat.wa_jid.clone();
-                chat.unread_count = 0;
+                if clear_unread {
+                    chat.unread_count = 0;
+                }
                 chat.messages.push(Message {
                     id: msg_id,
                     wa_id: None,
@@ -4568,7 +4658,7 @@ impl ObsidianApp {
                 status: DeliveryStatus::Sent,
                 edited: false,
                 starred: false,
-                reply_to: reply,
+                reply_to: reply.clone(),
                 attachment: doc_att,
                 voice_note: None,
                 media_caption: if att.is_image {
@@ -4616,6 +4706,7 @@ impl ObsidianApp {
                     is_image: att.is_image,
                     gif_playback: false,
                     thumb_bytes: None,
+                    reply_to: reply,
                 });
             }
         }
@@ -4818,6 +4909,7 @@ impl ObsidianApp {
         self.locked = true;
         self.lock_pin_input.clear();
         self.lock_error = None;
+        self.biometric_auto_prompted = false;
         self.quick_switcher_open = false;
         self.teams.hide_all();
     }
@@ -5055,7 +5147,7 @@ impl ObsidianApp {
                         status: DeliveryStatus::Sent,
                         edited: false,
                         starred: false,
-                        reply_to: reply,
+                        reply_to: reply.clone(),
                         attachment: None,
                         voice_note: None,
                         media_caption: Some(format!("GIF · {title}")),
@@ -5098,6 +5190,7 @@ impl ObsidianApp {
                     is_image,
                     gif_playback: is_mp4,
                     thumb_bytes,
+                    reply_to: reply,
                 });
             }
         }
@@ -5469,6 +5562,8 @@ impl ObsidianApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_download_rx = None;
+                    self.update_download_state =
+                        UpdateDownloadState::Error("Update download interrupted.".to_owned());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -5480,18 +5575,93 @@ impl ObsidianApp {
                 crate::android_bridge::AndroidNotifAction::Reply {
                     account_id,
                     chat_id,
+                    chat_jid,
                     text,
+                    already_sent_headless,
                 } => {
-                    self.send_quick_reply(account_id, chat_id, &text);
+                    let resolved_cid =
+                        self.accounts
+                            .iter()
+                            .find(|a| a.id == account_id)
+                            .and_then(|a| {
+                                a.chats
+                                    .iter()
+                                    .find(|c| {
+                                        (chat_id > 0 && c.id == chat_id)
+                                            || (!chat_jid.is_empty()
+                                                && chat_matches_jid(
+                                                    c,
+                                                    &chat_jid,
+                                                    None,
+                                                    &a.lid_pn_map,
+                                                ))
+                                    })
+                                    .map(|c| c.id)
+                            });
+                    if let Some(cid) = resolved_cid {
+                        self.send_quick_reply_internal(
+                            account_id,
+                            cid,
+                            &text,
+                            true,
+                            !already_sent_headless,
+                        );
+                    }
                 }
                 crate::android_bridge::AndroidNotifAction::MarkRead {
                     account_id,
                     chat_id,
+                    chat_jid,
+                    already_sent_headless,
                 } => {
+                    let send_receipts = !already_sent_headless
+                        && self.settings.send_read_receipts
+                        && self.link_status(account_id).is_connected();
+                    let mut mark_batches: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
-                        if let Some(c) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                        if let Some(c) = acc.chats.iter_mut().find(|c| {
+                            (chat_id > 0 && c.id == chat_id)
+                                || (!chat_jid.is_empty()
+                                    && chat_matches_jid(c, &chat_jid, None, &acc.lid_pn_map))
+                        }) {
+                            if send_receipts {
+                                if let Some(jid) = c.wa_jid.clone() {
+                                    let mut by_sender: HashMap<Option<String>, Vec<String>> =
+                                        HashMap::new();
+                                    let limit = c.unread_count.max(5);
+                                    for m in
+                                        c.messages.iter().rev().filter(|m| !m.outgoing).take(limit)
+                                    {
+                                        if let Some(wid) = &m.wa_id {
+                                            if !wid.is_empty() {
+                                                let s = if c.is_group {
+                                                    m.sender_jid.clone()
+                                                } else {
+                                                    None
+                                                };
+                                                by_sender.entry(s).or_default().push(wid.clone());
+                                            }
+                                        }
+                                    }
+                                    for (s, ids) in by_sender {
+                                        if !ids.is_empty() {
+                                            mark_batches.push((jid.clone(), ids, s));
+                                        }
+                                    }
+                                }
+                            }
                             c.unread_count = 0;
                             self.dirty = true;
+                        }
+                    }
+                    if let Some(live) = &self.live {
+                        for (jid, wa_ids, sender_jid) in mark_batches {
+                            live.send(LiveCommand::MarkRead {
+                                account_id,
+                                jid,
+                                wa_ids,
+                                sender_jid,
+                            });
                         }
                     }
                 }
@@ -6134,7 +6304,7 @@ impl ObsidianApp {
         self.multi_select_mode = false;
         self.selected_msg_ids.clear();
         self.schedule_picker_open = false;
-        let mut mark_read_req: Option<(u64, String, Vec<String>)> = None;
+        let mut mark_read_batches: Vec<(u64, String, Vec<String>, Option<String>)> = Vec::new();
         let mut details_req: Option<(u64, String, Option<String>, bool)> = None;
         let mut chat_changed = false;
         let mut had_unread = false;
@@ -6164,17 +6334,29 @@ impl ObsidianApp {
                 }
                 if chat.unread_count > 0 && send_receipts {
                     if let Some(jid) = chat.wa_jid.clone() {
-                        let ids: Vec<String> = chat
+                        let mut by_sender: HashMap<Option<String>, Vec<String>> = HashMap::new();
+                        for m in chat
                             .messages
                             .iter()
                             .rev()
                             .filter(|m| !m.outgoing)
-                            .filter_map(|m| m.wa_id.clone())
-                            .filter(|id| !id.is_empty())
                             .take(chat.unread_count.max(5))
-                            .collect();
-                        if !ids.is_empty() {
-                            mark_read_req = Some((account_id, jid, ids));
+                        {
+                            if let Some(wid) = &m.wa_id {
+                                if !wid.is_empty() {
+                                    let s = if chat.is_group {
+                                        m.sender_jid.clone()
+                                    } else {
+                                        None
+                                    };
+                                    by_sender.entry(s).or_default().push(wid.clone());
+                                }
+                            }
+                        }
+                        for (s, ids) in by_sender {
+                            if !ids.is_empty() {
+                                mark_read_batches.push((account_id, jid.clone(), ids, s));
+                            }
                         }
                     }
                 }
@@ -6197,12 +6379,13 @@ impl ObsidianApp {
             self.chat_slide_dir = slide_dir;
         }
         self.mobile_show_conversation = true;
-        if let Some((acc_id, jid, wa_ids)) = mark_read_req {
-            if let Some(live) = &self.live {
+        if let Some(live) = &self.live {
+            for (acc_id, jid, wa_ids, sender_jid) in mark_read_batches {
                 live.send(LiveCommand::MarkRead {
                     account_id: acc_id,
                     jid,
                     wa_ids,
+                    sender_jid,
                 });
             }
         }
@@ -6466,17 +6649,33 @@ impl ObsidianApp {
         if self.update_download_rx.is_some() {
             return;
         }
-        let safe_name = asset_name
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("onyxhub-update")
-            .to_owned();
+        let raw_leaf = asset_name.rsplit(['/', '\\']).next().unwrap_or("");
+        let clean: String = raw_leaf
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let safe_name =
+            if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with('.') {
+                "onyxhub-update".to_owned()
+            } else {
+                clean
+            };
         let dest_dir = if let Some(android_dir) = crate::android_bridge::android_updates_dir() {
             android_dir
+        } else if cfg!(target_os = "android") {
+            self.update_download_state =
+                UpdateDownloadState::Error("Update cache directory is unavailable.".to_owned());
+            return;
         } else {
             let raw = self.settings.download_folder.trim();
-            if let Some(rest) = raw.strip_prefix("~/") {
+            if raw.is_empty() {
+                crate::model::app_data_dir().join("updates")
+            } else if raw == "~" {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| crate::model::app_data_dir().join("updates"))
+            } else if let Some(rest) = raw.strip_prefix("~/") {
                 std::env::var_os("HOME")
                     .or_else(|| std::env::var_os("USERPROFILE"))
                     .map(|h| PathBuf::from(h).join(rest))
@@ -6490,10 +6689,23 @@ impl ObsidianApp {
         self.update_download_rx = Some(download_release_asset_async(url, dest));
     }
 
+    pub fn clear_pending_incoming_share(&mut self) {
+        if let Some(share) = self.pending_incoming_share.take() {
+            if let Some(p) = share.file_path {
+                let pb = PathBuf::from(&p);
+                if pb.components().any(|c| c.as_os_str() == "shared_inbox") {
+                    let _ = std::fs::remove_file(pb);
+                }
+            }
+        }
+        self.share_picker_query.clear();
+    }
+
     pub fn apply_incoming_share_to_chat(&mut self, account_id: u64, chat_id: u64) {
         let Some(share) = self.pending_incoming_share.take() else {
             return;
         };
+        self.share_picker_query.clear();
         self.open_mobile_chat(account_id, chat_id);
         if !share.text.trim().is_empty() {
             if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
@@ -6504,6 +6716,8 @@ impl ObsidianApp {
                         c.draft.push(' ');
                         c.draft.push_str(&share.text);
                     }
+                    let cursor = c.draft.encode_utf16().count();
+                    crate::android_bridge::sync_ime_text(&c.draft, cursor);
                     self.dirty = true;
                 }
             }
@@ -6520,6 +6734,7 @@ impl ObsidianApp {
         let time = now_hhmm();
         let account_id = self.active_account_id;
         let is_live = self.link_status(account_id).is_connected();
+        let my_digits = self.account_own_digits(account_id);
         let status = DeliveryStatus::Sent;
 
         let mut live_send_target: Option<(String, String, Option<QuotedReply>)> = None;
@@ -6560,7 +6775,12 @@ impl ObsidianApp {
                 let mut reply_for_live = reply.clone();
                 if let Some(ref mut qr) = reply_for_live {
                     if qr.participant.as_deref().is_none_or(str::is_empty) {
-                        qr.participant = chat.wa_jid.clone();
+                        if chat.is_group {
+                            qr.participant = (!my_digits.is_empty())
+                                .then(|| format!("{my_digits}@s.whatsapp.net"));
+                        } else {
+                            qr.participant = None;
+                        }
                     }
                 }
                 if is_live {
@@ -6953,6 +7173,7 @@ impl ObsidianApp {
                             is_image,
                             gif_playback: false,
                             thumb_bytes: None,
+                            reply_to: None,
                         });
                     }
                 }
@@ -7066,6 +7287,11 @@ impl ObsidianApp {
                     m.media_caption = None;
                     m.media_path = None;
                     m.media_spec = None;
+                    m.location = None;
+                    m.contact_card = None;
+                    m.poll = None;
+                    m.voice_transcript = None;
+                    m.translated_body = None;
                     m.reactions.clear();
                 } else {
                     chat.messages.remove(pos);
@@ -8408,8 +8634,11 @@ fn apply_receipt_to_message(
             // Recompute strictly from per-participant counts when we have participant receipts
             // (so a previously premature single-member tick gets corrected immediately too!).
             if !msg.delivered_by.is_empty() || !msg.read_by.is_empty() {
-                msg.status = computed;
-                changed = true;
+                let next = msg.status.advance(computed);
+                if next != msg.status {
+                    msg.status = next;
+                    changed = true;
+                }
             }
         }
     }
@@ -8441,13 +8670,35 @@ fn recompute_group_chat_statuses(chat: &mut Chat, lid_pn_map: &HashMap<String, S
         m.read_by = dedup_read;
         m.delivered_by = dedup_deliv;
 
-        m.status = if m.read_by.len() >= others {
+        let computed = if m.read_by.len() >= others {
             DeliveryStatus::Read
         } else if m.delivered_by.len() >= others {
             DeliveryStatus::Delivered
         } else {
             DeliveryStatus::Sent
         };
+        m.status = m.status.advance(computed);
+    }
+}
+
+fn sweep_old_shared_inbox_files() {
+    let dir = crate::model::app_data_dir().join("shared_inbox");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(mod_time) = meta.modified() {
+            if mod_time.elapsed().unwrap_or_default() > cutoff {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 

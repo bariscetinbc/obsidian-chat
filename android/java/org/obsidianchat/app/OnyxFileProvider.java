@@ -5,12 +5,17 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.database.MatrixCursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
 
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.List;
 
 public final class OnyxFileProvider extends ContentProvider {
     private static final String AUTHORITY = "org.obsidianchat.app.fileprovider";
@@ -30,6 +35,18 @@ public final class OnyxFileProvider extends ContentProvider {
         if (ctx == null || apkPath == null || apkPath.isEmpty()) {
             return false;
         }
+        if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent permIntent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(permIntent);
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
         try {
             File file = new File(apkPath).getCanonicalFile();
             File updatesDir = new File(ctx.getCacheDir(), "updates").getCanonicalFile();
@@ -37,7 +54,7 @@ public final class OnyxFileProvider extends ContentProvider {
             if (!file.getPath().startsWith(prefix) || !file.isFile()) {
                 return false;
             }
-            Uri contentUri = Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(file.getName()));
+            Uri contentUri = Uri.parse("content://" + AUTHORITY + "/updates/" + Uri.encode(file.getName()));
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(contentUri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -48,6 +65,124 @@ public final class OnyxFileProvider extends ContentProvider {
         }
     }
 
+    public static boolean openFileWithChooser(Context ctx, String path, String mime) {
+        if (ctx == null || path == null || path.isEmpty()) {
+            return false;
+        }
+        try {
+            File file = new File(path).getCanonicalFile();
+            if (!file.isFile()) {
+                return false;
+            }
+            Uri contentUri = buildContentUriForFile(ctx, file);
+            if (contentUri == null) {
+                return false;
+            }
+            String safeMime = (mime != null && !mime.isEmpty()) ? mime : guessMimeForName(file.getName());
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+            viewIntent.setDataAndType(contentUri, safeMime);
+            viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent chooser = Intent.createChooser(viewIntent, file.getName());
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ctx.startActivity(chooser);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Uri buildContentUriForFile(Context ctx, File canonicalFile) throws IOException {
+        File filesRoot = ctx.getFilesDir().getCanonicalFile();
+        File cacheRoot = ctx.getCacheDir().getCanonicalFile();
+        String filePath = canonicalFile.getPath();
+
+        String rootTag = null;
+        String rootPrefix = null;
+        String filesPrefix = filesRoot.getPath() + File.separator;
+        String cachePrefix = cacheRoot.getPath() + File.separator;
+        if (filePath.startsWith(filesPrefix)) {
+            rootTag = "files";
+            rootPrefix = filesPrefix;
+        } else if (filePath.startsWith(cachePrefix)) {
+            rootTag = "cache";
+            rootPrefix = cachePrefix;
+        }
+        if (rootTag == null || rootPrefix == null) {
+            return null;
+        }
+        String rel = filePath.substring(rootPrefix.length());
+        String[] parts = rel.split(java.util.regex.Pattern.quote(File.separator));
+        Uri.Builder b = new Uri.Builder()
+            .scheme("content")
+            .authority(AUTHORITY)
+            .appendPath(rootTag);
+        for (String part : parts) {
+            if (!part.isEmpty()) {
+                b.appendPath(part);
+            }
+        }
+        return b.build();
+    }
+
+    private static File resolveAllowedFile(Context ctx, Uri uri) throws FileNotFoundException {
+        if (ctx == null || uri == null) {
+            throw new FileNotFoundException("Missing context or URI");
+        }
+        List<String> segs = uri.getPathSegments();
+        if (segs == null || segs.isEmpty()) {
+            throw new FileNotFoundException("Missing path");
+        }
+        try {
+            File baseDir;
+            int startIdx;
+            String first = segs.get(0);
+            if ("updates".equals(first) && segs.size() >= 2) {
+                baseDir = new File(ctx.getCacheDir(), "updates").getCanonicalFile();
+                startIdx = 1;
+            } else if ("files".equals(first) && segs.size() >= 2) {
+                baseDir = ctx.getFilesDir().getCanonicalFile();
+                startIdx = 1;
+            } else if ("cache".equals(first) && segs.size() >= 2) {
+                baseDir = ctx.getCacheDir().getCanonicalFile();
+                startIdx = 1;
+            } else {
+                baseDir = new File(ctx.getCacheDir(), "updates").getCanonicalFile();
+                startIdx = 0;
+            }
+
+            File target = baseDir;
+            for (int i = startIdx; i < segs.size(); i++) {
+                String s = segs.get(i);
+                if (s == null || s.isEmpty() || ".".equals(s) || "..".equals(s)) {
+                    throw new FileNotFoundException("Invalid segment");
+                }
+                target = new File(target, s);
+            }
+            target = target.getCanonicalFile();
+            String prefix = baseDir.getPath() + File.separator;
+            if (!target.getPath().startsWith(prefix) || !target.isFile()) {
+                throw new FileNotFoundException("File outside allowed directory");
+            }
+            return target;
+        } catch (IOException e) {
+            throw new FileNotFoundException(e.getMessage());
+        }
+    }
+
+    private static String guessMimeForName(String name) {
+        String lower = name != null ? name.toLowerCase() : "";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")) return "video/*";
+        if (lower.endsWith(".mp3") || lower.endsWith(".ogg") || lower.endsWith(".m4a")) return "audio/*";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".json")) return "text/plain";
+        return "application/octet-stream";
+    }
+
     @Override
     public boolean onCreate() {
         return true;
@@ -55,37 +190,50 @@ public final class OnyxFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        Context ctx = getContext();
-        if (ctx == null || uri == null) {
-            throw new FileNotFoundException("Missing context or URI");
-        }
-        String name = uri.getLastPathSegment();
-        if (name == null || name.isEmpty()) {
-            throw new FileNotFoundException("Missing file name");
-        }
-        try {
-            File updatesDir = new File(ctx.getCacheDir(), "updates").getCanonicalFile();
-            File target = new File(updatesDir, name).getCanonicalFile();
-            if (!target.getPath().startsWith(updatesDir.getPath() + File.separator) || !target.isFile()) {
-                throw new FileNotFoundException("Invalid update file");
-            }
-            return ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
-        } catch (IOException e) {
-            throw new FileNotFoundException(e.getMessage());
-        }
+        File target = resolveAllowedFile(getContext(), uri);
+        return ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override
     public String getType(Uri uri) {
-        if (uri != null && uri.toString().toLowerCase().endsWith(".apk")) {
-            return "application/vnd.android.package-archive";
+        if (uri == null) {
+            return "application/octet-stream";
         }
-        return "application/octet-stream";
+        return guessMimeForName(uri.getLastPathSegment());
     }
 
     @Override
     public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
-        return null;
+        File target;
+        try {
+            target = resolveAllowedFile(getContext(), uri);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+        String[] cols = (projection != null && projection.length > 0)
+            ? projection
+            : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+        String[] cleanCols = new String[cols.length];
+        Object[] values = new Object[cols.length];
+        int count = 0;
+        for (String col : cols) {
+            if (OpenableColumns.DISPLAY_NAME.equals(col)) {
+                cleanCols[count] = OpenableColumns.DISPLAY_NAME;
+                values[count] = target.getName();
+                count++;
+            } else if (OpenableColumns.SIZE.equals(col)) {
+                cleanCols[count] = OpenableColumns.SIZE;
+                values[count] = target.length();
+                count++;
+            }
+        }
+        String[] outCols = new String[count];
+        Object[] outVals = new Object[count];
+        System.arraycopy(cleanCols, 0, outCols, 0, count);
+        System.arraycopy(values, 0, outVals, 0, count);
+        MatrixCursor cursor = new MatrixCursor(outCols, 1);
+        cursor.addRow(outVals);
+        return cursor;
     }
 
     @Override

@@ -179,7 +179,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                         .color(palette.text),
                                                 );
                                                 let qr_px =
-                                                    (rect.height() - 285.0).clamp(148.0, 204.0);
+                                                    (rect.height() - 325.0).clamp(148.0, 204.0);
                                                 crate::ui::modals::render_qr_card_sized(
                                                     ui, qr_payload, qr_px,
                                                 );
@@ -559,9 +559,11 @@ fn numbered_steps(ui: &mut Ui, palette: &Palette, steps: &[&str]) {
 
 fn busy_row(ui: &mut Ui, palette: &Palette, label: &str) {
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spinner();
-        ui.label(RichText::new(label).size(14.0).strong().color(palette.text));
+        ui.add(
+            egui::Label::new(RichText::new(label).size(14.0).strong().color(palette.text)).wrap(),
+        );
     });
     ui.add_space(4.0);
 }

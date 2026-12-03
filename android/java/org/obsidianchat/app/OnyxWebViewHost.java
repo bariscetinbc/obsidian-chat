@@ -216,6 +216,11 @@ public final class OnyxWebViewHost {
             return;
         }
 
+        if (container != null && container.getContext() != activity) {
+            container.removeAllViews();
+            container = null;
+            containerAttached = false;
+        }
         if (container == null) {
             container = new OnyxWebContainer(activity);
         }

@@ -13,6 +13,7 @@ public final class OnyxNotificationActionReceiver extends BroadcastReceiver {
     public static final String KEY_QUICK_REPLY = "key_quick_reply";
     public static final String EXTRA_ACCOUNT_ID = "account_id";
     public static final String EXTRA_CHAT_ID = "chat_id";
+    public static final String EXTRA_CHAT_JID = "chat_jid";
     public static final String EXTRA_NOTIF_ID = "notif_id";
 
     public static final int KIND_REPLY = 1;
@@ -23,6 +24,7 @@ public final class OnyxNotificationActionReceiver extends BroadcastReceiver {
         String dataDir,
         long accountId,
         long chatId,
+        String chatJid,
         int kind,
         String replyText
     );
@@ -35,6 +37,8 @@ public final class OnyxNotificationActionReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         final long accountId = intent.getLongExtra(EXTRA_ACCOUNT_ID, 0L);
         final long chatId = intent.getLongExtra(EXTRA_CHAT_ID, 0L);
+        String rawJid = intent.getStringExtra(EXTRA_CHAT_JID);
+        final String chatJid = rawJid != null ? rawJid : "";
         final int notifId = intent.getIntExtra(EXTRA_NOTIF_ID, -1);
 
         if (notifId >= 0) {
@@ -43,7 +47,7 @@ public final class OnyxNotificationActionReceiver extends BroadcastReceiver {
                 nm.cancel(notifId);
             }
         }
-        if (accountId <= 0 || chatId <= 0) {
+        if (accountId <= 0 || (chatId <= 0 && chatJid.isEmpty())) {
             return;
         }
 
@@ -72,7 +76,7 @@ public final class OnyxNotificationActionReceiver extends BroadcastReceiver {
             public void run() {
                 try {
                     System.loadLibrary("obsidian_chat");
-                    nativeOnNotificationAction(appCtx, dataDir, accountId, chatId, kind, replyText);
+                    nativeOnNotificationAction(appCtx, dataDir, accountId, chatId, chatJid, kind, replyText);
                 } catch (Throwable ignored) {
                 } finally {
                     pending.finish();

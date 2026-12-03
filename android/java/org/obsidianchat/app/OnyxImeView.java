@@ -10,6 +10,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
@@ -38,6 +39,29 @@ public final class OnyxImeView extends View {
     private OnyxInputConnection activeConnection;
 
     public static native void nativeOnImeEvent(int kind, int arg1, int arg2, String text);
+    public static native void nativeOnInsetsChanged(boolean imeVisible);
+
+    public static void installInsetsWatcher(View rootView) {
+        if (rootView == null || Build.VERSION.SDK_INT < 21) {
+            return;
+        }
+        rootView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                boolean imeVisible = false;
+                if (Build.VERSION.SDK_INT >= 30 && insets != null) {
+                    imeVisible = insets.isVisible(WindowInsets.Type.ime());
+                } else if (insets != null) {
+                    imeVisible = insets.getSystemWindowInsetBottom() > (int) (v.getResources().getDisplayMetrics().density * 110.0f);
+                }
+                try {
+                    nativeOnInsetsChanged(imeVisible);
+                } catch (Throwable ignored) {
+                }
+                return v.onApplyWindowInsets(insets);
+            }
+        });
+    }
 
     private static void dispatch(int kind, int arg1, int arg2, String text) {
         try {
@@ -296,14 +320,24 @@ public final class OnyxImeView extends View {
             }
             int selStart = Math.max(0, Selection.getSelectionStart(ed));
             int selEnd = Math.max(selStart, Selection.getSelectionEnd(ed));
-            if (a < b && lastComposing.isEmpty() && a <= selStart && selEnd <= b) {
-                int beforeChars = Character.codePointCount(ed, a, selStart);
-                int afterChars = Character.codePointCount(ed, selEnd, b);
-                lastComposing = ed.subSequence(a, b).toString();
-                if (beforeChars > 0 || afterChars > 0) {
-                    dispatch(KIND_DELETE_SURROUNDING, beforeChars, afterChars, "");
+            if (a == b) {
+                lastComposing = "";
+            } else {
+                String compSlice = ed.subSequence(a, b).toString();
+                if (!compSlice.equals(lastComposing)) {
+                    if (!lastComposing.isEmpty()) {
+                        flushComposingAsCommit();
+                    }
+                    if (a <= selStart && selEnd <= b) {
+                        int beforeChars = Character.codePointCount(ed, a, selStart);
+                        int afterChars = Character.codePointCount(ed, selEnd, b);
+                        lastComposing = compSlice;
+                        if (beforeChars > 0 || afterChars > 0) {
+                            dispatch(KIND_DELETE_SURROUNDING, beforeChars, afterChars, "");
+                        }
+                        dispatch(KIND_PREEDIT, 0, 0, lastComposing);
+                    }
                 }
-                dispatch(KIND_PREEDIT, 0, 0, lastComposing);
             }
             boolean ok = super.setComposingRegion(a, b);
             notifySelectionChanged();
@@ -379,17 +413,27 @@ public final class OnyxImeView extends View {
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
             int safeBefore = Math.max(0, beforeLength);
             int safeAfter = Math.max(0, afterLength);
-            int beforeChars = safeBefore;
-            int afterChars = safeAfter;
+            int beforeChars = 0;
+            int afterChars = 0;
             Editable ed = getEditable();
             if (ed != null) {
                 int selStart = Math.max(0, Selection.getSelectionStart(ed));
                 int selEnd = Math.max(selStart, Selection.getSelectionEnd(ed));
-                if (safeBefore > 0 && selStart >= safeBefore) {
-                    beforeChars = Character.codePointCount(ed, selStart - safeBefore, selStart);
+                int compStart = BaseInputConnection.getComposingSpanStart(ed);
+                int compEnd = BaseInputConnection.getComposingSpanEnd(ed);
+                int anchorStart = selStart;
+                int anchorEnd = selEnd;
+                if (compStart >= 0 && compEnd >= compStart) {
+                    anchorStart = Math.min(anchorStart, compStart);
+                    anchorEnd = Math.max(anchorEnd, compEnd);
                 }
-                if (safeAfter > 0 && selEnd + safeAfter <= ed.length()) {
-                    afterChars = Character.codePointCount(ed, selEnd, selEnd + safeAfter);
+                if (safeBefore > 0 && anchorStart > 0) {
+                    int bStart = Math.max(0, anchorStart - safeBefore);
+                    beforeChars = Character.codePointCount(ed, bStart, anchorStart);
+                }
+                if (safeAfter > 0 && anchorEnd < ed.length()) {
+                    int aEnd = Math.min(ed.length(), anchorEnd + safeAfter);
+                    afterChars = Character.codePointCount(ed, anchorEnd, aEnd);
                 }
             }
             super.deleteSurroundingText(beforeLength, afterLength);
@@ -632,7 +676,7 @@ public final class OnyxImeView extends View {
                         Selection.setSelection(ed, selStart);
                     }
                 } else {
-                    lastComposing = "";
+                    flushComposingAsCommit();
                     BaseInputConnection.removeComposingSpans(ed);
                 }
                 if (!dispatchedExplicitDelete) {
