@@ -2905,26 +2905,19 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 lid_pn_len,
                 repair_inflight,
             );
-            type SenderDisplayCache = (
-                (u64, usize, usize, usize, bool),
-                std::sync::Arc<std::collections::HashMap<u64, (String, Color32)>>,
-            );
-            let sender_cache_id = ui.scope_id().with(("conv-sender-cache", chat_id));
-            let cached_senders: Option<SenderDisplayCache> = if is_group {
-                ui.ctx().data(|d| d.get_temp(sender_cache_id))
-            } else {
-                None
-            };
             let sender_display_map: std::sync::Arc<
                 std::collections::HashMap<u64, (String, Color32)>,
             > = if !is_group {
                 std::sync::Arc::new(std::collections::HashMap::new())
-            } else if let Some((_, map)) = cached_senders.filter(|(k, _)| *k == sender_cache_key) {
-                map
+            } else if let Some((_, map)) = app
+                .conv_sender_cache
+                .as_ref()
+                .filter(|(k, _)| *k == sender_cache_key)
+            {
+                map.clone()
             } else {
                 let map = std::sync::Arc::new(app.resolve_group_senders_for_chat(chat_id));
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(sender_cache_id, (sender_cache_key, map.clone())));
+                app.conv_sender_cache = Some((sender_cache_key, map.clone()));
                 map
             };
 
@@ -2962,21 +2955,18 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             } else {
                 (inner_avail_w * 0.62).clamp(220.0, 500.0)
             };
-            let heights_cache_id = ui.scope_id().with((
-                "conv-row-heights",
+            let heights_cache_key = (
                 chat_id,
                 max_bubble_w.round() as i32,
                 (msg_font_size * 10.0).round() as i32,
                 bubble_style as u8,
                 conv_search_active && conv_filter_only,
-            ));
-            let row_heights: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, f32>>> =
-                ui.ctx().data_mut(|d| {
-                    d.get_temp_mut_or_insert_with(heights_cache_id, || {
-                        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
-                    })
-                    .clone()
-                });
+            );
+            if app.conv_row_heights_key != heights_cache_key {
+                app.conv_row_heights_key = heights_cache_key;
+                app.conv_row_heights.clear();
+            }
+            let mut heights_map = std::mem::take(&mut app.conv_row_heights);
 
             let unread_divider = if !conv_search_active {
                 app.open_chat_unread_divider
@@ -2985,11 +2975,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 None
             };
             let force_scroll_bottom = app.force_scroll_to_bottom_chat == Some(chat_id);
+            let conv_scroll_animated = !cfg!(target_os = "android") && !app.settings.reduce_motion;
             let scroll_out = ScrollArea::vertical()
                 .id_salt(("conv-scroll", chat_id))
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
-                .animated(true)
+                .animated(conv_scroll_animated)
                 .show_viewport(ui, |ui, viewport| {
                     let scroll_origin_y = ui.cursor().top();
                     Frame::new()
@@ -3030,14 +3021,37 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         None
                                     };
 
-                                let mut heights_guard =
-                                    row_heights.lock().unwrap_or_else(|e| e.into_inner());
                                 let vis_len =
                                     filtered_indices.as_ref().map_or(messages.len(), Vec::len);
+                                let mut pending_skip_h = 0.0_f32;
 
                                 for pos in 0..vis_len {
                                     let idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
                                     let msg = &messages[idx];
+                                    let est_h = *heights_map.entry(msg.id).or_insert_with(|| {
+                                        estimate_message_row_height(
+                                            msg,
+                                            max_bubble_w,
+                                            msg_font_size,
+                                        )
+                                    });
+                                    let row_rel_y =
+                                        (ui.cursor().top() + pending_skip_h) - scroll_origin_y;
+                                    if scroll_target_id != Some(msg.id)
+                                        && (row_rel_y + est_h < viewport.min.y - 360.0
+                                            || row_rel_y > viewport.max.y + 360.0)
+                                    {
+                                        pending_skip_h += est_h + row_item_spacing;
+                                        continue;
+                                    }
+                                    if pending_skip_h > 0.0 {
+                                        ui.allocate_space(vec2(
+                                            1.0,
+                                            (pending_skip_h - row_item_spacing).max(0.0),
+                                        ));
+                                        pending_skip_h = 0.0;
+                                    }
+
                                     let prev_msg = (pos > 0).then(|| {
                                         let pi = filtered_indices
                                             .as_ref()
@@ -3074,19 +3088,6 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 &sender_display_map,
                                             )
                                     });
-
-                                    let row_rel_y = ui.cursor().top() - scroll_origin_y;
-                                    if scroll_target_id != Some(msg.id) {
-                                        if let Some(cached_h) = heights_guard.get(&msg.id).copied()
-                                        {
-                                            if row_rel_y + cached_h < viewport.min.y - 360.0
-                                                || row_rel_y > viewport.max.y + 360.0
-                                            {
-                                                ui.allocate_space(vec2(1.0, cached_h));
-                                                continue;
-                                            }
-                                        }
-                                    }
 
                                     let row_start_y = ui.cursor().top();
                                     // Compact Centered Date Divider Pill
@@ -3205,17 +3206,23 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 None
                                             }
                                         });
-                                    let link_preview = extract_urls_from_text(&msg.body)
-                                        .into_iter()
-                                        .next()
-                                        .and_then(|url| match link_previews.get(&url) {
-                                            Some(Some(lp)) => Some(lp),
-                                            Some(None) => None,
-                                            None => {
-                                                missing_preview_urls.push(url);
-                                                None
-                                            }
-                                        });
+                                    let link_preview = if msg.body.contains("http://")
+                                        || msg.body.contains("https://")
+                                    {
+                                        extract_urls_from_text(&msg.body)
+                                            .into_iter()
+                                            .next()
+                                            .and_then(|url| match link_previews.get(&url) {
+                                                Some(Some(lp)) => Some(lp),
+                                                Some(None) => None,
+                                                None => {
+                                                    missing_preview_urls.push(url);
+                                                    None
+                                                }
+                                            })
+                                    } else {
+                                        None
+                                    };
 
                                     render_message_row(
                                         ui,
@@ -3266,7 +3273,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     let row_end_y = ui.cursor().top();
                                     let actual_h =
                                         (row_end_y - row_start_y - row_item_spacing).max(16.0);
-                                    heights_guard.insert(msg.id, actual_h);
+                                    heights_map.insert(msg.id, actual_h);
                                     if scroll_target_id == Some(msg.id) {
                                         let target_r = egui::Rect::from_min_max(
                                             pos2(ui.min_rect().left(), row_start_y),
@@ -3323,12 +3330,19 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         }
                                     }
                                 }
+                                if pending_skip_h > 0.0 {
+                                    ui.allocate_space(vec2(
+                                        1.0,
+                                        (pending_skip_h - row_item_spacing).max(0.0),
+                                    ));
+                                }
                             }
                             if force_scroll_bottom {
                                 ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                             }
                         });
                 });
+            app.conv_row_heights = heights_map;
 
             if force_scroll_bottom {
                 app.force_scroll_to_bottom_chat = None;
@@ -3541,6 +3555,41 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 app.request_voice_transcription(active_account_id, chat_id, mid, path);
             }
         });
+}
+
+fn estimate_message_row_height(msg: &Message, max_bubble_w: f32, font_size: f32) -> f32 {
+    let mut h = 38.0_f32;
+    if msg.date_header.is_some() {
+        h += 36.0;
+    }
+    if msg.reply_to.is_some() {
+        h += 42.0;
+    }
+    if msg.media_path.is_some() || msg.media_spec.is_some() {
+        h += 190.0;
+    }
+    if msg.voice_note.is_some() {
+        h += 52.0;
+    }
+    if msg.attachment.is_some() {
+        h += 60.0;
+    }
+    if let Some(p) = &msg.poll {
+        h += 60.0 + (p.options.len() as f32 * 28.0);
+    }
+    if msg.location.is_some() || msg.contact_card.is_some() {
+        h += 76.0;
+    }
+    if !msg.body.is_empty() {
+        let chars_per_line = ((max_bubble_w - 28.0) / (font_size * 0.56)).max(14.0);
+        let nl_lines = msg.body.bytes().filter(|&b| b == b'\n').count() as f32;
+        let wrap_lines = (msg.body.len() as f32 / chars_per_line).max(1.0);
+        h += (wrap_lines + nl_lines) * (font_size * 1.38);
+    }
+    if !msg.reactions.is_empty() {
+        h += 24.0;
+    }
+    h
 }
 
 fn message_sender_burst_key<'a>(
@@ -5709,77 +5758,120 @@ fn show_contact_info_panel(
     let mut admin_op: Option<crate::live::GroupAdminOp> = None;
     let mut update_nickname: Option<Option<String>> = None;
 
-    let analytics = crate::search::compute_chat_analytics(chat);
+    #[derive(Clone)]
+    struct ContactInfoDerived {
+        analytics: crate::search::ChatAnalytics,
+        top_senders: Vec<(String, usize)>,
+        shared_media: Vec<(u64, Option<String>, bool)>,
+        shared_files: Vec<SharedFileRow>,
+        shared_links: Vec<(String, String, String)>,
+    }
+    type ContactInfoCache = ((u64, u64, usize, u64), std::sync::Arc<ContactInfoDerived>);
+
+    let derived_key = (
+        app.active_account_id,
+        chat.id,
+        chat.messages.len(),
+        chat.messages.last().map_or(0, |m| m.id),
+    );
+    let derived_cache_id = egui::Id::unique("obsidian-contact-info-cache");
+    let derived: std::sync::Arc<ContactInfoDerived> = if let Some((_, hit)) = ui
+        .ctx()
+        .data(|d| d.get_temp::<ContactInfoCache>(derived_cache_id))
+        .filter(|(k, _)| *k == derived_key)
+    {
+        hit
+    } else {
+        let analytics = crate::search::compute_chat_analytics(chat);
+        let mut top_senders: Vec<(String, usize)> = Vec::new();
+        if chat.is_group {
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for m in &chat.messages {
+                *counts.entry(m.sender.clone()).or_insert(0) += 1;
+            }
+            top_senders = counts.into_iter().collect();
+            top_senders.sort_by_key(|a| std::cmp::Reverse(a.1));
+            top_senders.truncate(5);
+        }
+
+        // Collect shared Media, Files, and Links for this conversation (newest first)
+        let shared_media: Vec<(u64, Option<String>, bool)> = chat
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|m| {
+                let is_vid = m
+                    .media_spec
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind, crate::model::MediaKind::Video))
+                    || m.media_caption
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("Video"));
+                let is_visual = m.voice_note.is_none()
+                    && m.attachment.is_none()
+                    && (m.media_path.is_some()
+                        || m.media_spec.as_ref().is_some_and(|s| {
+                            matches!(
+                                s.kind,
+                                crate::model::MediaKind::Image
+                                    | crate::model::MediaKind::Video
+                                    | crate::model::MediaKind::Sticker
+                            )
+                        }));
+                is_visual.then(|| (m.id, m.media_path.clone(), is_vid))
+            })
+            .collect();
+
+        let shared_files: Vec<SharedFileRow> = chat
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|m| {
+                m.attachment.as_ref().map(|att| {
+                    (
+                        m.wa_id.clone(),
+                        m.media_spec.clone(),
+                        m.media_path.clone(),
+                        att.filename.clone(),
+                        att.meta.clone(),
+                        att.size_bytes,
+                        m.timestamp.clone(),
+                    )
+                })
+            })
+            .collect();
+
+        let mut seen_links = std::collections::HashSet::new();
+        let mut shared_links: Vec<(String, String, String)> = Vec::new();
+        for m in chat.messages.iter().rev() {
+            for url in extract_urls_from_text(&m.body) {
+                if seen_links.insert(url.clone()) {
+                    shared_links.push((url, m.sender.clone(), m.timestamp.clone()));
+                }
+            }
+        }
+
+        let arc = std::sync::Arc::new(ContactInfoDerived {
+            analytics,
+            top_senders,
+            shared_media,
+            shared_files,
+            shared_links,
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(derived_cache_id, (derived_key, arc.clone())));
+        arc
+    };
+
+    let analytics = &derived.analytics;
     let total_msgs = analytics.total;
     let sent_msgs = analytics.sent;
     let recv_msgs = analytics.received;
-    let mut top_senders: Vec<(String, usize)> = Vec::new();
-    if chat.is_group {
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for m in &chat.messages {
-            *counts.entry(m.sender.clone()).or_insert(0) += 1;
-        }
-        top_senders = counts.into_iter().collect();
-        top_senders.sort_by_key(|a| std::cmp::Reverse(a.1));
-        top_senders.truncate(5);
-    }
-
-    // Collect shared Media, Files, and Links for this conversation (newest first)
-    let shared_media: Vec<(u64, Option<String>, bool)> = chat
-        .messages
-        .iter()
-        .rev()
-        .filter_map(|m| {
-            let is_vid = m
-                .media_spec
-                .as_ref()
-                .is_some_and(|s| matches!(s.kind, crate::model::MediaKind::Video))
-                || m.media_caption
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with("Video"));
-            let is_visual = m.voice_note.is_none()
-                && m.attachment.is_none()
-                && (m.media_path.is_some()
-                    || m.media_spec.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.kind,
-                            crate::model::MediaKind::Image
-                                | crate::model::MediaKind::Video
-                                | crate::model::MediaKind::Sticker
-                        )
-                    }));
-            is_visual.then(|| (m.id, m.media_path.clone(), is_vid))
-        })
-        .collect();
-
-    let shared_files: Vec<SharedFileRow> = chat
-        .messages
-        .iter()
-        .rev()
-        .filter_map(|m| {
-            m.attachment.as_ref().map(|att| {
-                (
-                    m.wa_id.clone(),
-                    m.media_spec.clone(),
-                    m.media_path.clone(),
-                    att.filename.clone(),
-                    att.meta.clone(),
-                    att.size_bytes,
-                    m.timestamp.clone(),
-                )
-            })
-        })
-        .collect();
-
-    let mut seen_links = std::collections::HashSet::new();
-    let mut shared_links: Vec<(String, String, String)> = Vec::new();
-    for m in chat.messages.iter().rev() {
-        for url in extract_urls_from_text(&m.body) {
-            if seen_links.insert(url.clone()) {
-                shared_links.push((url, m.sender.clone(), m.timestamp.clone()));
-            }
-        }
-    }
+    let top_senders = &derived.top_senders;
+    let shared_media = &derived.shared_media;
+    let shared_files = &derived.shared_files;
+    let shared_links = &derived.shared_links;
 
     let mut thumb_map: std::collections::HashMap<u64, egui::TextureHandle> =
         std::collections::HashMap::new();
@@ -6589,7 +6681,7 @@ fn show_contact_info_panel(
                                 );
                                 ui.add_space(3.0);
                                 let top_max = top_senders[0].1.max(1) as f32;
-                                for (sname, cnt) in &top_senders {
+                                for (sname, cnt) in top_senders {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(sname)

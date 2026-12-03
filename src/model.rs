@@ -232,6 +232,8 @@ pub struct AppSettings {
     pub double_click_to_reply: bool,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub unified_chat: bool,
 }
 
 fn default_translate_lang() -> String {
@@ -303,6 +305,7 @@ impl Default for AppSettings {
             recent_emojis: Vec::new(),
             double_click_to_reply: true,
             reduce_motion: false,
+            unified_chat: false,
         }
     }
 }

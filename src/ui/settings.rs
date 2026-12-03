@@ -919,6 +919,18 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     });
 
     settings_card(ui, palette, "Layout & Navigation", |ui| {
+        let mut unified_val = app.settings.unified_chat;
+        toggle_row(
+            ui,
+            palette,
+            "Unified chat (Beeper-style all-in-one)",
+            "Combine all WhatsApp accounts and web-app networks into one unified chat list.",
+            &mut unified_val,
+            &mut app.dirty,
+        );
+        if unified_val != app.settings.unified_chat {
+            app.set_unified_chat(unified_val);
+        }
         toggle_row(
             ui,
             palette,

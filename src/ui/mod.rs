@@ -69,7 +69,12 @@ impl eframe::App for ObsidianApp {
             {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else if self.live.is_some() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(750));
+                let live_ms = if cfg!(target_os = "android") {
+                    4000
+                } else {
+                    2500
+                };
+                ctx.request_repaint_after(std::time::Duration::from_millis(live_ms));
             } else if self.tray.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1500));
             }
@@ -319,12 +324,14 @@ impl eframe::App for ObsidianApp {
                     let is_webapp = self
                         .active_account()
                         .is_some_and(|a| a.provider.is_web_app());
+                    let keep_sidebar = self.settings.show_chat_sidebar
+                        && (self.settings.unified_chat || !is_webapp);
+                    if keep_sidebar {
+                        chats::show(self, ui, &palette);
+                    }
                     if is_webapp {
                         teams::show(self, ui, &palette);
                     } else {
-                        if self.settings.show_chat_sidebar {
-                            chats::show(self, ui, &palette);
-                        }
                         if self.split_pane.is_some() {
                             egui::Panel::right("split-pane")
                                 .resizable(true)
@@ -409,52 +416,55 @@ impl eframe::App for ObsidianApp {
         // Floating modals, lightbox, Ctrl+K quick switcher, monitor panel, downloads drawer, toasts, and lock screen
         modals::show_all(self, &ctx, &palette);
 
-        // Drag-and-drop file attachment support across the whole chat window
-        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if let Some(first_path) = dropped.into_iter().next() {
-            self.attach_file_from_path(first_path);
-        }
-        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering_file {
-            let screen = ctx.content_rect();
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::unique("obsidian-drop-overlay"),
-            ));
-            painter.rect_filled(
-                screen,
-                egui::CornerRadius::ZERO,
-                egui::Color32::from_rgba_unmultiplied(6, 12, 16, 195),
-            );
-            let card = egui::Rect::from_center_size(screen.center(), egui::vec2(340.0, 120.0));
-            painter.rect_filled(card, egui::CornerRadius::same(16), palette.panel);
-            painter.rect_stroke(
-                card,
-                egui::CornerRadius::same(16),
-                Stroke::new(2.0, palette.accent),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                card.center() - egui::vec2(0.0, 10.0),
-                egui::Align2::CENTER_CENTER,
-                "Drop photo or file to attach",
-                egui::FontId::proportional(16.0),
-                palette.text,
-            );
-            painter.text(
-                card.center() + egui::vec2(0.0, 16.0),
-                egui::Align2::CENTER_CENTER,
-                "Release to stage it in the active conversation",
-                egui::FontId::proportional(12.0),
-                palette.accent,
-            );
+        // Drag-and-drop file attachment support across desktop chat windows
+        #[cfg(not(target_os = "android"))]
+        {
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            });
+            if let Some(first_path) = dropped.into_iter().next() {
+                self.attach_file_from_path(first_path);
+            }
+            let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if hovering_file {
+                let screen = ctx.content_rect();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("obsidian-drop-overlay"),
+                ));
+                painter.rect_filled(
+                    screen,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgba_unmultiplied(6, 12, 16, 195),
+                );
+                let card = egui::Rect::from_center_size(screen.center(), egui::vec2(340.0, 120.0));
+                painter.rect_filled(card, egui::CornerRadius::same(16), palette.panel);
+                painter.rect_stroke(
+                    card,
+                    egui::CornerRadius::same(16),
+                    Stroke::new(2.0, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    card.center() - egui::vec2(0.0, 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop photo or file to attach",
+                    egui::FontId::proportional(16.0),
+                    palette.text,
+                );
+                painter.text(
+                    card.center() + egui::vec2(0.0, 16.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Release to stage it in the active conversation",
+                    egui::FontId::proportional(12.0),
+                    palette.accent,
+                );
+            }
         }
 
         // Synchronize embedded in-app WebViews with the active workspace rect.

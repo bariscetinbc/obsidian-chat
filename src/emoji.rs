@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use egui::{
     Color32, ColorImage, Context, FontId, Galley, Painter, Pos2, Rect, TextureHandle,
@@ -13,8 +14,14 @@ use ttf_parser::{Face, GlyphId, RasterImageFormat};
 /// then painted over with the crisp full-color emoji texture from the system emoji font.
 pub const EMOJI_PLACEHOLDER: char = '\u{2003}';
 
+type EmojiTextureMap = HashMap<String, (u64, Option<TextureHandle>)>;
+
 static FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-static TEXTURE_CACHE: OnceLock<Mutex<HashMap<String, Option<TextureHandle>>>> = OnceLock::new();
+static TEXTURE_CACHE: OnceLock<Mutex<EmojiTextureMap>> = OnceLock::new();
+static EMOJI_LRU_TICK: AtomicU64 = AtomicU64::new(0);
+static READY_IMAGES: OnceLock<Mutex<HashMap<String, Option<ColorImage>>>> = OnceLock::new();
+static INFLIGHT_EMOJIS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static DECODE_TX: OnceLock<mpsc::Sender<(String, Context)>> = OnceLock::new();
 
 fn load_system_color_emoji_font() -> Option<Vec<u8>> {
     let candidates: &[&str] = &[
@@ -134,7 +141,8 @@ fn resolve_emoji_glyph(face: &Face<'_>, cluster: &str) -> Option<GlyphId> {
 }
 
 fn decode_emoji_image(cluster: &str) -> Option<ColorImage> {
-    if let Some(img) = crate::android_bridge::render_emoji_rgba(cluster, 96) {
+    let android_px = if cfg!(target_os = "android") { 64 } else { 96 };
+    if let Some(img) = crate::android_bridge::render_emoji_rgba(cluster, android_px) {
         return Some(img);
     }
     let bytes = font_bytes()?;
@@ -150,22 +158,80 @@ fn decode_emoji_image(cluster: &str) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
+fn ensure_emoji_worker() -> &'static mpsc::Sender<(String, Context)> {
+    DECODE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, Context)>();
+        let _ = std::thread::Builder::new()
+            .name("obsidian-emoji-worker".to_owned())
+            .spawn(move || {
+                while let Ok((cluster, ctx)) = rx.recv() {
+                    let img = decode_emoji_image(&cluster);
+                    if let Ok(mut ready) = READY_IMAGES
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                    {
+                        if ready.len() >= 512 {
+                            let drop_keys: Vec<String> = ready.keys().take(64).cloned().collect();
+                            for k in drop_keys {
+                                ready.remove(&k);
+                            }
+                        }
+                        ready.insert(cluster.clone(), img);
+                    }
+                    if let Ok(mut inflight) = INFLIGHT_EMOJIS
+                        .get_or_init(|| Mutex::new(HashSet::new()))
+                        .lock()
+                    {
+                        inflight.remove(&cluster);
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        tx
+    })
+}
+
 pub fn emoji_texture(ctx: &Context, cluster: &str) -> Option<TextureHandle> {
     let cache = TEXTURE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.get(cluster) {
-            return entry.clone();
-        }
-    }
-    let tex = decode_emoji_image(cluster)
-        .map(|img| ctx.load_texture(format!("emoji:{cluster}"), img, TextureOptions::LINEAR));
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 512 {
-            guard.clear();
+        if let Some(entry) = guard.get_mut(cluster) {
+            entry.0 = EMOJI_LRU_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+            return entry.1.clone();
         }
-        guard.insert(cluster.to_owned(), tex.clone());
     }
-    tex
+
+    let ready_img = READY_IMAGES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|mut ready| ready.remove(cluster));
+    if let Some(img_opt) = ready_img {
+        let tex = img_opt
+            .map(|img| ctx.load_texture(format!("emoji:{cluster}"), img, TextureOptions::LINEAR));
+        let tick = EMOJI_LRU_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 768 {
+                let mut ranked: Vec<(u64, String)> =
+                    guard.iter().map(|(k, (ts, _))| (*ts, k.clone())).collect();
+                ranked.sort_unstable_by_key(|(ts, _)| *ts);
+                for (_, k) in ranked.into_iter().take(192) {
+                    guard.remove(&k);
+                }
+            }
+            guard.insert(cluster.to_owned(), (tick, tex.clone()));
+        }
+        return tex;
+    }
+
+    let should_queue = INFLIGHT_EMOJIS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut set| set.insert(cluster.to_owned()))
+        .unwrap_or(false);
+    if should_queue {
+        let _ = ensure_emoji_worker().send((cluster.to_owned(), ctx.clone()));
+    }
+    None
 }
 
 pub fn paint_emoji_cluster(painter: &Painter, ctx: &Context, cluster: &str, rect: Rect) -> bool {

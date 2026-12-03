@@ -8,12 +8,14 @@ use chrono::TimeZone;
 
 use crate::desktop_services::{
     AudioPlayer, DesktopNotificationHub, GifSearchItem, LinkPreview, NotificationReplyEvent,
-    TrayAction, TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async,
-    classify_file, decrypt_backup_bytes, encrypt_backup_bytes, fetch_link_preview_sync,
-    fetch_tenor_media_bytes, format_window_title, is_encrypted_backup, parse_maps_coords,
-    pick_file_async, play_notification_tone, read_clipboard_image_png, search_gifs_async,
-    send_os_notification, transcribe_voice_async, translate_text_async,
+    TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async, classify_file,
+    decrypt_backup_bytes, encrypt_backup_bytes, fetch_link_preview_sync, fetch_tenor_media_bytes,
+    is_encrypted_backup, parse_maps_coords, pick_file_async, play_notification_tone,
+    read_clipboard_image_png, search_gifs_async, send_os_notification, transcribe_voice_async,
+    translate_text_async,
 };
+#[cfg(not(target_os = "android"))]
+use crate::desktop_services::{TrayAction, format_window_title};
 use crate::live::{
     GroupAdminOp, JournalEvent, LiveChatSync, LiveCommand, LiveEvent, LiveLinkStatus, LiveManager,
     LiveMessageData, has_saved_session, live_journal_seq, load_live_journal, media_cache_path,
@@ -37,6 +39,10 @@ pub type MsgAsyncTextRx = (
     std::sync::mpsc::Receiver<Result<String, String>>,
 );
 type PollVoteArgs = (String, String, String, Vec<u8>, Vec<String>);
+pub type SenderDisplayCache = (
+    (u64, usize, usize, usize, bool),
+    Arc<HashMap<u64, (String, egui::Color32)>>,
+);
 pub type MessageReceiptInfo = (
     DeliveryStatus,
     Option<usize>,
@@ -91,12 +97,13 @@ pub struct PendingAttachment {
 
 struct ImageDecodeJob {
     is_avatar: bool,
-    path: String,
+    cache_key: String,
+    decode_path: String,
 }
 
 struct DecodedImageResult {
     is_avatar: bool,
-    path: String,
+    cache_key: String,
     image: Option<egui::ColorImage>,
 }
 
@@ -232,6 +239,7 @@ pub struct ObsidianApp {
     pub wallpaper_picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     wallpaper_picker_target: Option<u64>,
     pub link_previews: HashMap<String, Option<LinkPreview>>,
+    link_preview_lru: HashMap<String, u64>,
     link_preview_inflight: HashSet<String>,
     link_preview_tx: Option<std::sync::mpsc::Sender<(String, Option<LinkPreview>)>>,
     link_preview_rx: Option<std::sync::mpsc::Receiver<(String, Option<LinkPreview>)>>,
@@ -344,6 +352,12 @@ pub struct ObsidianApp {
     pub contact_info_tab: u8,
     pub avatar_textures: HashMap<String, Option<egui::TextureHandle>>,
     pub media_textures: HashMap<String, Option<egui::TextureHandle>>,
+    avatar_lru: HashMap<String, u64>,
+    media_lru: HashMap<String, u64>,
+    cache_tick: u64,
+    pub conv_row_heights_key: (u64, i32, i32, u8, bool),
+    pub conv_row_heights: HashMap<u64, f32>,
+    pub conv_sender_cache: Option<SenderDisplayCache>,
     img_req_tx: Option<std::sync::mpsc::Sender<ImageDecodeJob>>,
     img_res_rx: Option<std::sync::mpsc::Receiver<DecodedImageResult>>,
     img_inflight: HashSet<(bool, String)>,
@@ -360,6 +374,7 @@ pub struct ObsidianApp {
     // Background async state saver (debounced, atomic write, zero UI stalls)
     save_tx: Option<std::sync::mpsc::Sender<(PathBuf, PersistedState, u64)>>,
     last_save_at: std::time::Instant,
+    last_mute_sweep_at: std::time::Instant,
 
     // Toasts & Diagnostics
     pub toasts: Vec<ToastNotification>,
@@ -482,14 +497,14 @@ impl ObsidianApp {
                 .spawn(move || {
                     while let Ok(job) = req_rx.recv() {
                         let image = if job.is_avatar {
-                            decode_circular_avatar_image(&job.path)
+                            decode_circular_avatar_image(&job.decode_path)
                         } else {
-                            decode_media_image(&job.path)
+                            decode_media_image(&job.decode_path)
                         };
                         if res_tx
                             .send(DecodedImageResult {
                                 is_avatar: job.is_avatar,
-                                path: job.path,
+                                cache_key: job.cache_key,
                                 image,
                             })
                             .is_err()
@@ -523,6 +538,11 @@ impl ObsidianApp {
             Some(tx)
         };
 
+        let init_mobile_account = if persisted.settings.unified_chat {
+            None
+        } else {
+            Some(persisted.active_account_id)
+        };
         let mut app = Self {
             settings: persisted.settings,
             accounts: persisted.accounts,
@@ -586,6 +606,7 @@ impl ObsidianApp {
             wallpaper_picker_rx: None,
             wallpaper_picker_target: None,
             link_previews: HashMap::new(),
+            link_preview_lru: HashMap::new(),
             link_preview_inflight: HashSet::new(),
             link_preview_tx: None,
             link_preview_rx: None,
@@ -640,7 +661,7 @@ impl ObsidianApp {
             pairing_keepalive_until: None,
             mobile_show_conversation: false,
             mobile_tab: MobileTab::Inbox,
-            mobile_inbox_account: None,
+            mobile_inbox_account: init_mobile_account,
             mobile_settings_in_detail: false,
             dragging_account_id: None,
             dragging_account_start_y: 0.0,
@@ -707,6 +728,12 @@ impl ObsidianApp {
             contact_info_tab: 0,
             avatar_textures: HashMap::new(),
             media_textures: HashMap::new(),
+            avatar_lru: HashMap::new(),
+            media_lru: HashMap::new(),
+            cache_tick: 0,
+            conv_row_heights_key: (0, 0, 0, 0, false),
+            conv_row_heights: HashMap::new(),
+            conv_sender_cache: None,
             img_req_tx,
             img_res_rx,
             img_inflight: HashSet::new(),
@@ -714,6 +741,9 @@ impl ObsidianApp {
             last_applied_zoom: 0.0,
             save_tx,
             last_save_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(5))
+                .unwrap_or_else(std::time::Instant::now),
+            last_mute_sweep_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(5))
                 .unwrap_or_else(std::time::Instant::now),
 
@@ -988,8 +1018,10 @@ impl ObsidianApp {
         let avatar_prefix = format!("acc_{account_id}_");
         self.avatar_textures
             .retain(|k, _| !k.contains(&avatar_prefix));
+        self.avatar_lru.retain(|k, _| !k.contains(&avatar_prefix));
         self.media_textures
             .retain(|k, _| !k.contains(&avatar_prefix));
+        self.media_lru.retain(|k, _| !k.contains(&avatar_prefix));
         if self
             .lightbox_image
             .as_ref()
@@ -1163,6 +1195,9 @@ impl ObsidianApp {
         } else {
             return;
         };
+
+        let mut accounts_need_sender_refresh: Vec<u64> = Vec::new();
+        let mut accounts_need_dedup: Vec<u64> = Vec::new();
 
         for ev in events {
             match ev {
@@ -1363,12 +1398,23 @@ impl ObsidianApp {
                     let best = full_name.or(first_name);
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let Some(alt) = &alt_jid {
-                            acc.lid_pn_map.insert(jid.clone(), alt.clone());
-                            acc.lid_pn_map.insert(alt.clone(), jid.clone());
+                            acc.lid_pn_map
+                                .entry(jid.clone())
+                                .or_insert_with(|| alt.clone());
+                            acc.lid_pn_map
+                                .entry(alt.clone())
+                                .or_insert_with(|| jid.clone());
                         }
                         if let Some(name) = best {
+                            let mut changed = acc.contact_names.get(&jid).map(String::as_str)
+                                != Some(name.as_str());
                             acc.contact_names.insert(jid.clone(), name.clone());
                             if let Some(alt) = &alt_jid {
+                                if acc.contact_names.get(alt).map(String::as_str)
+                                    != Some(name.as_str())
+                                {
+                                    changed = true;
+                                }
                                 acc.contact_names.insert(alt.clone(), name.clone());
                             }
                             for chat in &mut acc.chats {
@@ -1380,21 +1426,32 @@ impl ObsidianApp {
                                         &acc.lid_pn_map,
                                     )
                                 {
-                                    chat.name = name.clone();
-                                    chat.initials = make_initials(&name);
-                                    if chat.alt_jid.is_none() {
+                                    if chat.name != name {
+                                        chat.name = name.clone();
+                                        chat.initials = make_initials(&name);
+                                        changed = true;
+                                    }
+                                    if chat.alt_jid.is_none() && alt_jid.is_some() {
                                         chat.alt_jid = alt_jid.clone();
+                                        changed = true;
                                     }
                                     if let Some(pn) = best_phone_from_jids(
                                         chat.wa_jid.as_deref(),
                                         chat.alt_jid.as_deref(),
                                     ) {
-                                        chat.phone = pn;
+                                        if chat.phone != pn {
+                                            chat.phone = pn;
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
-                            refresh_group_message_senders(acc);
-                            self.dirty = true;
+                            if changed {
+                                if !accounts_need_sender_refresh.contains(&account_id) {
+                                    accounts_need_sender_refresh.push(account_id);
+                                }
+                                self.dirty = true;
+                            }
                         }
                     }
                 }
@@ -1411,14 +1468,24 @@ impl ObsidianApp {
                 } => {
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let (Some(pn), Some(lid)) = (&pn_jid, &lid_jid) {
-                            acc.lid_pn_map.insert(pn.clone(), lid.clone());
-                            acc.lid_pn_map.insert(lid.clone(), pn.clone());
-                            merge_duplicate_chats(acc);
+                            let is_new_mapping =
+                                acc.lid_pn_map.get(pn).map(String::as_str) != Some(lid.as_str());
+                            if is_new_mapping {
+                                acc.lid_pn_map.insert(pn.clone(), lid.clone());
+                                acc.lid_pn_map.insert(lid.clone(), pn.clone());
+                                if !accounts_need_dedup.contains(&account_id) {
+                                    accounts_need_dedup.push(account_id);
+                                }
+                            }
                         }
                         for p in &participants {
                             if let (Some(pn), Some(lid)) = (&p.phone_jid, &p.lid_jid) {
-                                acc.lid_pn_map.insert(pn.clone(), lid.clone());
-                                acc.lid_pn_map.insert(lid.clone(), pn.clone());
+                                acc.lid_pn_map
+                                    .entry(pn.clone())
+                                    .or_insert_with(|| lid.clone());
+                                acc.lid_pn_map
+                                    .entry(lid.clone())
+                                    .or_insert_with(|| pn.clone());
                             }
                             if let Some(dname) = p.display_name.as_deref() {
                                 if !dname.trim().is_empty() && !looks_like_raw_number(dname) {
@@ -1504,8 +1571,10 @@ impl ObsidianApp {
                                 self.dirty = true;
                             }
                         }
-                        if !participants.is_empty() {
-                            refresh_group_message_senders(acc);
+                        if !participants.is_empty()
+                            && !accounts_need_sender_refresh.contains(&account_id)
+                        {
+                            accounts_need_sender_refresh.push(account_id);
                         }
                     }
                 }
@@ -1516,11 +1585,14 @@ impl ObsidianApp {
                 } => {
                     let path_str = path.to_string_lossy().to_string();
                     self.avatar_textures.remove(&path_str);
+                    self.avatar_lru.remove(&path_str);
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         for chat in &mut acc.chats {
                             if chat_matches_jid(chat, &jid, None, &acc.lid_pn_map) {
-                                chat.avatar_path = Some(path_str.clone());
-                                self.dirty = true;
+                                if chat.avatar_path.as_deref() != Some(path_str.as_str()) {
+                                    chat.avatar_path = Some(path_str.clone());
+                                    self.dirty = true;
+                                }
                             }
                         }
                     }
@@ -1547,7 +1619,9 @@ impl ObsidianApp {
                 } => {
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         for chat in &mut acc.chats {
-                            if !chat.is_group && chat_matches_jid(chat, &jid, None, &acc.lid_pn_map)
+                            if !chat.is_group
+                                && chat_matches_jid(chat, &jid, None, &acc.lid_pn_map)
+                                && chat.about.as_deref() != Some(about.as_str())
                             {
                                 chat.about = Some(about.clone());
                                 self.dirty = true;
@@ -1720,51 +1794,56 @@ impl ObsidianApp {
                             acc.lid_pn_map.insert(aj.clone(), aa.clone());
                             acc.lid_pn_map.insert(aa.clone(), aj.clone());
                         }
-                        let mut target_chat_indices: Vec<usize> = Vec::new();
-                        if let Some(idx) = acc.chats.iter().position(|c| {
+                        let matched_chat_idx = acc.chats.iter().position(|c| {
                             chat_matches_jid(c, &chat_jid, alt_jid.as_deref(), &acc.lid_pn_map)
-                        }) {
+                        });
+                        let mut target_chat_indices: Vec<usize> = Vec::new();
+                        if let Some(idx) = matched_chat_idx {
                             target_chat_indices.push(idx);
                         }
                         for idx in 0..acc.chats.len() {
-                            if !target_chat_indices.contains(&idx) {
+                            if Some(idx) != matched_chat_idx {
                                 target_chat_indices.push(idx);
                             }
                         }
 
                         for idx in target_chat_indices {
+                            let is_primary = Some(idx) == matched_chat_idx;
                             let chat = &mut acc.chats[idx];
                             let is_group = chat.is_group;
                             let expected_others = group_expected_others(chat);
                             let mut max_read_ts: Option<i64> = None;
                             let mut any_matched_here = false;
-                            for m in &mut chat.messages {
+                            let scan_limit = if is_primary { usize::MAX } else { 120 };
+                            for m in chat.messages.iter_mut().rev().take(scan_limit) {
                                 if !m.outgoing {
                                     continue;
                                 }
-                                if let Some(mid) = m.wa_id.clone() {
-                                    if wa_ids.iter().any(|w| w == &mid) {
-                                        any_matched_here = true;
-                                        if apply_receipt_to_message(
-                                            m,
-                                            is_group,
-                                            expected_others,
-                                            &my_digits,
-                                            actor_jid.as_deref(),
-                                            actor_alt_jid.as_deref(),
-                                            &acc.lid_pn_map,
-                                            status,
-                                        ) {
-                                            self.dirty = true;
-                                        }
-                                        if !is_group && status == DeliveryStatus::Read {
-                                            max_read_ts =
-                                                Some(max_read_ts.map_or(m.timestamp_secs, |t| {
-                                                    t.max(m.timestamp_secs)
-                                                }));
-                                        }
-                                        matched_ids.insert(mid);
+                                let Some(mid_str) = m.wa_id.as_deref() else {
+                                    continue;
+                                };
+                                if wa_ids.iter().any(|w| w == mid_str) {
+                                    let mid_owned = mid_str.to_owned();
+                                    any_matched_here = true;
+                                    if apply_receipt_to_message(
+                                        m,
+                                        is_group,
+                                        expected_others,
+                                        &my_digits,
+                                        actor_jid.as_deref(),
+                                        actor_alt_jid.as_deref(),
+                                        &acc.lid_pn_map,
+                                        status,
+                                    ) {
+                                        self.dirty = true;
                                     }
+                                    if !is_group && status == DeliveryStatus::Read {
+                                        max_read_ts =
+                                            Some(max_read_ts.map_or(m.timestamp_secs, |t| {
+                                                t.max(m.timestamp_secs)
+                                            }));
+                                    }
+                                    matched_ids.insert(mid_owned);
                                 }
                             }
                             if any_matched_here && is_group && expected_others.is_none() {
@@ -1774,18 +1853,20 @@ impl ObsidianApp {
                             // messages in that chat have also been read.
                             if let Some(read_ts) = max_read_ts {
                                 if !is_group {
-                                    for m in &mut chat.messages {
+                                    for m in chat.messages.iter_mut().rev() {
                                         if m.outgoing && m.timestamp_secs <= read_ts {
                                             let next = m.status.advance(DeliveryStatus::Read);
-                                            if next != m.status {
-                                                m.status = next;
-                                                self.dirty = true;
+                                            if next == m.status {
+                                                break;
                                             }
+                                            m.status = next;
+                                            self.dirty = true;
                                         }
                                     }
                                 }
                             }
-                            if matched_ids.len() >= wa_ids.len() {
+                            if matched_ids.len() >= wa_ids.len() || (is_primary && any_matched_here)
+                            {
                                 break;
                             }
                         }
@@ -1878,6 +1959,7 @@ impl ObsidianApp {
                 } => {
                     let path_str = local_path.to_string_lossy().into_owned();
                     self.media_textures.remove(&path_str);
+                    self.media_lru.remove(&path_str);
                     let mut voice_msg_id: Option<u64> = None;
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
                         if let Some(chat) = acc.chats.iter_mut().find(|c| {
@@ -2002,7 +2084,7 @@ impl ObsidianApp {
                             });
                             chat.last_timestamp_secs = now_secs;
                             chat.last_time = time_label;
-                            rebuild_date_headers(&mut chat.messages);
+                            update_trailing_date_header(&mut chat.messages);
                             self.dirty = true;
                         }
                     }
@@ -2179,6 +2261,17 @@ impl ObsidianApp {
                 LiveEvent::Log { level, message } => {
                     self.log(level, message);
                 }
+            }
+        }
+
+        for acc_id in accounts_need_dedup {
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == acc_id) {
+                merge_duplicate_chats(acc);
+            }
+        }
+        for acc_id in accounts_need_sender_refresh {
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == acc_id) {
+                refresh_group_message_senders(acc);
             }
         }
     }
@@ -2802,8 +2895,10 @@ impl ObsidianApp {
             chat.messages.push(new_msg);
             if needs_sort {
                 chat.messages.sort_by_key(|m| m.timestamp_secs);
+                rebuild_date_headers(&mut chat.messages);
+            } else {
+                update_trailing_date_header(&mut chat.messages);
             }
-            rebuild_date_headers(&mut chat.messages);
 
             // Keep conversation list cleanly ordered by pinned first, then newest activity
             acc.chats.sort_by(|a, b| {
@@ -2909,10 +3004,18 @@ impl ObsidianApp {
         if !self.dirty {
             return;
         }
-        // Debounce regular background saves to at most once every 1.25s so bursty
-        // history syncs / receipts / typing never churn serialization — and ALWAYS
-        // schedule a wakeup repaint so deferred saves never stall when idle!
-        let min_interval = std::time::Duration::from_millis(1250);
+        // Defer background save-state cloning while user is touching or scrolling so frames stay silky
+        let interacting =
+            ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != egui::Vec2::ZERO);
+        if interacting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(600));
+            return;
+        }
+        let min_interval = if cfg!(target_os = "android") {
+            std::time::Duration::from_millis(6000)
+        } else {
+            std::time::Duration::from_millis(3000)
+        };
         let elapsed = self.last_save_at.elapsed();
         if elapsed < min_interval {
             ctx.request_repaint_after(min_interval - elapsed);
@@ -3044,6 +3147,10 @@ impl ObsidianApp {
         let avatar_prefix = format!("acc_{id}_");
         self.avatar_textures
             .retain(|k, _| !k.contains(&avatar_prefix));
+        self.avatar_lru.retain(|k, _| !k.contains(&avatar_prefix));
+        self.media_textures
+            .retain(|k, _| !k.contains(&avatar_prefix));
+        self.media_lru.retain(|k, _| !k.contains(&avatar_prefix));
 
         self.link_statuses.remove(&id);
         self.sync_progress.remove(&id);
@@ -3125,6 +3232,12 @@ impl ObsidianApp {
         path: &str,
     ) -> Option<egui::TextureHandle> {
         if let Some(entry) = self.avatar_textures.get(path) {
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            if let Some(slot) = self.avatar_lru.get_mut(path) {
+                *slot = self.cache_tick;
+            } else {
+                self.avatar_lru.insert(path.to_owned(), self.cache_tick);
+            }
             return entry.clone();
         }
         if let Some(tx) = &self.img_req_tx {
@@ -3132,7 +3245,8 @@ impl ObsidianApp {
             if self.img_inflight.insert(key) {
                 let _ = tx.send(ImageDecodeJob {
                     is_avatar: true,
-                    path: path.to_owned(),
+                    cache_key: path.to_owned(),
+                    decode_path: path.to_owned(),
                 });
             }
             return None;
@@ -3140,6 +3254,8 @@ impl ObsidianApp {
         let loaded = decode_circular_avatar_image(path).map(|img| {
             ctx.load_texture(format!("avatar:{path}"), img, egui::TextureOptions::LINEAR)
         });
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.avatar_lru.insert(path.to_owned(), self.cache_tick);
         self.avatar_textures.insert(path.to_owned(), loaded.clone());
         loaded
     }
@@ -3185,16 +3301,28 @@ impl ObsidianApp {
         ctx: &egui::Context,
         path: &str,
     ) -> Option<egui::TextureHandle> {
-        let resolved = preview_image_path_for_media(path)?;
-        if let Some(entry) = self.media_textures.get(&resolved) {
+        if let Some(entry) = self.media_textures.get(path) {
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            if let Some(slot) = self.media_lru.get_mut(path) {
+                *slot = self.cache_tick;
+            } else {
+                self.media_lru.insert(path.to_owned(), self.cache_tick);
+            }
             return entry.clone();
         }
+        let Some(resolved) = preview_image_path_for_media(path) else {
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            self.media_lru.insert(path.to_owned(), self.cache_tick);
+            self.media_textures.insert(path.to_owned(), None);
+            return None;
+        };
         if let Some(tx) = &self.img_req_tx {
-            let key = (false, resolved.clone());
+            let key = (false, path.to_owned());
             if self.img_inflight.insert(key) {
                 let _ = tx.send(ImageDecodeJob {
                     is_avatar: false,
-                    path: resolved,
+                    cache_key: path.to_owned(),
+                    decode_path: resolved,
                 });
             }
             return None;
@@ -3206,7 +3334,9 @@ impl ObsidianApp {
                 egui::TextureOptions::LINEAR,
             )
         });
-        self.media_textures.insert(resolved, loaded.clone());
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.media_lru.insert(path.to_owned(), self.cache_tick);
+        self.media_textures.insert(path.to_owned(), loaded.clone());
         loaded
     }
 
@@ -3357,7 +3487,7 @@ impl ObsidianApp {
                 });
                 chat.last_timestamp_secs = now_secs;
                 chat.last_time = time;
-                rebuild_date_headers(&mut chat.messages);
+                update_trailing_date_header(&mut chat.messages);
             }
             acc.chats.sort_by(|a, b| {
                 b.pinned
@@ -3570,6 +3700,13 @@ impl ObsidianApp {
 
     pub fn request_link_preview(&mut self, ctx: &egui::Context, url: &str) -> Option<LinkPreview> {
         if let Some(cached) = self.link_previews.get(url) {
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            if let Some(slot) = self.link_preview_lru.get_mut(url) {
+                *slot = self.cache_tick;
+            } else {
+                self.link_preview_lru
+                    .insert(url.to_owned(), self.cache_tick);
+            }
             return cached.clone();
         }
         if self.screenshot_path.is_some()
@@ -3942,16 +4079,27 @@ impl ObsidianApp {
     }
 
     pub fn mute_chat_for(&mut self, chat_id: u64, duration_secs: Option<i64>) {
+        self.mute_chat_for_account(self.active_account_id, chat_id, duration_secs);
+    }
+
+    pub fn mute_chat_for_account(
+        &mut self,
+        account_id: u64,
+        chat_id: u64,
+        duration_secs: Option<i64>,
+    ) {
         let now = chrono::Utc::now().timestamp();
         let until = duration_secs.map(|d| now + d);
         let mut chat_name = None;
         if let Some(chat) = self
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
         {
             chat.muted = true;
             chat.muted_until_secs = until;
-            chat_name = Some(chat.name.clone());
+            chat_name = Some(chat.display_name().to_owned());
             self.dirty = true;
         }
         if let Some(name) = chat_name {
@@ -3966,8 +4114,14 @@ impl ObsidianApp {
     }
 
     pub fn unmute_chat(&mut self, chat_id: u64) {
+        self.unmute_chat_for_account(self.active_account_id, chat_id);
+    }
+
+    pub fn unmute_chat_for_account(&mut self, account_id: u64, chat_id: u64) {
         if let Some(chat) = self
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
         {
             chat.muted = false;
@@ -3977,8 +4131,14 @@ impl ObsidianApp {
     }
 
     pub fn toggle_chat_folder(&mut self, chat_id: u64, folder: &str) {
+        self.toggle_chat_folder_for_account(self.active_account_id, chat_id, folder);
+    }
+
+    pub fn toggle_chat_folder_for_account(&mut self, account_id: u64, chat_id: u64, folder: &str) {
         if let Some(chat) = self
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
         {
             if let Some(pos) = chat.folders.iter().position(|f| f == folder) {
@@ -4278,7 +4438,7 @@ impl ObsidianApp {
             });
             chat.last_timestamp_secs = now_secs;
             chat.last_time = time;
-            rebuild_date_headers(&mut chat.messages);
+            update_trailing_date_header(&mut chat.messages);
             if let Some(pos) = acc.chats.iter().position(|c| c.id == chat_id) {
                 if pos > 0 {
                     let moved = acc.chats.remove(pos);
@@ -4630,7 +4790,7 @@ impl ObsidianApp {
                 });
                 chat.last_timestamp_secs = now_secs;
                 chat.last_time = time;
-                rebuild_date_headers(&mut chat.messages);
+                update_trailing_date_header(&mut chat.messages);
             }
             acc.chats.sort_by(|a, b| {
                 b.pinned
@@ -4757,7 +4917,7 @@ impl ObsidianApp {
                     });
                     chat.last_timestamp_secs = now_secs;
                     chat.last_time = time;
-                    rebuild_date_headers(&mut chat.messages);
+                    update_trailing_date_header(&mut chat.messages);
                 }
                 acc.chats
                     .sort_by_key(|a| std::cmp::Reverse(a.last_timestamp_secs));
@@ -4793,42 +4953,57 @@ impl ObsidianApp {
     pub fn poll_background_services(&mut self, ctx: &egui::Context) {
         self.window_focused = ctx.input(|i| i.focused);
 
-        // 0. Drain decoded avatar & media images from background worker (upload to GPU fast)
-        let mut decoded_batch = Vec::new();
+        // 0. Drain decoded avatar & media images from background worker (paced GPU uploads)
+        let max_uploads = if cfg!(target_os = "android") { 4 } else { 8 };
+        let mut decoded_batch = Vec::with_capacity(max_uploads);
         if let Some(rx) = &self.img_res_rx {
-            while let Ok(item) = rx.try_recv() {
-                decoded_batch.push(item);
+            while decoded_batch.len() < max_uploads {
+                match rx.try_recv() {
+                    Ok(item) => decoded_batch.push(item),
+                    Err(_) => break,
+                }
             }
         }
         if !decoded_batch.is_empty() {
+            let max_avatars = if cfg!(target_os = "android") {
+                160
+            } else {
+                280
+            };
+            let max_media = if cfg!(target_os = "android") { 56 } else { 120 };
             for item in decoded_batch {
                 self.img_inflight
-                    .remove(&(item.is_avatar, item.path.clone()));
+                    .remove(&(item.is_avatar, item.cache_key.clone()));
+                self.cache_tick = self.cache_tick.wrapping_add(1);
                 if item.is_avatar {
                     let handle = item.image.map(|img| {
                         ctx.load_texture(
-                            format!("avatar:{}", item.path),
+                            format!("avatar:{}", item.cache_key),
                             img,
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    // Keep texture cache bounded so RAM never grows indefinitely
-                    if self.avatar_textures.len() > 240 {
-                        self.avatar_textures.clear();
-                    }
-                    self.avatar_textures.insert(item.path, handle);
+                    self.avatar_lru
+                        .insert(item.cache_key.clone(), self.cache_tick);
+                    self.avatar_textures.insert(item.cache_key, handle);
+                    evict_lru_entries(
+                        &mut self.avatar_textures,
+                        &mut self.avatar_lru,
+                        max_avatars,
+                        48,
+                    );
                 } else {
                     let handle = item.image.map(|img| {
                         ctx.load_texture(
-                            format!("media:{}", item.path),
+                            format!("media:{}", item.cache_key),
                             img,
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    if self.media_textures.len() > 96 {
-                        self.media_textures.clear();
-                    }
-                    self.media_textures.insert(item.path, handle);
+                    self.media_lru
+                        .insert(item.cache_key.clone(), self.cache_tick);
+                    self.media_textures.insert(item.cache_key, handle);
+                    evict_lru_entries(&mut self.media_textures, &mut self.media_lru, max_media, 24);
                 }
             }
             ctx.request_repaint();
@@ -4839,10 +5014,10 @@ impl ObsidianApp {
             let mut got = false;
             while let Ok((url, prev)) = rx.try_recv() {
                 self.link_preview_inflight.remove(&url);
-                if self.link_previews.len() >= 256 {
-                    self.link_previews.clear();
-                }
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                self.link_preview_lru.insert(url.clone(), self.cache_tick);
                 self.link_previews.insert(url, prev);
+                evict_lru_entries(&mut self.link_previews, &mut self.link_preview_lru, 256, 64);
                 got = true;
             }
             if got {
@@ -5208,65 +5383,71 @@ impl ObsidianApp {
             if !self.scheduled_messages.is_empty() || !self.reminders.is_empty() {
                 ctx.request_repaint_after(Duration::from_secs(10));
             }
-            // Auto-unmute chats whose timed mute duration has expired
-            let mut any_timed_mute = false;
-            for acc in &mut self.accounts {
-                for c in &mut acc.chats {
-                    if let Some(until) = c.muted_until_secs {
-                        if until <= now_ts {
-                            c.muted = false;
-                            c.muted_until_secs = None;
-                            self.dirty = true;
-                        } else if c.muted {
-                            any_timed_mute = true;
-                        } else {
-                            c.muted_until_secs = None;
+            // Auto-unmute chats whose timed mute duration has expired (swept at most every 5s)
+            if self.last_mute_sweep_at.elapsed() >= Duration::from_secs(5) {
+                self.last_mute_sweep_at = std::time::Instant::now();
+                let mut any_timed_mute = false;
+                for acc in &mut self.accounts {
+                    for c in &mut acc.chats {
+                        if let Some(until) = c.muted_until_secs {
+                            if until <= now_ts {
+                                c.muted = false;
+                                c.muted_until_secs = None;
+                                self.dirty = true;
+                            } else if c.muted {
+                                any_timed_mute = true;
+                            } else {
+                                c.muted_until_secs = None;
+                            }
                         }
                     }
                 }
-            }
-            if any_timed_mute {
-                ctx.request_repaint_after(Duration::from_secs(30));
+                if any_timed_mute {
+                    ctx.request_repaint_after(Duration::from_secs(30));
+                }
             }
         }
 
-        // 4. Sync window title & system tray unread badge (WhatsApp + embedded web apps)
-        let total_unread: usize = self
-            .accounts
-            .iter()
-            .map(|a| a.unread_total())
-            .sum::<usize>()
-            + self.teams.total_unread();
-        let want_title = format_window_title(total_unread);
-        if want_title != self.last_window_title {
-            self.last_window_title = want_title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(want_title));
-        }
+        // 4. Sync window title & system tray unread badge (desktop only)
+        #[cfg(not(target_os = "android"))]
+        {
+            let total_unread: usize = self
+                .accounts
+                .iter()
+                .map(|a| a.unread_total())
+                .sum::<usize>()
+                + self.teams.total_unread();
+            let want_title = format_window_title(total_unread);
+            if want_title != self.last_window_title {
+                self.last_window_title = want_title.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(want_title));
+            }
 
-        let dnd = self.settings.global_mute;
-        let tray_actions = if let Some(tray) = &mut self.tray {
-            tray.update(total_unread, dnd);
-            tray.poll()
-        } else {
-            Vec::new()
-        };
-        for action in tray_actions {
-            match action {
-                TrayAction::ShowWindow => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
-                }
-                TrayAction::ToggleDnd => {
-                    self.settings.global_mute = !self.settings.global_mute;
-                    self.dirty = true;
-                    ctx.request_repaint();
-                }
-                TrayAction::Quit => {
-                    self.flush_save_sync();
-                    self.force_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let dnd = self.settings.global_mute;
+            let tray_actions = if let Some(tray) = &mut self.tray {
+                tray.update(total_unread, dnd);
+                tray.poll()
+            } else {
+                Vec::new()
+            };
+            for action in tray_actions {
+                match action {
+                    TrayAction::ShowWindow => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx.request_repaint();
+                    }
+                    TrayAction::ToggleDnd => {
+                        self.settings.global_mute = !self.settings.global_mute;
+                        self.dirty = true;
+                        ctx.request_repaint();
+                    }
+                    TrayAction::Quit => {
+                        self.flush_save_sync();
+                        self.force_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -5713,6 +5894,7 @@ impl ObsidianApp {
         let mut mark_read_req: Option<(u64, String, Vec<String>)> = None;
         let mut details_req: Option<(u64, String, Option<String>, bool)> = None;
         let mut chat_changed = false;
+        let mut had_unread = false;
         let mut slide_dir = 1.0_f32;
         let mut unread_divider: Option<(u64, u64, usize)> = None;
         let account_id = self.active_account_id;
@@ -5754,6 +5936,7 @@ impl ObsidianApp {
                     }
                 }
                 if chat.unread_count > 0 {
+                    had_unread = true;
                     let unread = chat.unread_count;
                     let first_idx = chat.messages.len().saturating_sub(unread);
                     if let Some(first_msg) = chat.messages.get(first_idx) {
@@ -5800,7 +5983,9 @@ impl ObsidianApp {
         self.attach_menu_open = false;
         self.conv_search_match_idx = 0;
         self.conv_search_last_key.clear();
-        self.dirty = true;
+        if chat_changed || had_unread {
+            self.dirty = true;
+        }
     }
 
     /// Toggles distraction-free Focus Mode (hides Rail + Chat List and restores them cleanly).
@@ -5819,6 +6004,17 @@ impl ObsidianApp {
             self.settings.show_chat_sidebar = sidebar;
             self.focus_mode = false;
         }
+        self.dirty = true;
+    }
+
+    /// Switches between Beeper-style all-in-one Unified Chat and per-account sidebar mode.
+    pub fn set_unified_chat(&mut self, enabled: bool) {
+        self.settings.unified_chat = enabled;
+        self.mobile_inbox_account = if enabled {
+            None
+        } else {
+            Some(self.active_account_id)
+        };
         self.dirty = true;
     }
 
@@ -6108,7 +6304,7 @@ impl ObsidianApp {
                 });
                 chat.last_timestamp_secs = now_secs;
                 chat.last_time = time;
-                rebuild_date_headers(&mut chat.messages);
+                update_trailing_date_header(&mut chat.messages);
 
                 // Bubble active chat to top after sending
                 if let Some(pos) = acc.chats.iter().position(|c| c.id == chat_id) {
@@ -6440,7 +6636,7 @@ impl ObsidianApp {
                         });
                         chat.last_timestamp_secs = now_secs;
                         chat.last_time = time;
-                        rebuild_date_headers(&mut chat.messages);
+                        update_trailing_date_header(&mut chat.messages);
                     }
                     acc.chats.sort_by(|a, b| {
                         b.pinned
@@ -6517,7 +6713,7 @@ impl ObsidianApp {
                 });
                 chat.last_timestamp_secs = now_secs;
                 chat.last_time = time;
-                rebuild_date_headers(&mut chat.messages);
+                update_trailing_date_header(&mut chat.messages);
             }
             acc.chats.sort_by(|a, b| {
                 b.pinned
@@ -7193,7 +7389,7 @@ impl ObsidianApp {
                     });
                     chat.last_timestamp_secs = now_secs;
                     chat.last_time = time;
-                    rebuild_date_headers(&mut chat.messages);
+                    update_trailing_date_header(&mut chat.messages);
                     self.dirty = true;
                 }
             }
@@ -7341,7 +7537,7 @@ impl ObsidianApp {
                     });
                     chat.last_timestamp_secs = now_secs;
                     chat.last_time = time;
-                    rebuild_date_headers(&mut chat.messages);
+                    update_trailing_date_header(&mut chat.messages);
                     self.dirty = true;
                 }
             }
@@ -7417,7 +7613,7 @@ impl ObsidianApp {
                     });
                     chat.last_timestamp_secs = now_secs;
                     chat.last_time = time;
-                    rebuild_date_headers(&mut chat.messages);
+                    update_trailing_date_header(&mut chat.messages);
                     self.dirty = true;
                 }
             }
@@ -7639,6 +7835,51 @@ fn rebuild_date_headers(messages: &mut [Message]) {
                 m.date_header = None;
             }
         }
+    }
+}
+
+/// O(1) incremental date header update after appending a single message at the end.
+fn update_trailing_date_header(messages: &mut [Message]) {
+    let Some(last) = messages.last() else {
+        return;
+    };
+    if last.timestamp_secs <= 0 {
+        return;
+    }
+    let (_, last_label) = crate::live::format_unix_ts(last.timestamp_secs);
+    let prev_label = messages[..messages.len().saturating_sub(1)]
+        .iter()
+        .rev()
+        .find(|m| m.timestamp_secs > 0)
+        .map(|m| crate::live::format_unix_ts(m.timestamp_secs).1);
+    if let Some(last_mut) = messages.last_mut() {
+        if prev_label.as_deref() != Some(last_label.as_str()) {
+            last_mut.date_header = Some(last_label);
+        } else {
+            last_mut.date_header = None;
+        }
+    }
+}
+
+/// Evicts the `evict_count` least-recently-used entries whenever `map.len() > max_len`.
+fn evict_lru_entries<V>(
+    map: &mut HashMap<String, V>,
+    lru: &mut HashMap<String, u64>,
+    max_len: usize,
+    evict_count: usize,
+) {
+    if map.len() <= max_len {
+        return;
+    }
+    let mut ranked: Vec<(u64, String)> = map
+        .keys()
+        .map(|k| (lru.get(k).copied().unwrap_or(0), k.clone()))
+        .collect();
+    ranked.sort_unstable_by_key(|(ts, _)| *ts);
+    let drop_n = evict_count.min(ranked.len());
+    for (_, k) in ranked.into_iter().take(drop_n) {
+        map.remove(&k);
+        lru.remove(&k);
     }
 }
 
@@ -7915,8 +8156,8 @@ fn recompute_group_chat_statuses(chat: &mut Chat, lid_pn_map: &HashMap<String, S
 }
 
 fn refresh_group_message_senders(acc: &mut Account) {
-    let names = acc.contact_names.clone();
-    let lid_pn = acc.lid_pn_map.clone();
+    let names = &acc.contact_names;
+    let lid_pn = &acc.lid_pn_map;
     for chat in &mut acc.chats {
         if !chat.is_group {
             continue;
@@ -7927,7 +8168,7 @@ fn refresh_group_message_senders(acc: &mut Account) {
                 continue;
             }
             if let Some(sj) = m.sender_jid.as_deref() {
-                if let Some(resolved) = resolve_saved_name(&names, &lid_pn, Some(sj), None) {
+                if let Some(resolved) = resolve_saved_name(names, lid_pn, Some(sj), None) {
                     if !looks_like_raw_number(&resolved) {
                         m.sender = resolved;
                         continue;
@@ -7942,7 +8183,7 @@ fn refresh_group_message_senders(acc: &mut Account) {
                     } else {
                         format!("{digits}@s.whatsapp.net")
                     };
-                    if let Some(resolved) = resolve_saved_name(&names, &lid_pn, Some(&cand), None) {
+                    if let Some(resolved) = resolve_saved_name(names, lid_pn, Some(&cand), None) {
                         if !looks_like_raw_number(&resolved) {
                             m.sender = resolved;
                         }
@@ -8144,7 +8385,11 @@ fn write_state_atomic(path: &PathBuf, state: &PersistedState) -> bool {
 fn decode_circular_avatar_image(path: &str) -> Option<egui::ColorImage> {
     let bytes = std::fs::read(path).ok()?;
     let dyn_img = image::load_from_memory(&bytes).ok()?;
-    let side = 96u32;
+    let side = if cfg!(target_os = "android") {
+        72u32
+    } else {
+        96u32
+    };
     let resized = dyn_img
         .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
         .to_rgba8();
@@ -8172,7 +8417,11 @@ fn decode_circular_avatar_image(path: &str) -> Option<egui::ColorImage> {
 fn decode_media_image(path: &str) -> Option<egui::ColorImage> {
     let bytes = std::fs::read(path).ok()?;
     let dyn_img = image::load_from_memory(&bytes).ok()?;
-    let max_dim = 1024u32;
+    let max_dim = if cfg!(target_os = "android") {
+        720u32
+    } else {
+        1024u32
+    };
     let fitted = if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
         dyn_img.thumbnail(max_dim, max_dim)
     } else {
@@ -8194,4 +8443,85 @@ fn decode_media_image(path: &str) -> Option<egui::ColorImage> {
 
 fn default_state_path() -> Option<PathBuf> {
     Some(crate::model::app_data_dir().join("state.json"))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    fn mk_msg(id: u64, ts: i64) -> Message {
+        Message {
+            id,
+            wa_id: None,
+            sender: "Alice".to_owned(),
+            sender_jid: None,
+            outgoing: false,
+            timestamp_secs: ts,
+            timestamp: "12:00".to_owned(),
+            date_header: None,
+            body: format!("m{id}"),
+            status: DeliveryStatus::Read,
+            edited: false,
+            starred: false,
+            reply_to: None,
+            attachment: None,
+            voice_note: None,
+            media_caption: None,
+            media_path: None,
+            media_spec: None,
+            location: None,
+            contact_card: None,
+            poll: None,
+            voice_transcript: None,
+            translated_body: None,
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lru_eviction_drops_only_oldest_entries() {
+        let mut map = HashMap::new();
+        let mut lru = HashMap::new();
+        for (i, k) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            map.insert(k.to_owned(), i);
+            lru.insert(k.to_owned(), (i as u64) + 1);
+        }
+        // Simulate touching "a" and "b" recently before evicting 2 entries from max_len = 3.
+        lru.insert("a".to_owned(), 10);
+        lru.insert("b".to_owned(), 11);
+        evict_lru_entries(&mut map, &mut lru, 3, 2);
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key("a"));
+        assert!(map.contains_key("b"));
+        assert!(map.contains_key("e"));
+        assert!(!map.contains_key("c"));
+        assert!(!map.contains_key("d"));
+    }
+
+    #[test]
+    fn trailing_date_header_matches_full_rebuild() {
+        let base = 1_700_000_000_i64;
+        let timestamps = [
+            base,
+            base + 60,
+            base + 86_400,
+            base + 86_460,
+            base + 172_800,
+        ];
+        let mut inc = Vec::new();
+        for (idx, &ts) in timestamps.iter().enumerate() {
+            inc.push(mk_msg((idx + 1) as u64, ts));
+            update_trailing_date_header(&mut inc);
+        }
+        let mut full = inc.clone();
+        for m in &mut full {
+            m.date_header = None;
+        }
+        rebuild_date_headers(&mut full);
+        let inc_headers: Vec<_> = inc.iter().map(|m| m.date_header.clone()).collect();
+        let full_headers: Vec<_> = full.iter().map(|m| m.date_header.clone()).collect();
+        assert_eq!(inc_headers, full_headers);
+    }
 }

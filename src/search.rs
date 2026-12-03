@@ -344,10 +344,11 @@ fn find_first_email(s: &str) -> Option<(usize, usize, String)> {
     while let Some(rel_at) = s[search_from..].find('@') {
         let at_idx = search_from + rel_at;
         let local_start = s[..at_idx]
-            .rfind(|c: char| {
+            .char_indices()
+            .rfind(|&(_, c)| {
                 !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
             })
-            .map_or(0, |i| i + 1);
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let dom_end_rel = s[at_idx + 1..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
             .unwrap_or(s.len() - at_idx - 1);
@@ -800,6 +801,13 @@ mod tests {
         let e3 = find_next_entity("see https://github.com/bariscetinbc/onyxhub.").unwrap();
         assert_eq!(e3.2.kind, InlineEntityKind::Url);
         assert_eq!(e3.2.display, "https://github.com/bariscetinbc/onyxhub");
+
+        assert!(find_next_entity("yazı@example.com").is_none());
+        let e4 = find_next_entity("Merhaba barış@test.com veya destek@onyxhub.app 🔥").unwrap();
+        assert_eq!(e4.2.kind, InlineEntityKind::Email);
+        assert_eq!(e4.2.action_url, "mailto:destek@onyxhub.app");
+        let e5 = find_next_entity("yazıdestek@onyxhub.app").unwrap();
+        assert_eq!(e5.2.display, "destek@onyxhub.app");
     }
 
     #[test]
@@ -848,5 +856,15 @@ mod tests {
         let js = format_chat_json(&chat).unwrap();
         assert!(js.contains("\"app\": \"OnyxHub\""));
         assert!(js.contains("\"message_count\": 3"));
+    }
+
+    #[test]
+    fn unified_chat_setting_defaults_false_and_deserializes_legacy() {
+        assert!(!crate::model::AppSettings::default().unified_chat);
+        let parsed: crate::model::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.unified_chat);
+        let enabled: crate::model::AppSettings =
+            serde_json::from_str(r#"{"unified_chat": true}"#).unwrap();
+        assert!(enabled.unified_chat);
     }
 }

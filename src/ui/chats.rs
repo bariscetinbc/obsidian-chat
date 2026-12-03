@@ -35,13 +35,20 @@ pub fn show_mobile_full(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 }
 
 fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    // ZapFast compact header (picture-2.png: bold "Chats" + sidebar toggle & compose icons)
+    let unified = app.settings.unified_chat;
+    let active_is_webapp = app
+        .active_account()
+        .is_some_and(|a| a.provider.is_web_app());
+
+    // Compact header (Chats / Unified + connection badge & actions)
     Frame::new()
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = if app.chat_filter == ChatFilter::Starred {
                     "Starred"
+                } else if unified {
+                    "Unified"
                 } else {
                     "Chats"
                 };
@@ -49,30 +56,51 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                 // Subtle live connection badge / one-click QR link pill
                 let active_id = app.active_account_id;
-                let link_status = app.link_status(active_id);
-                let sync_pct = app.sync_progress.get(&active_id).copied();
-                let (pill_text, pill_col, pill_bg) = match (&link_status, sync_pct) {
-                    (crate::live::LiveLinkStatus::Connected { .. }, Some(pct)) => {
-                        (format!("Sync {pct}%"), palette.accent, palette.accent_dim)
+                let (pill_text, pill_col, pill_bg) = if unified {
+                    let live_cnt = app
+                        .accounts
+                        .iter()
+                        .filter(|a| {
+                            a.enabled
+                                && !a.provider.is_web_app()
+                                && app.link_status(a.id).is_connected()
+                        })
+                        .count();
+                    if live_cnt > 0 {
+                        (
+                            format!("{live_cnt} Live"),
+                            palette.accent,
+                            palette.accent_dim,
+                        )
+                    } else {
+                        ("All Chats".to_owned(), palette.secondary, palette.surface)
                     }
-                    (crate::live::LiveLinkStatus::Connected { .. }, None) => {
-                        ("Live".to_owned(), palette.accent, palette.accent_dim)
+                } else {
+                    let link_status = app.link_status(active_id);
+                    let sync_pct = app.sync_progress.get(&active_id).copied();
+                    match (&link_status, sync_pct) {
+                        (crate::live::LiveLinkStatus::Connected { .. }, Some(pct)) => {
+                            (format!("Sync {pct}%"), palette.accent, palette.accent_dim)
+                        }
+                        (crate::live::LiveLinkStatus::Connected { .. }, None) => {
+                            ("Live".to_owned(), palette.accent, palette.accent_dim)
+                        }
+                        (crate::live::LiveLinkStatus::Connecting, _)
+                        | (crate::live::LiveLinkStatus::RequestingPairCode { .. }, _)
+                        | (crate::live::LiveLinkStatus::Paired { .. }, _) => (
+                            link_status.label().to_owned(),
+                            palette.warning,
+                            palette.surface,
+                        ),
+                        (crate::live::LiveLinkStatus::QrCode(_), _)
+                        | (crate::live::LiveLinkStatus::PairCode { .. }, _) => {
+                            ("Link QR".to_owned(), palette.accent, palette.accent_dim)
+                        }
+                        (crate::live::LiveLinkStatus::Disconnected(_), _) => {
+                            ("Reconnecting".to_owned(), palette.warning, palette.surface)
+                        }
+                        _ => ("Link Live".to_owned(), palette.secondary, palette.surface),
                     }
-                    (crate::live::LiveLinkStatus::Connecting, _)
-                    | (crate::live::LiveLinkStatus::RequestingPairCode { .. }, _)
-                    | (crate::live::LiveLinkStatus::Paired { .. }, _) => (
-                        link_status.label().to_owned(),
-                        palette.warning,
-                        palette.surface,
-                    ),
-                    (crate::live::LiveLinkStatus::QrCode(_), _)
-                    | (crate::live::LiveLinkStatus::PairCode { .. }, _) => {
-                        ("Link QR".to_owned(), palette.accent, palette.accent_dim)
-                    }
-                    (crate::live::LiveLinkStatus::Disconnected(_), _) => {
-                        ("Reconnecting".to_owned(), palette.warning, palette.surface)
-                    }
-                    _ => ("Link Live".to_owned(), palette.secondary, palette.surface),
                 };
                 ui.add_space(4.0);
                 let link_btn = ui
@@ -82,17 +110,26 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             .stroke(Stroke::new(1.0, palette.outline_strong))
                             .corner_radius(CornerRadius::same(10)),
                     )
-                    .on_hover_text("Link or manage live WhatsApp connection for this account");
-                if link_btn.clicked() {
-                    if matches!(
-                        link_status,
-                        crate::live::LiveLinkStatus::Offline
-                            | crate::live::LiveLinkStatus::LoggedOut
-                            | crate::live::LiveLinkStatus::Error(_)
-                    ) {
-                        app.start_live_connect(active_id, true);
+                    .on_hover_text(if unified {
+                        "Manage all connected accounts"
                     } else {
-                        app.link_modal_account_id = Some(active_id);
+                        "Link or manage live WhatsApp connection for this account"
+                    });
+                if link_btn.clicked() {
+                    if unified {
+                        app.set_view(crate::model::MainView::AccountsGrid);
+                    } else {
+                        let link_status = app.link_status(active_id);
+                        if matches!(
+                            link_status,
+                            crate::live::LiveLinkStatus::Offline
+                                | crate::live::LiveLinkStatus::LoggedOut
+                                | crate::live::LiveLinkStatus::Error(_)
+                        ) {
+                            app.start_live_connect(active_id, true);
+                        } else {
+                            app.link_modal_account_id = Some(active_id);
+                        }
                     }
                 }
 
@@ -246,44 +283,119 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             ui.add_space(8.0);
 
-            // ZapFast Filter Chips Row (All / Unread / Private / Favorites / Groups / Drafts / Archived)
-            let (unread_n, priv_n, fav_n, grp_n, drafts_n, arch_n) = app
-                .active_account()
-                .map(|a| {
-                    (
-                        a.chats
-                            .iter()
-                            .filter(|c| !c.archived && c.unread_count > 0)
-                            .count(),
-                        a.chats
-                            .iter()
-                            .filter(|c| !c.archived && !c.is_group)
-                            .count(),
-                        a.chats.iter().filter(|c| !c.archived && c.favorite).count(),
-                        a.chats.iter().filter(|c| !c.archived && c.is_group).count(),
-                        a.chats
-                            .iter()
-                            .filter(|c| !c.archived && !c.draft.trim().is_empty())
-                            .count(),
-                        a.chats.iter().filter(|c| c.archived).count(),
-                    )
-                })
-                .unwrap_or((0, 0, 0, 0, 0, 0));
+            if unified {
+                let web_apps: Vec<(u64, String, Color32, usize)> = app
+                    .accounts
+                    .iter()
+                    .filter(|a| a.enabled && a.provider.is_web_app())
+                    .map(|a| {
+                        (
+                            a.id,
+                            a.name.clone(),
+                            a.color(),
+                            app.teams.unread_count(a.id),
+                        )
+                    })
+                    .collect();
+                if !web_apps.is_empty() {
+                    let mut picked_web: Option<u64> = None;
+                    ScrollArea::horizontal()
+                        .id_salt("desktop-unified-webapps")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for (wid, wname, wcol, wunread) in &web_apps {
+                                    let sel = app.active_account_id == *wid;
+                                    let lbl = if *wunread > 0 {
+                                        format!("{wname} ({wunread})")
+                                    } else {
+                                        wname.clone()
+                                    };
+                                    let resp = ui.add(
+                                        egui::Button::new(RichText::new(lbl).size(11.0).color(
+                                            if sel { palette.on_accent } else { palette.text },
+                                        ))
+                                        .fill(if sel { palette.accent } else { palette.surface })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if sel { palette.accent } else { *wcol },
+                                        ))
+                                        .corner_radius(CornerRadius::same(10)),
+                                    );
+                                    if resp.clicked() {
+                                        picked_web = Some(*wid);
+                                    }
+                                }
+                            });
+                        });
+                    if let Some(wid) = picked_web {
+                        app.select_account(wid);
+                    }
+                    ui.add_space(6.0);
+                }
+            }
+
+            // Collect scoped non-web-app accounts for Unified vs single-account sidebar counts
+            let scoped_accounts: Vec<&crate::model::Account> = if unified {
+                app.accounts
+                    .iter()
+                    .filter(|a| {
+                        a.enabled
+                            && !a.provider.is_web_app()
+                            && !matches!(
+                                app.link_status(a.id),
+                                crate::live::LiveLinkStatus::LoggedOut
+                            )
+                    })
+                    .collect()
+            } else {
+                app.active_account()
+                    .filter(|_| {
+                        !matches!(
+                            app.link_status(app.active_account_id),
+                            crate::live::LiveLinkStatus::LoggedOut
+                        )
+                    })
+                    .into_iter()
+                    .collect()
+            };
+
+            let (mut unread_n, mut priv_n, mut fav_n, mut grp_n, mut drafts_n, mut arch_n) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            for a in &scoped_accounts {
+                for c in &a.chats {
+                    if c.archived {
+                        arch_n += 1;
+                    } else {
+                        if c.unread_count > 0 {
+                            unread_n += 1;
+                        }
+                        if !c.is_group {
+                            priv_n += 1;
+                        } else {
+                            grp_n += 1;
+                        }
+                        if c.favorite {
+                            fav_n += 1;
+                        }
+                        if !c.draft.trim().is_empty() {
+                            drafts_n += 1;
+                        }
+                    }
+                }
+            }
 
             let custom_folders_snap: Vec<(String, usize)> = app
                 .settings
                 .custom_folders
                 .iter()
                 .map(|f| {
-                    let cnt = app
-                        .active_account()
-                        .map(|a| {
-                            a.chats
-                                .iter()
-                                .filter(|c| !c.archived && c.folders.iter().any(|cf| cf == f))
-                                .count()
-                        })
-                        .unwrap_or(0);
+                    let cnt: usize = scoped_accounts
+                        .iter()
+                        .flat_map(|a| a.chats.iter())
+                        .filter(|c| !c.archived && c.folders.iter().any(|cf| cf == f))
+                        .count();
                     (f.clone(), cnt)
                 })
                 .collect();
@@ -366,7 +478,11 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         )
                         .clicked()
                     {
-                        app.mark_all_chats_read_active_account();
+                        if unified {
+                            app.mark_all_chats_read_all_accounts();
+                        } else {
+                            app.mark_all_chats_read_active_account();
+                        }
                     }
                 });
             }
@@ -400,49 +516,44 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
 
-    // Compact Dense Chat Rows (matching ZapFast picture-2.png density)
-    let mut clicked_chat: Option<u64> = None;
-    let mut toggle_pin: Option<u64> = None;
-    let mut mute_action: Option<(u64, bool, Option<i64>)> = None;
-    let mut toggle_archive: Option<u64> = None;
-    let mut toggle_unread: Option<u64> = None;
-    let mut toggle_folder: Option<(u64, String)> = None;
-    let mut open_split_chat: Option<u64> = None;
+    // Compact Dense Chat Rows
+    let mut clicked_chat: Option<(u64, u64)> = None;
+    let mut toggle_pin: Option<(u64, u64)> = None;
+    let mut mute_action: Option<(u64, u64, bool, Option<i64>)> = None;
+    let mut toggle_archive: Option<(u64, u64)> = None;
+    let mut toggle_unread: Option<(u64, u64)> = None;
+    let mut toggle_folder: Option<(u64, u64, String)> = None;
+    let mut open_split_chat: Option<(u64, u64)> = None;
 
     let query = app.chat_search.trim().to_lowercase();
     let active_chat_id = app.active_account().and_then(|a| a.active_chat_id);
     let active_folder = app.active_custom_folder.clone();
     let custom_folders = app.settings.custom_folders.clone();
 
-    struct RowSnap {
-        id: u64,
-        name: String,
-        initials: String,
-        avatar_seed: u32,
-        avatar_path: Option<String>,
-        last_time: String,
-        preview: String,
-        has_draft: bool,
-        is_typing: bool,
-        pinned: bool,
-        muted: bool,
-        muted_until_secs: Option<i64>,
-        archived: bool,
-        folders: Vec<String>,
-        unread_count: usize,
-        out_status: Option<DeliveryStatus>,
-    }
-
-    let is_logged_out = matches!(
-        app.link_status(app.active_account_id),
-        crate::live::LiveLinkStatus::LoggedOut
-    );
+    let is_logged_out = !unified
+        && matches!(
+            app.link_status(app.active_account_id),
+            crate::live::LiveLinkStatus::LoggedOut
+        );
 
     let parsed_q = crate::search::parse_query(&app.chat_search);
-    let mut msg_hits: Vec<(u64, u64, String, String, String)> = Vec::new();
+    let mut msg_hits: Vec<(u64, u64, u64, String, String, String)> = Vec::new();
     if !is_logged_out && query.chars().count() >= 2 {
-        if let Some(acc) = app.active_account() {
-            'chat_search_loop: for c in &acc.chats {
+        'chat_search_loop: for acc in &app.accounts {
+            let include_acc = if unified {
+                acc.enabled
+                    && !acc.provider.is_web_app()
+                    && !matches!(
+                        app.link_status(acc.id),
+                        crate::live::LiveLinkStatus::LoggedOut
+                    )
+            } else {
+                acc.id == app.active_account_id
+            };
+            if !include_acc {
+                continue;
+            }
+            for c in &acc.chats {
                 for m in c.messages.iter().rev() {
                     if crate::search::message_matches(
                         m,
@@ -459,6 +570,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             "Media message".to_owned()
                         };
                         msg_hits.push((
+                            acc.id,
                             c.id,
                             m.id,
                             c.display_name().to_owned(),
@@ -473,68 +585,61 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         }
     }
-    let mut jump_msg_hit: Option<(u64, u64)> = None;
+    let mut jump_msg_hit: Option<(u64, u64, u64)> = None;
 
-    let mut rows: Vec<RowSnap> = if is_logged_out {
-        Vec::new()
-    } else {
-        app.active_account()
-            .map(|acc| {
-                acc.chats
-                    .iter()
-                    .filter(|c| {
-                        if let Some(ref f) = active_folder {
-                            !c.archived && c.folders.iter().any(|cf| cf == f)
-                        } else {
-                            match app.chat_filter {
-                                ChatFilter::All => !c.archived,
-                                ChatFilter::Unread => !c.archived && c.unread_count > 0,
-                                ChatFilter::Private => !c.archived && !c.is_group,
-                                ChatFilter::Favorites => !c.archived && c.favorite,
-                                ChatFilter::Groups => !c.archived && c.is_group,
-                                ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
-                                ChatFilter::Drafts => !c.archived && !c.draft.trim().is_empty(),
-                                ChatFilter::Archived => c.archived,
-                            }
-                        }
-                    })
-                    .filter(|c| {
-                        query.is_empty()
-                            || c.display_name().to_lowercase().contains(&query)
-                            || c.name.to_lowercase().contains(&query)
-                            || c.last_preview().to_lowercase().contains(&query)
-                            || c.phone.to_lowercase().contains(&query)
-                    })
-                    .map(|c| RowSnap {
-                        id: c.id,
-                        name: c.display_name().to_owned(),
-                        initials: c.initials.clone(),
-                        avatar_seed: c.avatar_seed,
-                        avatar_path: c.avatar_path.clone(),
-                        last_time: c.last_time.clone(),
-                        preview: if !c.draft.trim().is_empty() {
-                            format!("Draft: {}", c.draft.trim().replace('\n', " "))
-                        } else {
-                            c.last_preview()
-                        },
-                        has_draft: !c.draft.trim().is_empty(),
-                        is_typing: c.typing_text.is_some(),
-                        pinned: c.pinned,
-                        muted: c.muted,
-                        muted_until_secs: c.muted_until_secs,
-                        archived: c.archived,
-                        folders: c.folders.clone(),
-                        unread_count: c.unread_count,
-                        out_status: c.last_outgoing_status(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let mut rows: Vec<(usize, usize, bool, i64)> = Vec::new();
+    if !is_logged_out {
+        for (acc_idx, acc) in app.accounts.iter().enumerate() {
+            let include_acc = if unified {
+                acc.enabled
+                    && !acc.provider.is_web_app()
+                    && !matches!(
+                        app.link_status(acc.id),
+                        crate::live::LiveLinkStatus::LoggedOut
+                    )
+            } else {
+                acc.id == app.active_account_id
+            };
+            if !include_acc {
+                continue;
+            }
+            for (chat_idx, c) in acc.chats.iter().enumerate() {
+                let matches_filter = if let Some(ref f) = active_folder {
+                    !c.archived && c.folders.iter().any(|cf| cf == f)
+                } else {
+                    match app.chat_filter {
+                        ChatFilter::All => !c.archived,
+                        ChatFilter::Unread => !c.archived && c.unread_count > 0,
+                        ChatFilter::Private => !c.archived && !c.is_group,
+                        ChatFilter::Favorites => !c.archived && c.favorite,
+                        ChatFilter::Groups => !c.archived && c.is_group,
+                        ChatFilter::Starred => c.messages.iter().any(|m| m.starred),
+                        ChatFilter::Drafts => !c.archived && !c.draft.trim().is_empty(),
+                        ChatFilter::Archived => c.archived,
+                    }
+                };
+                if !matches_filter {
+                    continue;
+                }
+                if !query.is_empty()
+                    && !c.display_name().to_lowercase().contains(&query)
+                    && !c.name.to_lowercase().contains(&query)
+                    && !c.last_preview().to_lowercase().contains(&query)
+                    && !c.phone.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                rows.push((acc_idx, chat_idx, c.pinned, c.last_timestamp_secs));
+            }
+        }
+    }
 
-    rows.sort_by_key(|r| !r.pinned);
+    if unified {
+        rows.sort_by_key(|r| (std::cmp::Reverse(r.2), std::cmp::Reverse(r.3)));
+    }
 
     let mut selected_row_rect: Option<egui::Rect> = None;
+    let mut missing_avatars: Vec<String> = Vec::new();
 
     if rows.is_empty() && msg_hits.is_empty() {
         ui.add_space(36.0);
@@ -562,6 +667,10 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     } else {
         if !rows.is_empty() {
             let compact = app.settings.compact_density;
+            let privacy_blur = app.settings.privacy_blur;
+            let active_account_id = app.active_account_id;
+            let accounts = &app.accounts;
+            let avatar_textures = &app.avatar_textures;
             let row_h = if compact { 44.0 } else { 56.0 };
             let base_av_r = if compact { 15.5 } else { 19.0 };
             ScrollArea::vertical()
@@ -577,12 +686,24 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         .inner_margin(Margin::symmetric(6, 0))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
-                            for row in &rows[row_range] {
-                                let avatar_tex = row
-                                    .avatar_path
-                                    .as_deref()
-                                    .and_then(|p| app.avatar_texture(ui.ctx(), p));
-                                let selected = active_chat_id == Some(row.id);
+                            for &(acc_idx, chat_idx, _, _) in &rows[row_range] {
+                                let acc = &accounts[acc_idx];
+                                let row_account_id = acc.id;
+                                let row_account_color = acc.color();
+                                let c = &acc.chats[chat_idx];
+                                let avatar_tex = c.avatar_path.as_deref().and_then(|p| {
+                                    match avatar_textures.get(p) {
+                                        Some(Some(tex)) => Some(tex),
+                                        Some(None) => None,
+                                        None => {
+                                            missing_avatars.push(p.to_owned());
+                                            None
+                                        }
+                                    }
+                                });
+                                let selected = !active_is_webapp
+                                    && active_account_id == row_account_id
+                                    && active_chat_id == Some(c.id);
                                 let width = ui.available_width();
                                 let (rect, resp) =
                                     ui.allocate_exact_size(vec2(width, row_h), Sense::click());
@@ -669,10 +790,16 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             ui.painter(),
                                             av_c,
                                             av_r,
-                                            row.avatar_seed,
-                                            &row.initials,
+                                            c.avatar_seed,
+                                            &c.initials,
                                             false,
                                         );
+                                    }
+                                    if unified {
+                                        let badge_c =
+                                            pos2(av_c.x + av_r * 0.72, av_c.y + av_r * 0.72);
+                                        ui.painter().circle_filled(badge_c, 6.2, palette.panel);
+                                        ui.painter().circle_filled(badge_c, 4.4, row_account_color);
                                     }
 
                                     let text_left = rect.left() + if compact { 44.0 } else { 53.0 };
@@ -681,13 +808,13 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     let bot_y = rect.bottom() - if compact { 18.0 } else { 23.0 };
 
                                     // Top row: Name + Timestamp
-                                    let time_color = if row.unread_count > 0 && !row.muted {
+                                    let time_color = if c.unread_count > 0 && !c.muted {
                                         palette.accent
                                     } else {
                                         palette.dim
                                     };
                                     let time_galley = ui.painter().layout_no_wrap(
-                                        row.last_time.clone(),
+                                        c.last_time.clone(),
                                         FontId::proportional(10.8),
                                         time_color,
                                     );
@@ -699,7 +826,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     );
 
                                     let name_max_w = (time_x - text_left - 6.0).max(40.0);
-                                    let blur_row = app.settings.privacy_blur && !resp.hovered();
+                                    let blur_row = privacy_blur && !resp.hovered();
                                     if blur_row {
                                         let mask_w = (name_max_w * 0.62).clamp(48.0, 128.0);
                                         ui.painter().rect_filled(
@@ -716,7 +843,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             ui.ctx(),
                                             pos2(text_left, top_y),
                                             name_max_w,
-                                            &row.name,
+                                            c.display_name(),
                                             FontId::proportional(if compact { 12.8 } else { 13.5 }),
                                             palette.text,
                                         );
@@ -725,14 +852,14 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     // Bottom row: Status ticks / preview + right badges
                                     let mut badge_right = right_pad;
 
-                                    if row.unread_count > 0 {
-                                        let badge_text = row.unread_count.to_string();
-                                        let badge_bg = if row.muted {
+                                    if c.unread_count > 0 {
+                                        let badge_text = c.unread_count.to_string();
+                                        let badge_bg = if c.muted {
                                             palette.surface_hover
                                         } else {
                                             palette.accent
                                         };
-                                        let badge_fg = if row.muted {
+                                        let badge_fg = if c.muted {
                                             palette.secondary
                                         } else {
                                             palette.on_accent
@@ -763,7 +890,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         badge_right -= bw + 5.0;
                                     }
 
-                                    if row.pinned {
+                                    if c.pinned {
                                         let pr = egui::Rect::from_min_size(
                                             pos2(badge_right - 13.0, rect.bottom() - 21.0),
                                             vec2(13.0, 13.0),
@@ -772,7 +899,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         badge_right -= 16.0;
                                     }
 
-                                    if row.muted {
+                                    if c.muted {
                                         let mr = egui::Rect::from_min_size(
                                             pos2(badge_right - 13.0, rect.bottom() - 21.0),
                                             vec2(13.0, 13.0),
@@ -782,8 +909,9 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
 
                                     let mut preview_x = text_left;
-                                    if !row.is_typing {
-                                        if let Some(st) = row.out_status {
+                                    let is_typing = c.typing_text.is_some();
+                                    if !is_typing {
+                                        if let Some(st) = c.last_outgoing_status() {
                                             let tick_r = egui::Rect::from_min_size(
                                                 pos2(preview_x, rect.bottom() - 21.0),
                                                 vec2(15.0, 12.0),
@@ -805,7 +933,8 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     }
 
                                     let prev_max_w = (badge_right - preview_x - 4.0).max(28.0);
-                                    let prev_color = if row.is_typing || row.has_draft {
+                                    let has_draft = !c.draft.trim().is_empty();
+                                    let prev_color = if is_typing || has_draft {
                                         palette.accent
                                     } else {
                                         palette.secondary
@@ -821,12 +950,23 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             palette.surface,
                                         );
                                     } else {
+                                        let preview_owned;
+                                        let preview_str: &str = if has_draft {
+                                            preview_owned = format!(
+                                                "Draft: {}",
+                                                c.draft.trim().replace('\n', " ")
+                                            );
+                                            &preview_owned
+                                        } else {
+                                            preview_owned = c.last_preview();
+                                            &preview_owned
+                                        };
                                         crate::emoji::paint_singleline_with_emoji(
                                             ui.painter(),
                                             ui.ctx(),
                                             pos2(preview_x, bot_y),
                                             prev_max_w,
-                                            &row.preview,
+                                            preview_str,
                                             FontId::proportional(if compact { 11.2 } else { 11.8 }),
                                             prev_color,
                                         );
@@ -834,26 +974,26 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 }
 
                                 if resp.clicked() {
-                                    clicked_chat = Some(row.id);
+                                    clicked_chat = Some((row_account_id, c.id));
                                 }
                                 resp.context_menu(|ui| {
                                     if ui.button("Open in Split Screen").clicked() {
-                                        open_split_chat = Some(row.id);
+                                        open_split_chat = Some((row_account_id, c.id));
                                         ui.close();
                                     }
                                     if ui
-                                        .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
+                                        .button(if c.pinned { "Unpin chat" } else { "Pin chat" })
                                         .clicked()
                                     {
-                                        toggle_pin = Some(row.id);
+                                        toggle_pin = Some((row_account_id, c.id));
                                         ui.close();
                                     }
-                                    if row.muted {
+                                    if c.muted {
                                         if ui.button("Unmute notifications").clicked() {
-                                            mute_action = Some((row.id, false, None));
+                                            mute_action = Some((row_account_id, c.id, false, None));
                                             ui.close();
                                         }
-                                        if let Some(until) = row.muted_until_secs {
+                                        if let Some(until) = c.muted_until_secs {
                                             let rem_mins =
                                                 ((until - chrono::Utc::now().timestamp()) / 60)
                                                     .max(1);
@@ -879,7 +1019,8 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                                 ("Always", None),
                                             ] {
                                                 if ui.button(lbl).clicked() {
-                                                    mute_action = Some((row.id, true, dur));
+                                                    mute_action =
+                                                        Some((row_account_id, c.id, true, dur));
                                                     ui.close();
                                                 }
                                             }
@@ -888,39 +1029,40 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     if !custom_folders.is_empty() {
                                         ui.menu_button("Folders…", |ui| {
                                             for f in &custom_folders {
-                                                let has = row.folders.iter().any(|rf| rf == f);
+                                                let has = c.folders.iter().any(|rf| rf == f);
                                                 let lbl = if has {
                                                     format!("✓ {f}")
                                                 } else {
                                                     format!("   {f}")
                                                 };
                                                 if ui.button(lbl).clicked() {
-                                                    toggle_folder = Some((row.id, f.clone()));
+                                                    toggle_folder =
+                                                        Some((row_account_id, c.id, f.clone()));
                                                     ui.close();
                                                 }
                                             }
                                         });
                                     }
                                     if ui
-                                        .button(if row.unread_count > 0 {
+                                        .button(if c.unread_count > 0 {
                                             "Mark as read"
                                         } else {
                                             "Mark as unread"
                                         })
                                         .clicked()
                                     {
-                                        toggle_unread = Some(row.id);
+                                        toggle_unread = Some((row_account_id, c.id));
                                         ui.close();
                                     }
                                     if ui
-                                        .button(if row.archived {
+                                        .button(if c.archived {
                                             "Unarchive chat"
                                         } else {
                                             "Archive chat"
                                         })
                                         .clicked()
                                     {
-                                        toggle_archive = Some(row.id);
+                                        toggle_archive = Some((row_account_id, c.id));
                                         ui.close();
                                     }
                                 });
@@ -946,6 +1088,9 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         });
                 });
         }
+        for path in missing_avatars {
+            let _ = app.avatar_texture(ui.ctx(), &path);
+        }
         if !msg_hits.is_empty() {
             ui.add_space(4.0);
             ui.separator();
@@ -963,7 +1108,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     .color(palette.accent),
                             );
                             ui.add_space(4.0);
-                            for (cid, mid, cname, ts, snip) in &msg_hits {
+                            for (aid, cid, mid, cname, ts, snip) in &msg_hits {
                                 let hit = Frame::new()
                                     .fill(palette.surface)
                                     .stroke(Stroke::new(1.0, palette.outline))
@@ -996,7 +1141,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     .response
                                     .interact(Sense::click());
                                 if hit.clicked() {
-                                    jump_msg_hit = Some((*cid, *mid));
+                                    jump_msg_hit = Some((*aid, *cid, *mid));
                                 }
                                 ui.add_space(3.0);
                             }
@@ -1005,54 +1150,60 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         }
     }
 
-    if let Some((cid, mid)) = jump_msg_hit {
-        app.select_chat(cid);
-        app.scroll_to_msg_id = Some(mid);
-        app.highlight_msg = Some((mid, std::time::Instant::now()));
+    if let Some((aid, cid, mid)) = jump_msg_hit {
+        app.jump_to_account_chat_msg(aid, cid, mid);
     }
 
-    if let Some(id) = clicked_chat {
+    if let Some((aid, id)) = clicked_chat {
+        if app.active_account_id != aid {
+            app.select_account(aid);
+        }
         app.select_chat(id);
     }
-    if let Some(id) = toggle_pin {
+    if let Some((aid, id)) = toggle_pin {
         if let Some(chat) = app
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == aid)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
         {
             chat.pinned = !chat.pinned;
             app.dirty = true;
         }
     }
-    if let Some((id, should_mute, dur)) = mute_action {
+    if let Some((aid, id, should_mute, dur)) = mute_action {
         if should_mute {
-            app.mute_chat_for(id, dur);
+            app.mute_chat_for_account(aid, id, dur);
         } else {
-            app.unmute_chat(id);
+            app.unmute_chat_for_account(aid, id);
         }
     }
-    if let Some((id, fname)) = toggle_folder {
-        app.toggle_chat_folder(id, &fname);
+    if let Some((aid, id, fname)) = toggle_folder {
+        app.toggle_chat_folder_for_account(aid, id, &fname);
     }
-    if let Some(id) = toggle_unread {
+    if let Some((aid, id)) = toggle_unread {
         if let Some(chat) = app
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == aid)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
         {
             chat.unread_count = if chat.unread_count > 0 { 0 } else { 1 };
             app.dirty = true;
         }
     }
-    if let Some(id) = toggle_archive {
+    if let Some((aid, id)) = toggle_archive {
         if let Some(chat) = app
-            .active_account_mut()
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == aid)
             .and_then(|a| a.chats.iter_mut().find(|c| c.id == id))
         {
             chat.archived = !chat.archived;
             app.dirty = true;
         }
     }
-    if let Some(id) = open_split_chat {
-        let acc_id = app.active_account_id;
-        app.open_in_split_pane(acc_id, id);
+    if let Some((aid, id)) = open_split_chat {
+        app.open_in_split_pane(aid, id);
     }
 }

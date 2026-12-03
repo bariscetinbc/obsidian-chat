@@ -125,8 +125,21 @@ pub fn show_bottom_nav(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
 /// Beeper-inspired local multi-account unified Inbox for mobile devices (zero Matrix server).
 pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    // Ensure selected single-account filter still exists
-    if let Some(sel_id) = app.mobile_inbox_account {
+    let unified = app.settings.unified_chat;
+    if !unified {
+        if app.mobile_inbox_account.is_none()
+            || app
+                .mobile_inbox_account
+                .is_some_and(|sel_id| !app.accounts.iter().any(|a| a.id == sel_id && a.enabled))
+        {
+            app.mobile_inbox_account = app
+                .accounts
+                .iter()
+                .find(|a| a.id == app.active_account_id && a.enabled)
+                .or_else(|| app.accounts.iter().find(|a| a.enabled))
+                .map(|a| a.id);
+        }
+    } else if let Some(sel_id) = app.mobile_inbox_account {
         if !app.accounts.iter().any(|a| a.id == sel_id && a.enabled) {
             app.mobile_inbox_account = None;
         }
@@ -140,7 +153,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     let header_title = selected_acc
         .as_ref()
         .map(|(_, name, _, _)| name.as_str())
-        .unwrap_or("Inbox");
+        .unwrap_or(if unified { "Unified" } else { "Inbox" });
 
     // 1. Top Header + Swipeable Network / Account Filter Strip
     egui::Panel::top("mobile-inbox-header")
@@ -381,11 +394,13 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let all_selected = app.mobile_inbox_account.is_none();
-                        if pill_chip(ui, palette, "All", Some(combined_wa_unread), all_selected)
-                            .clicked()
-                        {
-                            app.mobile_inbox_account = None;
+                        if unified {
+                            let all_selected = app.mobile_inbox_account.is_none();
+                            if pill_chip(ui, palette, "All", Some(combined_wa_unread), all_selected)
+                                .clicked()
+                            {
+                                app.mobile_inbox_account = None;
+                            }
                         }
                         for p in acc_pills {
                             let is_sel = app.mobile_inbox_account == Some(p.id);
@@ -539,29 +554,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         });
                 });
 
-            // Collect unified chats across all enabled WhatsApp accounts (or filtered one)
-            struct MobileRowSnap {
-                acc_id: u64,
-                acc_color: Color32,
-                chat_id: u64,
-                name: String,
-                initials: String,
-                avatar_seed: u32,
-                avatar_path: Option<String>,
-                last_timestamp_secs: i64,
-                last_time: String,
-                preview: String,
-                has_draft: bool,
-                is_typing: bool,
-                pinned: bool,
-                muted: bool,
-                muted_until_secs: Option<i64>,
-                archived: bool,
-                folders: Vec<String>,
-                unread_count: usize,
-                out_status: Option<DeliveryStatus>,
-            }
-
+            // Collect lightweight unified chat indices without cloning rows every frame
             let query = app.chat_search.trim().to_lowercase();
             let active_folder = app.active_custom_folder.clone();
             let multi_wa = app
@@ -571,8 +564,8 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 .count()
                 > 1;
 
-            let mut rows: Vec<MobileRowSnap> = Vec::new();
-            for acc in &app.accounts {
+            let mut rows: Vec<(usize, usize, bool, i64)> = Vec::new();
+            for (acc_idx, acc) in app.accounts.iter().enumerate() {
                 if !acc.enabled || acc.provider.is_web_app() {
                     continue;
                 }
@@ -584,8 +577,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 if matches!(app.link_status(acc.id), LiveLinkStatus::LoggedOut) {
                     continue;
                 }
-                let acc_color = acc.color();
-                for c in &acc.chats {
+                for (chat_idx, c) in acc.chats.iter().enumerate() {
                     let matches_filter = if let Some(ref f) = active_folder {
                         !c.archived && c.folders.iter().any(|cf| cf == f)
                     } else {
@@ -605,47 +597,22 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     if !matches_filter {
                         continue;
                     }
-                    let prev = c.last_preview();
-                    let dname = c.display_name();
-                    if !query.is_empty()
-                        && !dname.to_lowercase().contains(&query)
-                        && !c.name.to_lowercase().contains(&query)
-                        && !c.phone.to_lowercase().contains(&query)
-                        && !prev.to_lowercase().contains(&query)
-                    {
-                        continue;
+                    if !query.is_empty() {
+                        let dname = c.display_name();
+                        let prev = c.last_preview();
+                        if !dname.to_lowercase().contains(&query)
+                            && !c.name.to_lowercase().contains(&query)
+                            && !c.phone.to_lowercase().contains(&query)
+                            && !prev.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
                     }
-                    let has_draft = !c.draft.trim().is_empty();
-                    let preview = if has_draft {
-                        format!("Draft: {}", c.draft.trim().replace('\n', " "))
-                    } else {
-                        prev
-                    };
-                    rows.push(MobileRowSnap {
-                        acc_id: acc.id,
-                        acc_color,
-                        chat_id: c.id,
-                        name: dname.to_owned(),
-                        initials: c.initials.clone(),
-                        avatar_seed: c.avatar_seed,
-                        avatar_path: c.avatar_path.clone(),
-                        last_timestamp_secs: c.last_timestamp_secs,
-                        last_time: c.last_time.clone(),
-                        preview,
-                        has_draft,
-                        is_typing: c.typing_text.is_some(),
-                        pinned: c.pinned,
-                        muted: c.muted,
-                        muted_until_secs: c.muted_until_secs,
-                        archived: c.archived,
-                        folders: c.folders.clone(),
-                        unread_count: c.unread_count,
-                        out_status: if has_draft { None } else { c.last_outgoing_status() },
-                    });
+                    rows.push((acc_idx, chat_idx, c.pinned, c.last_timestamp_secs));
                 }
             }
 
-            rows.sort_by_key(|r| (std::cmp::Reverse(r.pinned), std::cmp::Reverse(r.last_timestamp_secs)));
+            rows.sort_by_key(|r| (std::cmp::Reverse(r.2), std::cmp::Reverse(r.3)));
 
             let mut clicked: Option<(u64, u64)> = None;
             let mut toggle_pin: Option<(u64, u64)> = None;
@@ -703,6 +670,58 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
             }
             let mut jump_mobile_msg: Option<(u64, u64, u64)> = None;
+
+            if unified && app.mobile_inbox_account.is_none() && query.is_empty() {
+                let mob_webapps: Vec<(u64, String, Color32, usize)> = app
+                    .accounts
+                    .iter()
+                    .filter(|a| a.enabled && a.provider.is_web_app())
+                    .map(|a| (a.id, a.name.clone(), a.color(), app.teams.unread_count(a.id)))
+                    .collect();
+                if !mob_webapps.is_empty() {
+                    let mut picked_web: Option<u64> = None;
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(14, 2))
+                        .show(ui, |ui| {
+                            ScrollArea::horizontal()
+                                .id_salt("mobile-unified-webapps")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (wid, wname, wcol, wunread) in &mob_webapps {
+                                            let lbl = if *wunread > 0 {
+                                                format!("{wname} · {wunread}")
+                                            } else {
+                                                wname.clone()
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lbl)
+                                                            .size(11.5)
+                                                            .color(palette.text),
+                                                    )
+                                                    .fill(palette.surface)
+                                                    .stroke(Stroke::new(1.0, *wcol))
+                                                    .corner_radius(CornerRadius::same(12)),
+                                                )
+                                                .clicked()
+                                            {
+                                                picked_web = Some(*wid);
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                    if let Some(wid) = picked_web {
+                        app.mobile_inbox_account = Some(wid);
+                        app.select_account(wid);
+                    }
+                }
+            }
 
             if app.chat_filter == ChatFilter::Unread && !rows.is_empty() {
                 Frame::new()
@@ -826,7 +845,11 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 });
             } else {
                 if !rows.is_empty() {
+                    let accounts = &app.accounts;
                     let avatar_textures = &app.avatar_textures;
+                    let mobile_inbox_account = app.mobile_inbox_account;
+                    let mobile_scroll_animated =
+                        !cfg!(target_os = "android") && !app.settings.reduce_motion;
                     ScrollArea::vertical()
                         .id_salt("mobile-unified-inbox-list")
                         .auto_shrink([false, !mobile_msg_hits.is_empty()])
@@ -835,7 +858,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         } else {
                             (ui.available_height() * 0.54).max(120.0)
                         })
-                        .animated(!app.settings.reduce_motion)
+                        .animated(mobile_scroll_animated)
                         .show_rows(ui, 72.0, rows.len() + 1, |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for idx in row_range {
@@ -844,15 +867,22 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
                                 continue;
                             }
-                            let row = &rows[idx];
+                            let (acc_idx, chat_idx, _, _) = rows[idx];
+                            let acc = &accounts[acc_idx];
+                            let acc_color = acc.color();
+                            let c = &acc.chats[chat_idx];
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(width, 72.0), Sense::click());
                             {
-                                let hover_t = ui.ctx().animate_bool_with_time(
-                                    resp.id.with("mhov"),
-                                    resp.hovered(),
-                                    0.12,
-                                );
+                                let hover_t = if cfg!(target_os = "android") {
+                                    0.0
+                                } else {
+                                    ui.ctx().animate_bool_with_time(
+                                        resp.id.with("mhov"),
+                                        resp.hovered(),
+                                        0.12,
+                                    )
+                                };
                                 let bg = lerp_color(Color32::TRANSPARENT, palette.surface_hover, hover_t);
                                 if bg.a() > 0 {
                                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
@@ -868,7 +898,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 // 48px circular avatar + account color dot badge (Beeper style!)
                                 let av_center = pos2(rect.left() + 38.0, rect.center().y);
                                 let av_rect = egui::Rect::from_center_size(av_center, vec2(48.0, 48.0));
-                                let av_tex = row.avatar_path.as_ref().and_then(|p| {
+                                let av_tex = c.avatar_path.as_ref().and_then(|p| {
                                     match avatar_textures.get(p) {
                                         Some(Some(tex)) => Some(tex),
                                         Some(None) => None,
@@ -890,23 +920,23 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         ui.painter(),
                                         av_center,
                                         23.0,
-                                        row.avatar_seed,
-                                        &row.initials,
+                                        c.avatar_seed,
+                                        &c.initials,
                                         false,
                                     );
                                 }
-                                if multi_wa || app.mobile_inbox_account.is_none() {
+                                if multi_wa || mobile_inbox_account.is_none() {
                                     let badge_c = pos2(av_rect.right() - 5.0, av_rect.bottom() - 5.0);
                                     ui.painter().circle_filled(badge_c, 7.5, palette.window);
-                                    ui.painter().circle_filled(badge_c, 5.5, row.acc_color);
+                                    ui.painter().circle_filled(badge_c, 5.5, acc_color);
                                 }
 
                                 let text_left = rect.left() + 74.0;
                                 let right_pad = rect.right() - 14.0;
                                 let time_g = ui.painter().layout_no_wrap(
-                                    row.last_time.clone(),
+                                    c.last_time.clone(),
                                     FontId::proportional(11.5),
-                                    if row.unread_count > 0 {
+                                    if c.unread_count > 0 {
                                         palette.accent
                                     } else {
                                         palette.dim
@@ -936,7 +966,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         ui.ctx(),
                                         pos2(text_left, rect.top() + 13.0),
                                         name_max_w,
-                                        &row.name,
+                                        c.display_name(),
                                         FontId::proportional(15.0),
                                         palette.text,
                                     );
@@ -944,8 +974,8 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
                                 // Bottom line: ticks + preview + unread badge / pin
                                 let mut badge_left = right_pad;
-                                if row.unread_count > 0 {
-                                    let cnt_txt = row.unread_count.to_string();
+                                if c.unread_count > 0 {
+                                    let cnt_txt = c.unread_count.to_string();
                                     let bw = (cnt_txt.len() as f32 * 7.0 + 10.0).max(20.0);
                                     let br = egui::Rect::from_min_size(
                                         pos2(right_pad - bw, rect.top() + 38.0),
@@ -961,7 +991,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         palette.on_accent,
                                     );
                                     badge_left = br.left() - 6.0;
-                                } else if row.pinned {
+                                } else if c.pinned {
                                     let pr = egui::Rect::from_center_size(
                                         pos2(right_pad - 8.0, rect.top() + 47.0),
                                         vec2(12.0, 12.0),
@@ -969,7 +999,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     paint_icon(ui.painter(), pr, Icon::Pin, palette.dim);
                                     badge_left = pr.left() - 6.0;
                                 }
-                                if row.muted {
+                                if c.muted {
                                     let mr = egui::Rect::from_center_size(
                                         pos2(badge_left - 7.0, rect.top() + 47.0),
                                         vec2(12.0, 12.0),
@@ -978,24 +1008,27 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     badge_left = mr.left() - 6.0;
                                 }
 
+                                let has_draft = !c.draft.trim().is_empty();
                                 let mut prev_x = text_left;
-                                if let Some(status) = row.out_status {
-                                    let (ic, col) = match status {
-                                        DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
-                                        DeliveryStatus::Delivered => {
-                                            (Icon::CheckDouble, palette.secondary)
-                                        }
-                                        DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
-                                    };
-                                    let tr = egui::Rect::from_center_size(
-                                        pos2(prev_x + 7.0, rect.top() + 47.0),
-                                        vec2(14.0, 14.0),
-                                    );
-                                    paint_icon(ui.painter(), tr, ic, col);
-                                    prev_x += 18.0;
+                                if !has_draft {
+                                    if let Some(status) = c.last_outgoing_status() {
+                                        let (ic, col) = match status {
+                                            DeliveryStatus::Read => (Icon::CheckDouble, palette.read),
+                                            DeliveryStatus::Delivered => {
+                                                (Icon::CheckDouble, palette.secondary)
+                                            }
+                                            DeliveryStatus::Sent => (Icon::CheckSingle, palette.secondary),
+                                        };
+                                        let tr = egui::Rect::from_center_size(
+                                            pos2(prev_x + 7.0, rect.top() + 47.0),
+                                            vec2(14.0, 14.0),
+                                        );
+                                        paint_icon(ui.painter(), tr, ic, col);
+                                        prev_x += 18.0;
+                                    }
                                 }
                                 let prev_max_w = (badge_left - prev_x - 4.0).max(40.0);
-                                let prev_col = if row.is_typing || row.has_draft {
+                                let prev_col = if c.typing_text.is_some() || has_draft {
                                     palette.accent
                                 } else {
                                     palette.secondary
@@ -1010,12 +1043,17 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         palette.surface,
                                     );
                                 } else {
+                                    let preview = if has_draft {
+                                        format!("Draft: {}", c.draft.trim().replace('\n', " "))
+                                    } else {
+                                        c.last_preview()
+                                    };
                                     crate::emoji::paint_singleline_with_emoji(
                                         ui.painter(),
                                         ui.ctx(),
                                         pos2(prev_x, rect.top() + 39.0),
                                         prev_max_w,
-                                        &row.preview,
+                                        &preview,
                                         FontId::proportional(13.0),
                                         prev_col,
                                     );
@@ -1023,22 +1061,22 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             }
 
                             if resp.clicked() {
-                                clicked = Some((row.acc_id, row.chat_id));
+                                clicked = Some((acc.id, c.id));
                             }
                             resp.context_menu(|ui| {
                                 if ui
-                                    .button(if row.pinned { "Unpin chat" } else { "Pin chat" })
+                                    .button(if c.pinned { "Unpin chat" } else { "Pin chat" })
                                     .clicked()
                                 {
-                                    toggle_pin = Some((row.acc_id, row.chat_id));
+                                    toggle_pin = Some((acc.id, c.id));
                                     ui.close();
                                 }
-                                if row.muted {
+                                if c.muted {
                                     if ui.button("Unmute notifications").clicked() {
-                                        mute_action = Some((row.acc_id, row.chat_id, false, None));
+                                        mute_action = Some((acc.id, c.id, false, None));
                                         ui.close();
                                     }
-                                    if let Some(until) = row.muted_until_secs {
+                                    if let Some(until) = c.muted_until_secs {
                                         let rem_mins =
                                             ((until - chrono::Utc::now().timestamp()) / 60).max(1);
                                         ui.label(
@@ -1057,7 +1095,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         ] {
                                             if ui.button(lbl).clicked() {
                                                 mute_action =
-                                                    Some((row.acc_id, row.chat_id, true, dur));
+                                                    Some((acc.id, c.id, true, dur));
                                                 ui.close();
                                             }
                                         }
@@ -1066,7 +1104,7 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 if !custom_folders_menu.is_empty() {
                                     ui.menu_button("Folders…", |ui| {
                                         for f in &custom_folders_menu {
-                                            let has = row.folders.iter().any(|rf| rf == f);
+                                            let has = c.folders.iter().any(|rf| rf == f);
                                             let lbl = if has {
                                                 format!("✓ {f}")
                                             } else {
@@ -1074,32 +1112,32 @@ pub fn show_inbox(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             };
                                             if ui.button(lbl).clicked() {
                                                 toggle_folder =
-                                                    Some((row.acc_id, row.chat_id, f.clone()));
+                                                    Some((acc.id, c.id, f.clone()));
                                                 ui.close();
                                             }
                                         }
                                     });
                                 }
                                 if ui
-                                    .button(if row.unread_count > 0 {
+                                    .button(if c.unread_count > 0 {
                                         "Mark as read"
                                     } else {
                                         "Mark as unread"
                                     })
                                     .clicked()
                                 {
-                                    toggle_unread = Some((row.acc_id, row.chat_id));
+                                    toggle_unread = Some((acc.id, c.id));
                                     ui.close();
                                 }
                                 if ui
-                                    .button(if row.archived {
+                                    .button(if c.archived {
                                         "Unarchive chat"
                                     } else {
                                         "Archive chat"
                                     })
                                     .clicked()
                                 {
-                                toggle_archive = Some((row.acc_id, row.chat_id));
+                                toggle_archive = Some((acc.id, c.id));
                                 ui.close();
                             }
                         });

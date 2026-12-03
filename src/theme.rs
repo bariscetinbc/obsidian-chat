@@ -405,7 +405,11 @@ impl Palette {
             style.spacing.scroll = egui::style::ScrollStyle::floating();
             style.spacing.scroll.bar_width = 7.0;
             style.spacing.scroll.floating_width = 3.0;
-            style.spacing.scroll.kinetic.decay_time = 0.42;
+            style.spacing.scroll.kinetic.decay_time = if cfg!(target_os = "android") {
+                0.85
+            } else {
+                0.42
+            };
             style.spacing.scroll.kinetic.stop_distance = 1.0;
             style.spacing.scroll.kinetic.rubber_band = true;
         });
@@ -1103,6 +1107,7 @@ pub fn click_ripple(ctx: &egui::Context, id: egui::Id, clicked: bool) -> Option<
         ctx.request_repaint();
         Some((elapsed / DUR).clamp(0.0, 1.0))
     } else {
+        ctx.data_mut(|d| d.remove_temp::<f64>(key));
         None
     }
 }

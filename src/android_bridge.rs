@@ -84,7 +84,7 @@ fn parse_rgba_blob(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -105,7 +105,9 @@ mod imp {
     static IME_NATIVE_REGISTERED: AtomicBool = AtomicBool::new(false);
     static IME_VIEW_READY: AtomicBool = AtomicBool::new(false);
     static LAST_FOCUSED_ID: AtomicU64 = AtomicU64::new(0);
-    static INSETS_CACHE: OnceLock<Mutex<(Instant, (f32, f32))>> = OnceLock::new();
+    static INSETS_TYPE_MASK: AtomicI32 = AtomicI32::new(0);
+    static INSETS_CACHE: OnceLock<Mutex<(Instant, f32, (f32, f32))>> = OnceLock::new();
+    static INSETS_FAST_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
     static PAIRING_WAKELOCK: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
     static WEBVIEW_ACTIVE: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
     static WEBVIEW_LAST_STATE: OnceLock<Mutex<Option<(u64, u64, i32, i32, i32, i32)>>> =
@@ -128,6 +130,7 @@ mod imp {
     pub fn install_android_system_fonts(ctx: &egui::Context) {
         const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
         const FALLBACK_FONTS: &[(&str, &str)] = &[
+            ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
             (
                 "android_arabic",
                 "/system/fonts/NotoNaskhArabic-Regular.ttf",
@@ -151,7 +154,6 @@ mod imp {
                 "/system/fonts/NotoSansBengali-Regular.ttf",
             ),
             ("android_tamil", "/system/fonts/NotoSansTamil-Regular.ttf"),
-            ("android_roboto", "/system/fonts/Roboto-Regular.ttf"),
         ];
 
         let mut fonts = egui::FontDefinitions::default();
@@ -175,11 +177,13 @@ mod imp {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .push((*name).to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push((*name).to_owned());
+            if *name == "android_roboto" {
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push((*name).to_owned());
+            }
             loaded_any = true;
         }
         if loaded_any {
@@ -571,6 +575,7 @@ mod imp {
         if wants_keyboard && !was_shown {
             KEYBOARD_SHOWN.store(true, Ordering::Relaxed);
             LAST_FOCUSED_ID.store(focus_val, Ordering::Relaxed);
+            bump_insets_refresh_window();
             run_on_activity_main_thread(|env, activity| {
                 if ensure_ime_view(env, activity) {
                     if let Some(view) = ime_view_slot()
@@ -612,6 +617,7 @@ mod imp {
         } else if !wants_keyboard && was_shown {
             KEYBOARD_SHOWN.store(false, Ordering::Relaxed);
             LAST_FOCUSED_ID.store(0, Ordering::Relaxed);
+            bump_insets_refresh_window();
             ime_queue()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -672,6 +678,7 @@ mod imp {
             return;
         }
         KEYBOARD_SHOWN.store(true, Ordering::Relaxed);
+        bump_insets_refresh_window();
         run_on_activity_main_thread(|env, activity| {
             if !ensure_ime_view(env, activity) {
                 return;
@@ -757,40 +764,46 @@ mod imp {
                     return Ok(());
                 }
                 if AndroidApp::sdk_version() >= 30 {
-                    let type_cls = env.find_class(jni_str!("android/view/WindowInsets$Type"))?;
-                    let sb = env
-                        .call_static_method(
-                            &type_cls,
-                            jni_str!("statusBars"),
-                            jni_sig!("()I"),
-                            &[],
-                        )?
-                        .i()?;
-                    let nb = env
-                        .call_static_method(
-                            &type_cls,
-                            jni_str!("navigationBars"),
-                            jni_sig!("()I"),
-                            &[],
-                        )?
-                        .i()?;
-                    let dc = env
-                        .call_static_method(
-                            &type_cls,
-                            jni_str!("displayCutout"),
-                            jni_sig!("()I"),
-                            &[],
-                        )?
-                        .i()?;
-                    let ime = env
-                        .call_static_method(&type_cls, jni_str!("ime"), jni_sig!("()I"), &[])?
-                        .i()?;
+                    let mut mask = INSETS_TYPE_MASK.load(Ordering::Relaxed);
+                    if mask == 0 {
+                        let type_cls =
+                            env.find_class(jni_str!("android/view/WindowInsets$Type"))?;
+                        let sb = env
+                            .call_static_method(
+                                &type_cls,
+                                jni_str!("statusBars"),
+                                jni_sig!("()I"),
+                                &[],
+                            )?
+                            .i()?;
+                        let nb = env
+                            .call_static_method(
+                                &type_cls,
+                                jni_str!("navigationBars"),
+                                jni_sig!("()I"),
+                                &[],
+                            )?
+                            .i()?;
+                        let dc = env
+                            .call_static_method(
+                                &type_cls,
+                                jni_str!("displayCutout"),
+                                jni_sig!("()I"),
+                                &[],
+                            )?
+                            .i()?;
+                        let ime = env
+                            .call_static_method(&type_cls, jni_str!("ime"), jni_sig!("()I"), &[])?
+                            .i()?;
+                        mask = sb | nb | dc | ime;
+                        INSETS_TYPE_MASK.store(mask, Ordering::Relaxed);
+                    }
                     let insets = env
                         .call_method(
                             &root_insets,
                             jni_str!("getInsets"),
                             jni_sig!("(I)Landroid/graphics/Insets;"),
-                            &[JValue::Int(sb | nb | dc | ime)],
+                            &[JValue::Int(mask)],
                         )?
                         .l()?;
                     if !insets.is_null() {
@@ -829,6 +842,19 @@ mod imp {
         out
     }
 
+    fn bump_insets_refresh_window() {
+        if let Ok(mut until) = INSETS_FAST_UNTIL.get_or_init(|| Mutex::new(None)).lock() {
+            *until = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        if let Some(cache) = INSETS_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.0 = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
+            }
+        }
+    }
+
     /// Returns `(top_dp, bottom_dp)` safe-area padding so the Android status bar,
     /// camera cutout, and 3-button / gesture navigation bar never cover the app UI.
     pub fn safe_insets_dp(pixels_per_point: f32) -> (f32, f32) {
@@ -836,17 +862,31 @@ mod imp {
         let Some(app) = ANDROID_APP.get() else {
             return (32.0, 48.0);
         };
+        let ttl = {
+            let fast = INSETS_FAST_UNTIL
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|deadline| Instant::now() < deadline);
+            if fast {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(2500)
+            }
+        };
         let cache = INSETS_CACHE.get_or_init(|| {
             Mutex::new((
                 Instant::now()
-                    .checked_sub(Duration::from_secs(5))
+                    .checked_sub(Duration::from_secs(10))
                     .unwrap_or_else(Instant::now),
+                0.0,
                 (32.0, 48.0),
             ))
         });
         if let Ok(guard) = cache.lock() {
-            if guard.0.elapsed() < Duration::from_millis(150) {
-                return guard.1;
+            if (guard.1 - ppp).abs() < 0.01 && guard.0.elapsed() < ttl {
+                return guard.2;
             }
         }
 
@@ -874,7 +914,7 @@ mod imp {
         };
 
         if let Ok(mut guard) = cache.lock() {
-            *guard = (Instant::now(), computed);
+            *guard = (Instant::now(), ppp, computed);
         }
         computed
     }

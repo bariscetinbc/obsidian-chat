@@ -1780,6 +1780,7 @@ enum SwitcherAction {
     OpenSavedMessages,
     OpenScheduled,
     ToggleFocusMode,
+    ToggleUnifiedChat,
     MarkAllRead,
 }
 
@@ -1990,6 +1991,12 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 "Hide account rail and sidebar for distraction-free chat",
                 "Ctrl+Shift+F",
                 SwitcherAction::ToggleFocusMode,
+            ),
+            (
+                "Toggle Unified Chat (All-in-One)",
+                "Switch between Beeper-style unified inbox and per-account sidebar",
+                "Unified",
+                SwitcherAction::ToggleUnifiedChat,
             ),
             (
                 "Mark All Chats Read",
@@ -2311,6 +2318,9 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 SwitcherAction::OpenSavedMessages => app.open_or_create_saved_messages(),
                 SwitcherAction::OpenScheduled => app.scheduled_modal_open = true,
                 SwitcherAction::ToggleFocusMode => app.toggle_focus_mode(),
+                SwitcherAction::ToggleUnifiedChat => {
+                    app.set_unified_chat(!app.settings.unified_chat);
+                }
                 SwitcherAction::MarkAllRead => app.mark_all_chats_read_all_accounts(),
             }
         }
