@@ -39,6 +39,7 @@ fn main() -> eframe::Result {
 
     let screenshot_path = parse_screenshot_arg();
     let mobile_preview = std::env::args().any(|a| a == "--mobile");
+    let start_background = std::env::args().any(|a| a == "--background");
 
     // On Linux, when X11 / XWayland (`DISPLAY`) is available, run via X11 + GDK_BACKEND=x11:
     // 1. Enables native embedded in-window child WebViews (`wry::build_as_child`) for Teams,
@@ -102,6 +103,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OnyxHub",
         options,
-        Box::new(move |_cc| Ok(Box::new(ObsidianApp::new(screenshot_path)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(ObsidianApp::new_with_options(
+                screenshot_path,
+                start_background,
+            )))
+        }),
     )
 }

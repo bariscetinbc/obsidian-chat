@@ -51,7 +51,13 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
 
             if let TeamsStatus::Error(err) = &status {
-                let card_rect = egui::Rect::from_center_size(canvas.center(), vec2(440.0, 210.0));
+                let card_rect = egui::Rect::from_center_size(
+                    canvas.center(),
+                    vec2(
+                        (canvas.width() - 28.0).clamp(240.0, 440.0),
+                        (canvas.height() - 28.0).clamp(180.0, 260.0),
+                    ),
+                );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
                     Frame::new()
                         .fill(palette.panel)

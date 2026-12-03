@@ -13,6 +13,25 @@ pub enum AndroidWebNav {
     Close,
 }
 
+#[derive(Clone, Debug)]
+pub enum AndroidNotifAction {
+    Reply {
+        account_id: u64,
+        chat_id: u64,
+        text: String,
+    },
+    MarkRead {
+        account_id: u64,
+        chat_id: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct IncomingShare {
+    pub text: String,
+    pub file_path: Option<String>,
+}
+
 #[cfg(any(target_os = "android", test))]
 fn decode_ime_event(kind: i32, arg1: i32, arg2: i32, text: String) -> Option<egui::Event> {
     const KIND_PREEDIT: i32 = 1;
@@ -84,15 +103,18 @@ fn parse_rgba_blob(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
+    use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
     use jni::{EnvUnowned, JavaVM, NativeMethod, jni_sig, jni_str};
     use winit::platform::android::activity::AndroidApp;
 
-    use super::{AndroidWebNav, decode_ime_event, parse_rgba_blob};
+    use super::{
+        AndroidNotifAction, AndroidWebNav, IncomingShare, decode_ime_event, parse_rgba_blob,
+    };
 
     static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
     static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -108,6 +130,15 @@ mod imp {
     static INSETS_TYPE_MASK: AtomicI32 = AtomicI32::new(0);
     static INSETS_CACHE: OnceLock<Mutex<(Instant, f32, (f32, f32))>> = OnceLock::new();
     static INSETS_FAST_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    static APP_VM_PTR: AtomicPtr<jni::sys::JavaVM> = AtomicPtr::new(std::ptr::null_mut());
+    static APP_CONTEXT: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
+    static BG_SERVICE_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static BIOMETRIC_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static SHARE_HELPER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static FILE_PROVIDER_CLS: OnceLock<Mutex<Option<Global<JClass<'static>>>>> = OnceLock::new();
+    static NOTIF_ACTION_QUEUE: OnceLock<Mutex<Vec<AndroidNotifAction>>> = OnceLock::new();
+    static BIOMETRIC_UNLOCKED: AtomicBool = AtomicBool::new(false);
+    static LAST_SHARE_POLL_MS: AtomicU64 = AtomicU64::new(0);
     static PAIRING_WAKELOCK: OnceLock<Mutex<Option<Global<JObject<'static>>>>> = OnceLock::new();
     static WEBVIEW_ACTIVE: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
     static WEBVIEW_LAST_STATE: OnceLock<Mutex<Option<(u64, u64, i32, i32, i32, i32)>>> =
@@ -116,11 +147,80 @@ mod imp {
         OnceLock::new();
     static ANDROID_MEDIA_RECORDER: OnceLock<Mutex<Option<Global<JObject<'static>>>>> =
         OnceLock::new();
-    static NOTIF_SEQ: AtomicU32 = AtomicU32::new(2000);
 
     pub fn init(app: AndroidApp) {
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        if !vm_ptr.is_null() {
+            APP_VM_PTR.store(vm_ptr, Ordering::Release);
+        }
         let _ = ANDROID_APP.set(app.clone());
         configure_system_bars(&app);
+    }
+
+    fn get_java_vm() -> Option<JavaVM> {
+        let mut ptr = APP_VM_PTR.load(Ordering::Acquire);
+        if ptr.is_null() {
+            if let Some(app) = ANDROID_APP.get() {
+                ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+                if !ptr.is_null() {
+                    APP_VM_PTR.store(ptr, Ordering::Release);
+                }
+            }
+        }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { JavaVM::from_raw(ptr) })
+        }
+    }
+
+    pub(crate) fn cache_app_context_and_bg_class(
+        env: &mut jni::Env<'_>,
+        ctx_obj: &JObject<'_>,
+        known_bg_cls: Option<&JClass<'_>>,
+    ) {
+        if let Ok(vm) = env.get_java_vm() {
+            let ptr = vm.get_raw();
+            if !ptr.is_null() {
+                APP_VM_PTR.store(ptr, Ordering::Release);
+            }
+        }
+        let ctx_slot = APP_CONTEXT.get_or_init(|| Mutex::new(None));
+        let need_ctx = ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if need_ctx {
+            if let Ok(app_ctx_val) = env.call_method(
+                ctx_obj,
+                jni_str!("getApplicationContext"),
+                jni_sig!("()Landroid/content/Context;"),
+                &[],
+            ) {
+                if let Ok(app_ctx) = app_ctx_val.l() {
+                    if !app_ctx.is_null() {
+                        if let Ok(global) = env.new_global_ref(&app_ctx) {
+                            *ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+                        }
+                    }
+                }
+            }
+            clear_if_exception(env);
+        }
+        if let Some(cls) = known_bg_cls {
+            let cls_slot = BG_SERVICE_CLS.get_or_init(|| Mutex::new(None));
+            let need_cls = cls_slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+            if need_cls {
+                if let Ok(global) = env.new_global_ref(cls) {
+                    *cls_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(global);
+                }
+            }
+        } else {
+            let _ = load_app_class(
+                env,
+                ctx_obj,
+                &BG_SERVICE_CLS,
+                "org.obsidianchat.app.OnyxBackgroundService",
+            );
+            clear_if_exception(env);
+        }
     }
 
     pub fn register_egui_ctx(ctx: egui::Context) {
@@ -367,6 +467,7 @@ mod imp {
             let vm = unsafe { JavaVM::from_raw(vm_ptr) };
             let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
                 let activity = unsafe { JObject::from_raw(env, act_ptr) };
+                cache_app_context_and_bg_class(env, &activity, None);
                 let res = (|| -> jni::errors::Result<()> {
                     let window = env
                         .call_method(
@@ -1819,171 +1920,461 @@ mod imp {
         });
     }
 
+    fn cached_app_context<'local>(env: &mut jni::Env<'local>) -> Option<JObject<'local>> {
+        APP_CONTEXT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|g| env.new_local_ref(g.as_ref()).ok())
+    }
+
+    fn cached_bg_class<'local>(env: &mut jni::Env<'local>) -> Option<JClass<'local>> {
+        BG_SERVICE_CLS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|g| {
+                let cls_ref: &JClass<'_> = g.as_ref();
+                env.new_local_ref(cls_ref).ok()
+            })
+    }
+
     pub fn android_notify_message(title: &str, body: &str) {
+        android_notify_chat_message(0, 0, title, body);
+    }
+
+    pub fn android_notify_chat_message(account_id: u64, chat_id: u64, title: &str, body: &str) {
+        let Some(vm) = get_java_vm() else {
+            return;
+        };
         let title = title.to_owned();
         let body = body.to_owned();
-        let _ = run_on_activity_main_thread(move |env, activity| {
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let _ = (|| -> jni::errors::Result<()> {
-                let svc = env.new_string("notification")?;
-                let nm = env
-                    .call_method(
-                        activity,
-                        jni_str!("getSystemService"),
-                        jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                        &[JValue::Object(&svc)],
-                    )?
-                    .l()?;
-                if nm.is_null() {
-                    return Ok(());
+                if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
+                    let j_title = env.new_string(&title)?;
+                    let j_body = env.new_string(&body)?;
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("postMessageNotification"),
+                        jni_sig!(
+                            "(Landroid/content/Context;JJLjava/lang/String;Ljava/lang/String;)V"
+                        ),
+                        &[
+                            JValue::Object(&ctx),
+                            JValue::Long(account_id as i64),
+                            JValue::Long(chat_id as i64),
+                            JValue::Object(&j_title),
+                            JValue::Object(&j_body),
+                        ],
+                    )?;
                 }
-                let channel_id = env.new_string("obsidian_messages")?;
-                if AndroidApp::sdk_version() >= 26 {
-                    let existing = env
-                        .call_method(
-                            &nm,
-                            jni_str!("getNotificationChannel"),
-                            jni_sig!("(Ljava/lang/String;)Landroid/app/NotificationChannel;"),
-                            &[JValue::Object(&channel_id)],
-                        )?
-                        .l()?;
-                    if existing.is_null() {
-                        let ch_name = env.new_string("Messages")?;
-                        let ch = env.new_object(
-                            jni_str!("android/app/NotificationChannel"),
-                            jni_sig!("(Ljava/lang/String;Ljava/lang/CharSequence;I)V"),
-                            &[
-                                JValue::Object(&channel_id),
-                                JValue::Object(&ch_name),
-                                JValue::Int(3), // IMPORTANCE_DEFAULT
-                            ],
-                        )?;
-                        let _ = env.call_method(
-                            &nm,
-                            jni_str!("createNotificationChannel"),
-                            jni_sig!("(Landroid/app/NotificationChannel;)V"),
-                            &[JValue::Object(&ch)],
-                        );
+                Ok(())
+            })();
+            clear_if_exception(env);
+            Ok(())
+        });
+    }
+
+    pub(crate) fn push_notif_action(action: AndroidNotifAction) {
+        let q = NOTIF_ACTION_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        q.lock().unwrap_or_else(|e| e.into_inner()).push(action);
+        if let Some(ctx) = EGUI_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn drain_android_notif_actions() -> Vec<AndroidNotifAction> {
+        let Some(q) = NOTIF_ACTION_QUEUE.get() else {
+            return Vec::new();
+        };
+        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub(crate) fn mark_biometric_unlocked() {
+        BIOMETRIC_UNLOCKED.store(true, Ordering::Release);
+        if let Some(ctx) = EGUI_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn take_android_biometric_unlocked() -> bool {
+        BIOMETRIC_UNLOCKED.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn android_biometric_available() -> bool {
+        let Some(app) = ANDROID_APP.get() else {
+            return false;
+        };
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return false;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut avail = false;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let _ = (|| -> jni::errors::Result<()> {
+                if let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &BIOMETRIC_CLS,
+                    "org.obsidianchat.app.OnyxBiometricHelper",
+                )? {
+                    if let Ok(v) = env.call_static_method(
+                        &cls,
+                        jni_str!("isAvailable"),
+                        jni_sig!("(Landroid/content/Context;)Z"),
+                        &[JValue::Object(&activity)],
+                    ) {
+                        avail = v.z().unwrap_or(false);
                     }
                 }
-                let builder = if AndroidApp::sdk_version() >= 26 {
-                    env.new_object(
-                        jni_str!("android/app/Notification$Builder"),
-                        jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
-                        &[JValue::Object(activity), JValue::Object(&channel_id)],
-                    )?
-                } else {
-                    env.new_object(
-                        jni_str!("android/app/Notification$Builder"),
-                        jni_sig!("(Landroid/content/Context;)V"),
-                        &[JValue::Object(activity)],
-                    )?
+                Ok(())
+            })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            Ok(())
+        });
+        avail
+    }
+
+    pub fn android_request_biometric_unlock() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &BIOMETRIC_CLS,
+                "org.obsidianchat.app.OnyxBiometricHelper",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("authenticate"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn poll_android_incoming_share() -> Option<IncomingShare> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_SHARE_POLL_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 750 {
+            return None;
+        }
+        LAST_SHARE_POLL_MS.store(now_ms, Ordering::Relaxed);
+
+        let app = ANDROID_APP.get()?;
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return None;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut out: Option<IncomingShare> = None;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let _ = (|| -> jni::errors::Result<()> {
+                let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &SHARE_HELPER_CLS,
+                    "org.obsidianchat.app.OnyxShareHelper",
+                )?
+                else {
+                    return Ok(());
                 };
-                // android.R.drawable.stat_notify_chat = 17301623
-                let _ = env.call_method(
-                    &builder,
-                    jni_str!("setSmallIcon"),
-                    jni_sig!("(I)Landroid/app/Notification$Builder;"),
-                    &[JValue::Int(17301623)],
-                );
-                let j_title = env.new_string(&title)?;
-                let j_body = env.new_string(&body)?;
-                let _ = env.call_method(
-                    &builder,
-                    jni_str!("setContentTitle"),
-                    jni_sig!("(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;"),
-                    &[JValue::Object(&j_title)],
-                );
-                let _ = env.call_method(
-                    &builder,
-                    jni_str!("setContentText"),
-                    jni_sig!("(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;"),
-                    &[JValue::Object(&j_body)],
-                );
-                let _ = env.call_method(
-                    &builder,
-                    jni_str!("setAutoCancel"),
-                    jni_sig!("(Z)Landroid/app/Notification$Builder;"),
-                    &[JValue::Bool(true)],
-                );
-                if let Ok(pm) = env
-                    .call_method(
-                        activity,
-                        jni_str!("getPackageManager"),
-                        jni_sig!("()Landroid/content/pm/PackageManager;"),
-                        &[],
-                    )
-                    .and_then(|v| v.l())
-                {
-                    if !pm.is_null() {
-                        if let Ok(pkg) = env
-                            .call_method(
-                                activity,
-                                jni_str!("getPackageName"),
-                                jni_sig!("()Ljava/lang/String;"),
-                                &[],
-                            )
-                            .and_then(|v| v.l())
-                        {
-                            if let Ok(launch) = env
-                                .call_method(
-                                    &pm,
-                                    jni_str!("getLaunchIntentForPackage"),
-                                    jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
-                                    &[JValue::Object(&pkg)],
-                                )
-                                .and_then(|v| v.l())
-                            {
-                                if !launch.is_null() {
-                                    let flags = if AndroidApp::sdk_version() >= 23 {
-                                        0x0400_0000 | 0x0800_0000
-                                    } else {
-                                        0x0800_0000
-                                    };
-                                    let pi_cls =
-                                        env.find_class(jni_str!("android/app/PendingIntent"))?;
-                                    if let Ok(pi) = env
-                                        .call_static_method(
-                                            &pi_cls,
-                                            jni_str!("getActivity"),
-                                            jni_sig!("(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"),
-                                            &[
-                                                JValue::Object(activity),
-                                                JValue::Int(0),
-                                                JValue::Object(&launch),
-                                                JValue::Int(flags),
-                                            ],
-                                        )
-                                        .and_then(|v| v.l())
-                                    {
-                                        let _ = env.call_method(
-                                            &builder,
-                                            jni_str!("setContentIntent"),
-                                            jni_sig!("(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;"),
-                                            &[JValue::Object(&pi)],
-                                        );
-                                    }
-                                }
-                            }
+                let arr_obj = env
+                    .call_static_method(
+                        &cls,
+                        jni_str!("consumePendingShare"),
+                        jni_sig!("(Landroid/app/Activity;)[Ljava/lang/String;"),
+                        &[JValue::Object(&activity)],
+                    )?
+                    .l()?;
+                if arr_obj.is_null() {
+                    return Ok(());
+                }
+                let arr = env.cast_local::<JObjectArray>(arr_obj)?;
+                let len = arr.len(env)?;
+                if len >= 2 {
+                    let s0 = arr.get_element(env, 0)?;
+                    let s1 = arr.get_element(env, 1)?;
+                    let text = if s0.is_null() {
+                        String::new()
+                    } else {
+                        env.cast_local::<JString>(s0)?
+                            .try_to_string(env)
+                            .unwrap_or_default()
+                    };
+                    let path = if s1.is_null() {
+                        String::new()
+                    } else {
+                        env.cast_local::<JString>(s1)?
+                            .try_to_string(env)
+                            .unwrap_or_default()
+                    };
+                    if !text.is_empty() || !path.is_empty() {
+                        out = Some(IncomingShare {
+                            text,
+                            file_path: (!path.is_empty()).then_some(path),
+                        });
+                    }
+                }
+                Ok(())
+            })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            Ok(())
+        });
+        out
+    }
+
+    pub fn android_updates_dir() -> Option<PathBuf> {
+        let app = ANDROID_APP.get()?;
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return None;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut dir_out: Option<PathBuf> = None;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let _ = (|| -> jni::errors::Result<()> {
+                if let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &FILE_PROVIDER_CLS,
+                    "org.obsidianchat.app.OnyxFileProvider",
+                )? {
+                    let s_obj = env
+                        .call_static_method(
+                            &cls,
+                            jni_str!("getUpdatesDir"),
+                            jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                            &[JValue::Object(&activity)],
+                        )?
+                        .l()?;
+                    if !s_obj.is_null() {
+                        let s = env
+                            .cast_local::<JString>(s_obj)?
+                            .try_to_string(env)
+                            .unwrap_or_default();
+                        if !s.is_empty() {
+                            dir_out = Some(PathBuf::from(s));
                         }
                     }
                 }
-                let notif = env
-                    .call_method(
-                        &builder,
-                        jni_str!("build"),
-                        jni_sig!("()Landroid/app/Notification;"),
-                        &[],
-                    )?
-                    .l()?;
-                let nid = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed) as i32;
-                let _ = env.call_method(
-                    &nm,
-                    jni_str!("notify"),
-                    jni_sig!("(ILandroid/app/Notification;)V"),
-                    &[JValue::Int(nid), JValue::Object(&notif)],
-                );
                 Ok(())
             })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            Ok(())
+        });
+        dir_out
+    }
+
+    pub fn android_install_apk(path: &str) -> bool {
+        let Some(app) = ANDROID_APP.get() else {
+            return false;
+        };
+        let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+        if vm_ptr.is_null() || act_ptr.is_null() {
+            return false;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) };
+        let mut started = false;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, act_ptr) };
+            let _ = (|| -> jni::errors::Result<()> {
+                if let Some(cls) = load_app_class(
+                    env,
+                    &activity,
+                    &FILE_PROVIDER_CLS,
+                    "org.obsidianchat.app.OnyxFileProvider",
+                )? {
+                    let j_path = env.new_string(path)?;
+                    if let Ok(v) = env.call_static_method(
+                        &cls,
+                        jni_str!("installApk"),
+                        jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Z"),
+                        &[JValue::Object(&activity), JValue::Object(&j_path)],
+                    ) {
+                        started = v.z().unwrap_or(false);
+                    }
+                }
+                Ok(())
+            })();
+            clear_if_exception(env);
+            std::mem::forget(activity);
+            Ok(())
+        });
+        started
+    }
+
+    pub fn set_android_background_enabled(enabled: bool) {
+        let used_cached = (|| -> bool {
+            let Some(vm) = get_java_vm() else {
+                return false;
+            };
+            let mut invoked = false;
+            let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
+                    if env
+                        .call_static_method(
+                            &cls,
+                            jni_str!("setEnabled"),
+                            jni_sig!("(Landroid/content/Context;Z)V"),
+                            &[JValue::Object(&ctx), JValue::Bool(enabled)],
+                        )
+                        .is_ok()
+                    {
+                        invoked = true;
+                    }
+                }
+                clear_if_exception(env);
+                Ok(())
+            });
+            invoked
+        })();
+
+        if !used_cached {
+            let _ = run_on_activity_main_thread(move |env, activity| {
+                cache_app_context_and_bg_class(env, activity, None);
+                if let Ok(Some(cls)) = load_app_class(
+                    env,
+                    activity,
+                    &BG_SERVICE_CLS,
+                    "org.obsidianchat.app.OnyxBackgroundService",
+                ) {
+                    let _ = env.call_static_method(
+                        &cls,
+                        jni_str!("setEnabled"),
+                        jni_sig!("(Landroid/content/Context;Z)V"),
+                        &[JValue::Object(activity), JValue::Bool(enabled)],
+                    );
+                }
+                clear_if_exception(env);
+            });
+        }
+    }
+
+    pub fn android_background_is_running() -> bool {
+        let Some(vm) = get_java_vm() else {
+            return false;
+        };
+        let mut running = false;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            if let Some(cls) = cached_bg_class(env) {
+                if let Ok(v) =
+                    env.call_static_method(&cls, jni_str!("isRunning"), jni_sig!("()Z"), &[])
+                {
+                    if let Ok(b) = v.z() {
+                        running = b;
+                    }
+                }
+            }
+            clear_if_exception(env);
+            Ok(())
+        });
+        running
+    }
+
+    pub fn android_has_notification_permission() -> bool {
+        let Some(vm) = get_java_vm() else {
+            return true;
+        };
+        let mut granted = true;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
+                if let Ok(v) = env.call_static_method(
+                    &cls,
+                    jni_str!("hasNotificationPermission"),
+                    jni_sig!("(Landroid/content/Context;)Z"),
+                    &[JValue::Object(&ctx)],
+                ) {
+                    if let Ok(b) = v.z() {
+                        granted = b;
+                    }
+                }
+            }
+            clear_if_exception(env);
+            Ok(())
+        });
+        granted
+    }
+
+    pub fn android_request_notification_permission() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            cache_app_context_and_bg_class(env, activity, None);
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &BG_SERVICE_CLS,
+                "org.obsidianchat.app.OnyxBackgroundService",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("requestNotificationPermission"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                );
+            }
+            clear_if_exception(env);
+        });
+    }
+
+    pub fn android_is_ignoring_battery_optimizations() -> bool {
+        let Some(vm) = get_java_vm() else {
+            return true;
+        };
+        let mut ignoring = true;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            if let (Some(ctx), Some(cls)) = (cached_app_context(env), cached_bg_class(env)) {
+                if let Ok(v) = env.call_static_method(
+                    &cls,
+                    jni_str!("isIgnoringBatteryOptimizations"),
+                    jni_sig!("(Landroid/content/Context;)Z"),
+                    &[JValue::Object(&ctx)],
+                ) {
+                    if let Ok(b) = v.z() {
+                        ignoring = b;
+                    }
+                }
+            }
+            clear_if_exception(env);
+            Ok(())
+        });
+        ignoring
+    }
+
+    pub fn android_request_ignore_battery_optimizations() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            cache_app_context_and_bg_class(env, activity, None);
+            if let Ok(Some(cls)) = load_app_class(
+                env,
+                activity,
+                &BG_SERVICE_CLS,
+                "org.obsidianchat.app.OnyxBackgroundService",
+            ) {
+                let _ = env.call_static_method(
+                    &cls,
+                    jni_str!("requestIgnoreBatteryOptimizations"),
+                    jni_sig!("(Landroid/app/Activity;)V"),
+                    &[JValue::Object(activity)],
+                );
+            }
             clear_if_exception(env);
         });
     }
@@ -2034,11 +2425,25 @@ mod imp {
         });
         decoded
     }
+
+    pub fn move_task_to_back() {
+        let _ = run_on_activity_main_thread(|env, activity| {
+            let _ = env.call_method(
+                activity,
+                jni_str!("moveTaskToBack"),
+                jni_sig!("(Z)Z"),
+                &[JValue::Bool(true)],
+            );
+            clear_if_exception(env);
+        });
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 mod imp {
-    use super::AndroidWebNav;
+    use std::path::PathBuf;
+
+    use super::{AndroidNotifAction, AndroidWebNav, IncomingShare};
 
     pub fn register_egui_ctx(_ctx: egui::Context) {}
     pub fn install_android_system_fonts(_ctx: &egui::Context) {}
@@ -2085,6 +2490,40 @@ mod imp {
     }
     pub fn android_record_cancel() {}
     pub fn android_notify_message(_title: &str, _body: &str) {}
+    pub fn android_notify_chat_message(_account_id: u64, _chat_id: u64, _title: &str, _body: &str) {
+    }
+    pub fn drain_android_notif_actions() -> Vec<AndroidNotifAction> {
+        Vec::new()
+    }
+    pub fn android_biometric_available() -> bool {
+        false
+    }
+    pub fn android_request_biometric_unlock() {}
+    pub fn take_android_biometric_unlocked() -> bool {
+        false
+    }
+    pub fn poll_android_incoming_share() -> Option<IncomingShare> {
+        None
+    }
+    pub fn android_updates_dir() -> Option<PathBuf> {
+        None
+    }
+    pub fn android_install_apk(_path: &str) -> bool {
+        false
+    }
+    pub fn set_android_background_enabled(_enabled: bool) {}
+    pub fn android_background_is_running() -> bool {
+        false
+    }
+    pub fn android_has_notification_permission() -> bool {
+        true
+    }
+    pub fn android_request_notification_permission() {}
+    pub fn android_is_ignoring_battery_optimizations() -> bool {
+        true
+    }
+    pub fn android_request_ignore_battery_optimizations() {}
+    pub fn move_task_to_back() {}
     pub fn android_webview_is_running(_account_id: u64) -> bool {
         false
     }
@@ -2094,16 +2533,114 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxBackgroundService_nativeStartBackgroundSync<
+    'local,
+>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    class: jni::objects::JClass<'local>,
+    app_context: jni::objects::JObject<'local>,
+    data_dir: jni::objects::JString<'local>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        imp::cache_app_context_and_bg_class(env, &app_context, Some(&class));
+        let dir_str = if data_dir.is_null() {
+            String::new()
+        } else {
+            data_dir.try_to_string(env).unwrap_or_default()
+        };
+        if !dir_str.is_empty() {
+            crate::model::set_android_data_dir(std::path::PathBuf::from(dir_str));
+        }
+        crate::live::start_headless_background_sync();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxNotificationActionReceiver_nativeOnNotificationAction<
+    'local,
+>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    app_context: jni::objects::JObject<'local>,
+    data_dir: jni::objects::JString<'local>,
+    account_id: jni::sys::jlong,
+    chat_id: jni::sys::jlong,
+    kind: jni::sys::jint,
+    reply_text: jni::objects::JString<'local>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        imp::cache_app_context_and_bg_class(env, &app_context, None);
+        let dir_str = if data_dir.is_null() {
+            String::new()
+        } else {
+            data_dir.try_to_string(env).unwrap_or_default()
+        };
+        if !dir_str.is_empty() {
+            crate::model::set_android_data_dir(std::path::PathBuf::from(dir_str));
+        }
+        let aid = account_id.max(0) as u64;
+        let cid = chat_id.max(0) as u64;
+        if aid > 0 && cid > 0 {
+            if kind == 1 {
+                let text = if reply_text.is_null() {
+                    String::new()
+                } else {
+                    reply_text.try_to_string(env).unwrap_or_default()
+                };
+                if !text.trim().is_empty() {
+                    if crate::live::is_ui_backgrounded() {
+                        crate::live::dispatch_headless_quick_reply(aid, cid, &text);
+                    }
+                    imp::push_notif_action(AndroidNotifAction::Reply {
+                        account_id: aid,
+                        chat_id: cid,
+                        text,
+                    });
+                }
+            } else if kind == 2 {
+                imp::push_notif_action(AndroidNotifAction::MarkRead {
+                    account_id: aid,
+                    chat_id: cid,
+                });
+            }
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_obsidianchat_app_OnyxBiometricHelper_nativeOnBiometricSuccess<
+    'local,
+>(
+    _unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+) {
+    imp::mark_biometric_unlocked();
+}
+
+#[cfg(target_os = "android")]
 pub use imp::init;
 pub use imp::{
     acquire_pairing_wake_lock, android_audio_is_playing, android_audio_play, android_audio_stop,
-    android_notify_message, android_record_cancel, android_record_start, android_record_stop,
-    android_webview_close_all, android_webview_is_running, android_webview_nav,
-    android_webview_sync, copy_and_open_whatsapp, copy_to_clipboard, drain_ime_events,
-    ensure_keyboard_visible, install_android_system_fonts, open_url, open_whatsapp_directly,
-    register_egui_ctx, release_pairing_wake_lock, render_emoji_rgba, safe_insets_dp,
-    start_pairing_keepalive, stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard,
-    sync_soft_keyboard_focus,
+    android_background_is_running, android_biometric_available,
+    android_has_notification_permission, android_install_apk,
+    android_is_ignoring_battery_optimizations, android_notify_chat_message, android_notify_message,
+    android_record_cancel, android_record_start, android_record_stop,
+    android_request_biometric_unlock, android_request_ignore_battery_optimizations,
+    android_request_notification_permission, android_updates_dir, android_webview_close_all,
+    android_webview_is_running, android_webview_nav, android_webview_sync, copy_and_open_whatsapp,
+    copy_to_clipboard, drain_android_notif_actions, drain_ime_events, ensure_keyboard_visible,
+    install_android_system_fonts, move_task_to_back, open_url, open_whatsapp_directly,
+    poll_android_incoming_share, register_egui_ctx, release_pairing_wake_lock, render_emoji_rgba,
+    safe_insets_dp, set_android_background_enabled, start_pairing_keepalive,
+    stop_pairing_keepalive, sync_ime_text, sync_soft_keyboard, sync_soft_keyboard_focus,
+    take_android_biometric_unlocked,
 };
 
 #[cfg(test)]

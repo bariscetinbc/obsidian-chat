@@ -351,16 +351,17 @@ impl Palette {
         }
     }
 
-    pub fn apply_to_ctx(&self, ctx: &egui::Context) {
+    pub fn apply_to_ctx(&self, ctx: &egui::Context, is_mobile: bool) {
         let mut visuals = if self.dark {
             Visuals::dark()
         } else {
             Visuals::light()
         };
+        let widget_r = CornerRadius::same(if is_mobile { 12 } else { 8 });
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.overlay;
         visuals.window_stroke = Stroke::new(1.0, self.outline_strong);
-        visuals.window_corner_radius = CornerRadius::same(12);
+        visuals.window_corner_radius = CornerRadius::same(if is_mobile { 20 } else { 12 });
         visuals.faint_bg_color = self.surface;
         visuals.extreme_bg_color = self.window;
         visuals.override_text_color = Some(self.text);
@@ -372,30 +373,31 @@ impl Palette {
         visuals.widgets.noninteractive.weak_bg_fill = self.surface;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.outline);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.secondary);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.noninteractive.corner_radius = widget_r;
 
         visuals.widgets.inactive.bg_fill = self.surface;
         visuals.widgets.inactive.weak_bg_fill = self.surface;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.outline);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = widget_r;
 
         visuals.widgets.hovered.bg_fill = self.surface_hover;
         visuals.widgets.hovered.weak_bg_fill = self.surface_hover;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.outline_strong);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = widget_r;
 
         visuals.widgets.active.bg_fill = self.surface_active;
         visuals.widgets.active.weak_bg_fill = self.surface_active;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text);
-        visuals.widgets.active.corner_radius = CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = widget_r;
 
         visuals.widgets.open.bg_fill = self.surface_active;
         visuals.widgets.open.weak_bg_fill = self.surface_active;
         visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.text);
+        visuals.widgets.open.corner_radius = widget_r;
 
         ctx.set_visuals(visuals);
         ctx.global_style_mut(|style| {
@@ -403,8 +405,46 @@ impl Palette {
             style.scroll_animation =
                 egui::style::ScrollAnimation::new(1400.0, egui::Rangef::new(0.08, 0.22));
             style.spacing.scroll = egui::style::ScrollStyle::floating();
-            style.spacing.scroll.bar_width = 7.0;
-            style.spacing.scroll.floating_width = 3.0;
+            if is_mobile {
+                style.spacing.interact_size = vec2(36.0, 32.0);
+                style.spacing.button_padding = vec2(10.0, 6.0);
+                style.spacing.item_spacing = vec2(7.0, 7.0);
+                style.spacing.slider_width = 110.0;
+                style.spacing.menu_margin = egui::Margin::same(10);
+                style.spacing.scroll.bar_width = 4.0;
+                style.spacing.scroll.floating_width = 2.0;
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Button, FontId::proportional(13.5));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
+            } else {
+                style.spacing.interact_size = vec2(40.0, 18.0);
+                style.spacing.button_padding = vec2(4.0, 1.0);
+                style.spacing.item_spacing = vec2(8.0, 3.0);
+                style.spacing.slider_width = 100.0;
+                style.spacing.scroll.bar_width = 7.0;
+                style.spacing.scroll.floating_width = 3.0;
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Button, FontId::proportional(14.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Small, FontId::proportional(10.0));
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Monospace, FontId::monospace(14.0));
+            }
             style.spacing.scroll.kinetic.decay_time = if cfg!(target_os = "android") {
                 0.85
             } else {

@@ -1,0 +1,347 @@
+package org.obsidianchat.app;
+
+import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.RemoteInput;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.provider.Settings;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class OnyxBackgroundService extends Service {
+    private static final String PREFS_NAME = "onyxhub_bg";
+    private static final String KEY_ENABLED = "enabled";
+    private static final String BG_CHANNEL_ID = "onyxhub_background_sync";
+    private static final String MSG_CHANNEL_ID = "obsidian_messages";
+    private static final int BG_NOTIF_ID = 1002;
+    private static final int PERM_REQ_NOTIF = 2002;
+
+    private static volatile boolean sRunning = false;
+    private static final AtomicBoolean sNativeBooted = new AtomicBoolean(false);
+    private static final AtomicInteger sMsgNotifSeq = new AtomicInteger(3000);
+
+    private static native void nativeStartBackgroundSync(Context appContext, String dataDir);
+
+    public static boolean isEnabled(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return prefs.getBoolean(KEY_ENABLED, false);
+    }
+
+    public static void setEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) {
+            return;
+        }
+        Context appCtx = ctx.getApplicationContext();
+        appCtx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENABLED, enabled)
+            .apply();
+        if (enabled) {
+            startServiceIfAllowed(appCtx);
+        } else {
+            try {
+                appCtx.stopService(new Intent(appCtx, OnyxBackgroundService.class));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void startServiceIfAllowed(Context ctx) {
+        if (ctx == null || !isEnabled(ctx)) {
+            return;
+        }
+        Context appCtx = ctx.getApplicationContext();
+        Intent intent = new Intent(appCtx, OnyxBackgroundService.class);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                appCtx.startForegroundService(intent);
+            } else {
+                appCtx.startService(intent);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean isRunning() {
+        return sRunning;
+    }
+
+    public static boolean hasNotificationPermission(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 33) {
+            return true;
+        }
+        return ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static void requestNotificationPermission(Activity activity) {
+        if (activity == null || Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, PERM_REQ_NOTIF);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean isIgnoringBatteryOptimizations(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 23) {
+            return true;
+        }
+        try {
+            PowerManager pm = (PowerManager) ctx.getApplicationContext().getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    public static void requestIgnoreBatteryOptimizations(Activity activity) {
+        if (activity == null || Build.VERSION.SDK_INT < 23) {
+            return;
+        }
+        String pkg = activity.getPackageName();
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + pkg)
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(intent);
+        } catch (Throwable err) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(fallback);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void postMessageNotification(Context ctx, String title, String body) {
+        postMessageNotification(ctx, 0L, 0L, title, body);
+    }
+
+    public static void postMessageNotification(
+        Context ctx,
+        long accountId,
+        long chatId,
+        String title,
+        String body
+    ) {
+        if (ctx == null) {
+            return;
+        }
+        Context appCtx = ctx.getApplicationContext();
+        NotificationManager nm = (NotificationManager) appCtx.getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (nm.getNotificationChannel(MSG_CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                    MSG_CHANNEL_ID,
+                    "Messages",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                ch.enableVibration(true);
+                nm.createNotificationChannel(ch);
+            }
+        }
+
+        int notifId = sMsgNotifSeq.getAndIncrement();
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(appCtx, MSG_CHANNEL_ID)
+            : new Notification.Builder(appCtx);
+
+        builder
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(title != null ? title : "OnyxHub")
+            .setContentText(body != null ? body : "New message")
+            .setAutoCancel(true);
+
+        if (Build.VERSION.SDK_INT >= 21) {
+            builder.setCategory(Notification.CATEGORY_MESSAGE);
+        }
+
+        if (accountId > 0 && chatId > 0) {
+            Intent replyIntent = new Intent(appCtx, OnyxNotificationActionReceiver.class);
+            replyIntent.setAction(OnyxNotificationActionReceiver.ACTION_REPLY);
+            replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_ACCOUNT_ID, accountId);
+            replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_ID, chatId);
+            replyIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_NOTIF_ID, notifId);
+            int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 31) {
+                replyFlags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent replyPi = PendingIntent.getBroadcast(appCtx, notifId * 4 + 1, replyIntent, replyFlags);
+            RemoteInput remoteInput = new RemoteInput.Builder(OnyxNotificationActionReceiver.KEY_QUICK_REPLY)
+                .setLabel("Reply…")
+                .build();
+            Notification.Action replyAction = new Notification.Action.Builder(
+                android.R.drawable.ic_menu_send,
+                "Reply",
+                replyPi
+            ).addRemoteInput(remoteInput).build();
+            builder.addAction(replyAction);
+
+            Intent readIntent = new Intent(appCtx, OnyxNotificationActionReceiver.class);
+            readIntent.setAction(OnyxNotificationActionReceiver.ACTION_MARK_READ);
+            readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_ACCOUNT_ID, accountId);
+            readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_CHAT_ID, chatId);
+            readIntent.putExtra(OnyxNotificationActionReceiver.EXTRA_NOTIF_ID, notifId);
+            int readFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) {
+                readFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent readPi = PendingIntent.getBroadcast(appCtx, notifId * 4 + 2, readIntent, readFlags);
+            Notification.Action readAction = new Notification.Action.Builder(
+                android.R.drawable.checkbox_on_background,
+                "Mark Read",
+                readPi
+            ).build();
+            builder.addAction(readAction);
+        }
+
+        PendingIntent pi = buildLaunchPendingIntent(appCtx);
+        if (pi != null) {
+            builder.setContentIntent(pi);
+        }
+
+        nm.notify(notifId, builder.build());
+    }
+
+    private static PendingIntent buildLaunchPendingIntent(Context ctx) {
+        Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+        if (launch == null) {
+            return null;
+        }
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getActivity(ctx, 0, launch, piFlags);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!isEnabled(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        ensureBackgroundChannel();
+        Notification notification = buildForegroundNotification();
+
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(BG_NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+            } else if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(BG_NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(BG_NOTIF_ID, notification);
+            }
+        } catch (Throwable err) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    startForeground(BG_NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                } catch (Throwable ignored) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+            } else {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
+
+        sRunning = true;
+        if (sNativeBooted.compareAndSet(false, true)) {
+            final Context appCtx = getApplicationContext();
+            final String dataDir = appCtx.getFilesDir().getAbsolutePath();
+            Thread bootThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        System.loadLibrary("obsidian_chat");
+                        nativeStartBackgroundSync(appCtx, dataDir);
+                    } catch (Throwable err) {
+                        sNativeBooted.set(false);
+                    }
+                }
+            }, "onyxhub-bg-boot");
+            bootThread.start();
+        }
+        return START_STICKY;
+    }
+
+    private void ensureBackgroundChannel() {
+        if (Build.VERSION.SDK_INT < 26) {
+            return;
+        }
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) {
+            return;
+        }
+        if (nm.getNotificationChannel(BG_CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                BG_CHANNEL_ID,
+                "Background Message Sync",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setShowBadge(false);
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildForegroundNotification() {
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, BG_CHANNEL_ID)
+            : new Notification.Builder(this);
+
+        builder
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle("OnyxHub")
+            .setContentText("Connected in background to receive messages")
+            .setOngoing(true);
+
+        PendingIntent pi = buildLaunchPendingIntent(this);
+        if (pi != null) {
+            builder.setContentIntent(pi);
+        }
+        return builder.build();
+    }
+
+    @Override
+    public void onDestroy() {
+        sRunning = false;
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}

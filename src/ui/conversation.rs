@@ -102,6 +102,29 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         .and_then(|p| app.avatar_texture(ui.ctx(), p));
 
     let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    let other_account_match: Option<(u64, u64, String)> = if app.settings.merge_unified_contacts
+        && ((app.settings.unified_chat && !is_mobile)
+            || (is_mobile && app.mobile_inbox_account.is_none()))
+    {
+        app.active_account()
+            .and_then(|acc| acc.chats.iter().find(|c| c.id == chat_id))
+            .and_then(|cur| {
+                let key = crate::search::normalized_contact_key(cur);
+                app.accounts
+                    .iter()
+                    .filter(|a| {
+                        a.enabled && !a.provider.is_web_app() && a.id != app.active_account_id
+                    })
+                    .find_map(|a| {
+                        a.chats
+                            .iter()
+                            .find(|c| crate::search::normalized_contact_key(c) == key)
+                            .map(|c| (a.id, c.id, a.name.clone()))
+                    })
+            })
+    } else {
+        None
+    };
 
     // On mobile, Contact Info takes the full screen instead of squeezing the chat pane.
     if is_mobile && app.contact_info_open {
@@ -188,11 +211,12 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             ui.horizontal(|ui| {
                 if is_mobile {
-                    if icon_button(ui, palette, Icon::ArrowLeft, 32.0, false, "Back to Inbox")
+                    if icon_button(ui, palette, Icon::ArrowLeft, 40.0, false, "Back to Inbox")
                         .clicked()
                     {
                         app.mobile_show_conversation = false;
                         app.contact_info_open = false;
+                        app.mobile_msg_sheet = None;
                         app.chat_anim_start = app.last_time_sec;
                     }
                     ui.add_space(2.0);
@@ -214,7 +238,9 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
 
                 // Clickable contact avatar + name opens/closes the Contact Info panel
-                let (av_rect, av_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                let av_size = if is_mobile { 40.0 } else { 34.0 };
+                let (av_rect, av_resp) =
+                    ui.allocate_exact_size(vec2(av_size, av_size), Sense::click());
                 if let Some(tex) = &header_avatar_tex {
                     ui.painter().image(
                         tex.id(),
@@ -226,7 +252,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     paint_avatar(
                         ui.painter(),
                         av_rect.center(),
-                        16.5,
+                        if is_mobile { 19.5 } else { 16.5 },
                         chat_meta.avatar_seed,
                         &chat_meta.initials,
                         false,
@@ -234,7 +260,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 }
                 ui.add_space(6.0);
 
-                let right_cluster_w = if is_mobile { 74.0 } else { 228.0 };
+                let right_cluster_w = if is_mobile { 96.0 } else { 228.0 };
                 let header_name_max_w = (ui.available_width() - right_cluster_w).max(80.0);
                 let name_resp = ui
                     .vertical(|ui| {
@@ -249,7 +275,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             render_singleline_emoji_strong(
                                 ui,
                                 &chat_meta.name,
-                                14.5,
+                                if is_mobile { 16.0 } else { 14.5 },
                                 palette.text,
                                 name_max_w,
                             );
@@ -290,7 +316,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         render_singleline_emoji_label(
                             ui,
                             status_line,
-                            11.0,
+                            if is_mobile { 12.0 } else { 11.0 },
                             sub_col,
                             header_name_max_w,
                         );
@@ -310,8 +336,15 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 // ZapFast header right cluster: Search, Info, Video Call, Voice Call, More (...)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let more =
-                        icon_button(ui, palette, Icon::MoreDots, 28.0, false, "Chat options");
+                    let hdr_btn_sz = if is_mobile { 40.0 } else { 28.0 };
+                    let more = icon_button(
+                        ui,
+                        palette,
+                        Icon::MoreDots,
+                        hdr_btn_sz,
+                        false,
+                        "Chat options",
+                    );
                     egui::Popup::menu(&more).show(|ui| {
                         ui.set_min_width(175.0);
                         if ui.button("Contact / Group Info").clicked() {
@@ -511,7 +544,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         ui,
                         palette,
                         Icon::Search,
-                        28.0,
+                        hdr_btn_sz,
                         app.conv_search_open,
                         "Search in conversation (Ctrl+F)",
                     )
@@ -520,6 +553,26 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         app.conv_search_open = !app.conv_search_open;
                         if !app.conv_search_open {
                             app.conv_search_query.clear();
+                        }
+                    }
+                    if let Some((other_aid, other_cid, other_acc_name)) = &other_account_match {
+                        let short_name: String = other_acc_name.chars().take(12).collect();
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Switch: {short_name}"))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(palette.accent),
+                                )
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.accent))
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .on_hover_text(format!("Switch to {other_acc_name} for this contact"))
+                            .clicked()
+                        {
+                            app.jump_to_account_chat(*other_aid, Some(*other_cid));
                         }
                     }
                 });
@@ -1344,118 +1397,203 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
 
             if app.attach_menu_open {
-                Frame::new()
-                    .fill(palette.overlay)
-                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Attach Photo or File…")
-                                            .size(12.2)
-                                            .strong()
-                                            .color(palette.on_accent),
-                                    )
-                                    .fill(palette.accent)
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                app.open_file_picker();
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Paste Clipboard Image")
-                                            .size(12.0)
-                                            .color(palette.text),
-                                    )
-                                    .fill(palette.surface)
-                                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                if !app.attach_clipboard_image() {
-                                    app.push_toast(
-                                        "No Image in Clipboard",
-                                        "Copy an image or screenshot first, or drop a file onto the window.",
-                                        "Media",
-                                    );
-                                }
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Create Poll").size(12.0).color(palette.text),
-                                    )
-                                    .fill(palette.surface)
-                                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                app.poll_modal_open = true;
-                                app.attach_menu_open = false;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Share Location").size(12.0).color(palette.text),
-                                    )
-                                    .fill(palette.surface)
-                                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                app.location_modal_open = true;
-                                app.attach_menu_open = false;
-                            }
-                            if is_mobile {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Quick Replies (/)").size(12.0).color(palette.text),
+                if is_mobile {
+                    Frame::new()
+                        .fill(palette.overlay)
+                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Share & Tools")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.secondary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            palette,
+                                            Icon::Close,
+                                            32.0,
+                                            false,
+                                            "Close",
                                         )
-                                        .fill(palette.surface)
-                                        .stroke(Stroke::new(1.0, palette.outline))
-                                        .corner_radius(CornerRadius::same(8)),
-                                    )
-                                    .clicked()
-                                {
+                                        .clicked()
+                                        {
+                                            app.attach_menu_open = false;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+                            let tile_w = ((ui.available_width() - 16.0) / 3.0).max(76.0);
+                            let mut picked: Option<u8> = None;
+                            egui::Grid::new("mobile-attach-grid")
+                                .num_columns(3)
+                                .spacing(vec2(8.0, 8.0))
+                                .show(ui, |ui| {
+                                    let tiles: [(u8, &str, Color32); 7] = [
+                                        (0, "Photo / File", palette.accent),
+                                        (1, "GIFs", Color32::from_rgb(0x29, 0xa9, 0xeb)),
+                                        (2, "Poll", Color32::from_rgb(0xf5, 0x9e, 0x0b)),
+                                        (3, "Location", Color32::from_rgb(0x22, 0xc5, 0x5e)),
+                                        (4, "Schedule", Color32::from_rgb(0x62, 0x64, 0xa7)),
+                                        (5, "Snippets (/)", Color32::from_rgb(0xe1, 0x30, 0x6c)),
+                                        (6, "Format (Aa)", palette.secondary),
+                                    ];
+                                    for (idx, (id, lbl, tint)) in tiles.into_iter().enumerate() {
+                                        let btn = ui.add_sized(
+                                            vec2(tile_w, 54.0),
+                                            egui::Button::new(
+                                                RichText::new(lbl).size(12.5).strong().color(
+                                                    palette.text,
+                                                ),
+                                            )
+                                            .fill(palette.surface)
+                                            .stroke(Stroke::new(1.0, tint))
+                                            .corner_radius(CornerRadius::same(12)),
+                                        );
+                                        if btn.clicked() {
+                                            picked = Some(id);
+                                        }
+                                        if (idx + 1) % 3 == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                            match picked {
+                                Some(0) => {
+                                    app.open_file_picker();
+                                    app.attach_menu_open = false;
+                                }
+                                Some(1) => {
+                                    app.gif_picker_open = !app.gif_picker_open;
+                                    app.attach_menu_open = false;
+                                    if app.gif_picker_open
+                                        && app.gif_results.is_empty()
+                                        && !app.gif_loading
+                                    {
+                                        app.search_gifs();
+                                    }
+                                }
+                                Some(2) => {
+                                    app.poll_modal_open = true;
+                                    app.attach_menu_open = false;
+                                }
+                                Some(3) => {
+                                    app.location_modal_open = true;
+                                    app.attach_menu_open = false;
+                                }
+                                Some(4) => {
+                                    app.schedule_picker_open = !app.schedule_picker_open;
+                                    app.attach_menu_open = false;
+                                }
+                                Some(5) => {
                                     app.quick_replies_open = !app.quick_replies_open;
                                     app.attach_menu_open = false;
                                 }
+                                Some(6) => {
+                                    app.format_bar_open = !app.format_bar_open;
+                                    app.attach_menu_open = false;
+                                }
+                                _ => {}
+                            }
+                        });
+                } else {
+                    Frame::new()
+                        .fill(palette.overlay)
+                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Format (Aa)").size(12.0).color(palette.text),
+                                            RichText::new("Attach Photo or File…")
+                                                .size(12.2)
+                                                .strong()
+                                                .color(palette.on_accent),
                                         )
-                                        .fill(palette.surface)
-                                        .stroke(Stroke::new(1.0, palette.outline))
+                                        .fill(palette.accent)
                                         .corner_radius(CornerRadius::same(8)),
                                     )
                                     .clicked()
                                 {
-                                    app.format_bar_open = !app.format_bar_open;
+                                    app.open_file_picker();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Paste Clipboard Image")
+                                                .size(12.0)
+                                                .color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    if !app.attach_clipboard_image() {
+                                        app.push_toast(
+                                            "No Image in Clipboard",
+                                            "Copy an image or screenshot first, or drop a file onto the window.",
+                                            "Media",
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Create Poll")
+                                                .size(12.0)
+                                                .color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.poll_modal_open = true;
                                     app.attach_menu_open = false;
                                 }
-                            } else {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Share Location")
+                                                .size(12.0)
+                                                .color(palette.text),
+                                        )
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.location_modal_open = true;
+                                    app.attach_menu_open = false;
+                                }
                                 ui.label(
-                                    RichText::new("Tip: drag & drop files here or press Ctrl+V for images")
-                                        .size(11.0)
-                                        .color(palette.dim),
+                                    RichText::new(
+                                        "Tip: drag & drop files here or press Ctrl+V for images",
+                                    )
+                                    .size(11.0)
+                                    .color(palette.dim),
                                 );
-                            }
-                            if icon_button(ui, palette, Icon::Close, 20.0, false, "Close").clicked() {
-                                app.attach_menu_open = false;
-                            }
+                                if icon_button(ui, palette, Icon::Close, 20.0, false, "Close")
+                                    .clicked()
+                                {
+                                    app.attach_menu_open = false;
+                                }
+                            });
                         });
-                    });
+                }
                 ui.add_space(5.0);
             }
 
@@ -2483,6 +2621,104 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             );
                         });
                     });
+            } else if is_mobile {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let send_btn_sz = 44.0_f32;
+                    let pill_w = (ui.available_width() - send_btn_sz - 6.0).max(160.0);
+                    Frame::new()
+                        .fill(palette.surface)
+                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                        .corner_radius(CornerRadius::same(24))
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_width((pill_w - 14.0).max(140.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Smiley,
+                                    38.0,
+                                    app.emoji_picker_open,
+                                    "Emoji picker",
+                                )
+                                .clicked()
+                                {
+                                    app.emoji_picker_open = !app.emoji_picker_open;
+                                    app.gif_picker_open = false;
+                                    app.attach_menu_open = false;
+                                    app.quick_replies_open = false;
+                                }
+
+                                let input_w = (ui.available_width() - 42.0).max(80.0);
+                                let (typed_send, edit_last) = render_composer_text_edit(
+                                    ui,
+                                    app,
+                                    chat_id,
+                                    palette,
+                                    input_w,
+                                    true,
+                                    &at_mention_state,
+                                );
+                                if typed_send {
+                                    send_now = true;
+                                }
+                                if edit_last {
+                                    app.start_edit_last_sent_message(chat_id);
+                                }
+
+                                if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Plus,
+                                    38.0,
+                                    app.attach_menu_open,
+                                    "Share & tools",
+                                )
+                                .clicked()
+                                {
+                                    app.attach_menu_open = !app.attach_menu_open;
+                                    app.emoji_picker_open = false;
+                                    app.gif_picker_open = false;
+                                    app.quick_replies_open = false;
+                                }
+                            });
+                        });
+
+                    let active_send = draft_non_empty || app.pending_attachment.is_some();
+                    let (s_rect, s_resp) =
+                        ui.allocate_exact_size(vec2(send_btn_sz, send_btn_sz), Sense::click());
+                    ui.painter().circle_filled(
+                        s_rect.center(),
+                        send_btn_sz * 0.5,
+                        if active_send {
+                            palette.accent
+                        } else {
+                            palette.surface
+                        },
+                    );
+                    if !active_send {
+                        ui.painter().circle_stroke(
+                            s_rect.center(),
+                            send_btn_sz * 0.5,
+                            Stroke::new(1.0, palette.outline_strong),
+                        );
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        s_rect.shrink(12.0),
+                        Icon::Send,
+                        if active_send {
+                            palette.on_accent
+                        } else {
+                            palette.dim
+                        },
+                    );
+                    if s_resp.clicked() && active_send {
+                        send_now = true;
+                    }
+                });
             } else {
                 Frame::new()
                     .fill(palette.surface)
@@ -2549,143 +2785,77 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 app.attach_menu_open = false;
                                 app.quick_replies_open = false;
                                 app.format_bar_open = false;
-                                if app.gif_picker_open && app.gif_results.is_empty() && !app.gif_loading {
+                                if app.gif_picker_open
+                                    && app.gif_results.is_empty()
+                                    && !app.gif_loading
+                                {
                                     app.search_gifs();
                                 }
                             }
 
-                            if !is_mobile {
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    Icon::Compose,
-                                    28.0,
-                                    app.quick_replies_open,
-                                    "Quick-reply snippets (or type /)",
+                            if icon_button(
+                                ui,
+                                palette,
+                                Icon::Compose,
+                                28.0,
+                                app.quick_replies_open,
+                                "Quick-reply snippets (or type /)",
+                            )
+                            .clicked()
+                            {
+                                app.quick_replies_open = !app.quick_replies_open;
+                                app.emoji_picker_open = false;
+                                app.gif_picker_open = false;
+                                app.attach_menu_open = false;
+                                app.format_bar_open = false;
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Aa").size(11.2).strong().color(
+                                            if app.format_bar_open {
+                                                palette.on_accent
+                                            } else {
+                                                palette.secondary
+                                            },
+                                        ),
+                                    )
+                                    .fill(if app.format_bar_open {
+                                        palette.accent
+                                    } else {
+                                        palette.panel
+                                    })
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_text(
+                                    "Formatting toolbar (*bold*, _italic_, ~strike~, `code`)",
                                 )
                                 .clicked()
-                                {
-                                    app.quick_replies_open = !app.quick_replies_open;
-                                    app.emoji_picker_open = false;
-                                    app.gif_picker_open = false;
-                                    app.attach_menu_open = false;
-                                    app.format_bar_open = false;
-                                }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Aa").size(11.2).strong().color(
-                                                if app.format_bar_open {
-                                                    palette.on_accent
-                                                } else {
-                                                    palette.secondary
-                                                },
-                                            ),
-                                        )
-                                        .fill(if app.format_bar_open {
-                                            palette.accent
-                                        } else {
-                                            palette.panel
-                                        })
-                                        .corner_radius(CornerRadius::same(7)),
-                                    )
-                                    .on_hover_text("Formatting toolbar (*bold*, _italic_, ~strike~, `code`)")
-                                    .clicked()
-                                {
-                                    app.format_bar_open = !app.format_bar_open;
-                                    app.emoji_picker_open = false;
-                                    app.gif_picker_open = false;
-                                    app.attach_menu_open = false;
-                                    app.quick_replies_open = false;
-                                }
+                            {
+                                app.format_bar_open = !app.format_bar_open;
+                                app.emoji_picker_open = false;
+                                app.gif_picker_open = false;
+                                app.attach_menu_open = false;
+                                app.quick_replies_open = false;
                             }
 
                             let input_w = (ui.available_width()
                                 - if draft_non_empty { 90.0 } else { 38.0 })
                             .max(80.0);
-                            let enter_to_send = app.settings.enter_to_send;
-                            let mut edit_last_sent_req = false;
-                            let editing_none = app.editing_message_id.is_none();
-                            if let Some(c) = app
-                                .active_account_mut()
-                                .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
-                            {
-                                let was_empty_before = c.draft.is_empty();
-                                let enter_pressed = enter_to_send
-                                    && ui.input(|i| {
-                                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                                    });
-                                let tab_pressed = !cfg!(target_os = "android")
-                                    && ui.input(|i| i.key_pressed(egui::Key::Tab));
-                                let up_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                                let resp = ui.add(
-                                    TextEdit::multiline(&mut c.draft)
-                                        .frame(Frame::NONE)
-                                        .desired_rows(1)
-                                        .desired_width(input_w)
-                                        .hint_text(
-                                            RichText::new("Type a message (or / for snippets)")
-                                                .size(13.5)
-                                                .color(palette.dim),
-                                        ),
-                                );
-                                if resp.gained_focus() {
-                                    crate::android_bridge::sync_ime_text(
-                                        &c.draft,
-                                        c.draft.encode_utf16().count(),
-                                    );
-                                } else if resp.clicked() && resp.has_focus() {
-                                    crate::android_bridge::ensure_keyboard_visible();
-                                }
-                                if resp.has_focus() && was_empty_before && editing_none && up_pressed {
-                                    edit_last_sent_req = true;
-                                }
-                                if (resp.has_focus() || resp.lost_focus()) && tab_pressed {
-                                    let trimmed_tab = c.draft.strip_suffix('\t').unwrap_or(&c.draft);
-                                    let mut completed_tab = false;
-                                    if let Some((colon_idx, q)) =
-                                        crate::emoji::extract_colon_shortcode(trimmed_tab)
-                                    {
-                                        if let Some(first) =
-                                            crate::emoji::search_emojis(q, 1).into_iter().next()
-                                        {
-                                            if colon_idx <= c.draft.len()
-                                                && c.draft.is_char_boundary(colon_idx)
-                                            {
-                                                c.draft.replace_range(
-                                                    colon_idx..,
-                                                    &format!("{} ", first.emoji),
-                                                );
-                                                resp.request_focus();
-                                                completed_tab = true;
-                                            }
-                                        }
-                                    }
-                                    if !completed_tab {
-                                        if let Some((at_idx, candidates)) = &at_mention_state {
-                                            if let Some(first_name) = candidates.first() {
-                                                if *at_idx <= c.draft.len()
-                                                    && c.draft.is_char_boundary(*at_idx)
-                                                {
-                                                    c.draft.replace_range(
-                                                        *at_idx..,
-                                                        &format!("@{first_name} "),
-                                                    );
-                                                    resp.request_focus();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if resp.has_focus() && enter_pressed {
-                                    if c.draft.ends_with('\n') {
-                                        c.draft.pop();
-                                    }
-                                    send_now = true;
-                                }
+                            let (typed_send, edit_last) = render_composer_text_edit(
+                                ui,
+                                app,
+                                chat_id,
+                                palette,
+                                input_w,
+                                false,
+                                &at_mention_state,
+                            );
+                            if typed_send {
+                                send_now = true;
                             }
-                            if edit_last_sent_req {
+                            if edit_last {
                                 app.start_edit_last_sent_message(chat_id);
                             }
 
@@ -2729,16 +2899,15 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         app.emoji_picker_open = false;
                                         app.quick_replies_open = false;
                                     }
-                                } else if !cfg!(target_os = "android")
-                                    && icon_button(
-                                        ui,
-                                        palette,
-                                        Icon::Mic,
-                                        28.0,
-                                        false,
-                                        "Record voice message",
-                                    )
-                                    .clicked()
+                                } else if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::Mic,
+                                    28.0,
+                                    false,
+                                    "Record voice message",
+                                )
+                                .clicked()
                                 {
                                     start_voice_rec = true;
                                 }
@@ -2798,7 +2967,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         .or_else(|| app.settings.custom_wallpaper_path.clone());
     let wallpaper_dim = app.settings.wallpaper_dim.clamp(0.25, 0.94);
     let show_doodle = app.settings.show_chat_doodle;
-    let msg_font_size = app.settings.font_size_px.clamp(11.0, 18.0);
+    let msg_font_size = if is_mobile {
+        (app.settings.font_size_px + 1.5).clamp(14.5, 19.5)
+    } else {
+        app.settings.font_size_px.clamp(11.0, 18.0)
+    };
     let wallpaper_tex = wallpaper_path
         .as_deref()
         .and_then(|p| app.media_texture(ui.ctx(), p));
@@ -2857,6 +3030,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             let mut action_translate: Option<(u64, String)> = None;
             let mut action_transcribe: Option<(u64, std::path::PathBuf)> = None;
             let mut action_open_emoji_react: Option<u64> = None;
+            let mut action_open_mobile_sheet: Option<u64> = None;
             let multi_select = app.multi_select_mode;
             let selected_ids = app.selected_msg_ids.clone();
             let pinned_msg_id = app
@@ -3262,6 +3436,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         &mut action_translate,
                                         &mut action_transcribe,
                                         &mut action_open_emoji_react,
+                                        &mut action_open_mobile_sheet,
                                         is_mobile,
                                         pinned_msg_id == Some(msg.id),
                                         link_preview,
@@ -3352,7 +3527,7 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 - scroll_out.state.clamped_offset().y)
                 .max(0.0);
             if dist_from_bottom > 160.0 {
-                let fab_size = 38.0;
+                let fab_size = if is_mobile { 44.0 } else { 38.0 };
                 let fab_pos = pos2(
                     (canvas_rect.right() - fab_size - 14.0).max(canvas_rect.left() + 8.0),
                     (canvas_rect.bottom() - fab_size - 14.0).max(canvas_rect.top() + 8.0),
@@ -3461,6 +3636,296 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     crate::desktop_services::open_local_file(std::path::Path::new(&p));
                 } else {
                     app.record_download(&fname, bytes);
+                }
+            }
+            if let Some(mid) = action_open_mobile_sheet {
+                app.mobile_msg_sheet = Some((chat_id, mid));
+            }
+            if is_mobile {
+                if let Some((scid, smid)) = app.mobile_msg_sheet {
+                    if scid == chat_id {
+                        let msg_snap = app
+                            .active_account()
+                            .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                            .and_then(|c| {
+                                let pinned = c.pinned_message_id == Some(smid);
+                                c.messages.iter().find(|m| m.id == smid).map(|m| {
+                                    (
+                                        build_quoted_reply(m),
+                                        m.outgoing,
+                                        m.body.clone(),
+                                        !m.body.trim().is_empty(),
+                                        m.media_path.is_some(),
+                                        m.translated_body.is_none(),
+                                        m.starred,
+                                        pinned,
+                                    )
+                                })
+                            });
+                        if let Some((
+                            quoted,
+                            is_out,
+                            body_txt,
+                            has_body,
+                            has_media,
+                            can_translate,
+                            is_starred,
+                            is_pinned_msg,
+                        )) = msg_snap
+                        {
+                            let is_deleted = body_txt == "You deleted this message"
+                                || body_txt == "This message was deleted";
+                            let screen = ui.ctx().content_rect();
+                            let scrim_resp =
+                                egui::Area::new(egui::Id::unique("mobile-msg-sheet-scrim"))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(screen.min)
+                                    .show(ui.ctx(), |ui| {
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(screen.size(), Sense::click());
+                                        ui.painter().rect_filled(
+                                            r,
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                                        );
+                                        resp
+                                    })
+                                    .inner;
+                            if scrim_resp.clicked() {
+                                app.mobile_msg_sheet = None;
+                            }
+
+                            let (_, safe_bottom) =
+                                crate::android_bridge::safe_insets_dp(ui.ctx().pixels_per_point());
+                            let sheet_w = (screen.width() - 16.0).clamp(260.0, 460.0);
+                            let mut close_sheet = false;
+                            egui::Area::new(egui::Id::unique("mobile-msg-sheet-card"))
+                                .order(egui::Order::Foreground)
+                                .anchor(
+                                    egui::Align2::CENTER_BOTTOM,
+                                    vec2(0.0, -(safe_bottom + 8.0)),
+                                )
+                                .show(ui.ctx(), |ui| {
+                                    Frame::new()
+                                        .fill(palette.overlay)
+                                        .stroke(Stroke::new(1.0, palette.outline_strong))
+                                        .corner_radius(CornerRadius::same(22))
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(sheet_w - 28.0);
+                                            ui.vertical_centered(|ui| {
+                                                let (hr, _) = ui.allocate_exact_size(
+                                                    vec2(38.0, 6.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_center_size(
+                                                        hr.center(),
+                                                        vec2(36.0, 4.0),
+                                                    ),
+                                                    CornerRadius::same(2),
+                                                    palette.outline_strong,
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+
+                                            // Quick Emoji Reaction Strip
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                for (emoji, label) in [
+                                                    ("👍", "Thumbs up"),
+                                                    ("❤️", "Love"),
+                                                    ("😂", "Haha"),
+                                                    ("😮", "Wow"),
+                                                    ("😢", "Sad"),
+                                                    ("🙏", "Thanks"),
+                                                    ("🔥", "Fire"),
+                                                ] {
+                                                    if crate::emoji::emoji_button(
+                                                        ui,
+                                                        emoji,
+                                                        38.0,
+                                                        palette.surface,
+                                                        palette.surface_hover,
+                                                        Color32::TRANSPARENT,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action_react =
+                                                            Some((smid, emoji.to_owned()));
+                                                        close_sheet = true;
+                                                    }
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("+")
+                                                                .size(18.0)
+                                                                .strong()
+                                                                .color(palette.text),
+                                                        )
+                                                        .min_size(vec2(38.0, 38.0))
+                                                        .fill(palette.surface)
+                                                        .corner_radius(CornerRadius::same(10)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action_open_emoji_react = Some(smid);
+                                                    close_sheet = true;
+                                                }
+                                            });
+
+                                            ui.add_space(8.0);
+                                            ui.separator();
+                                            ui.add_space(8.0);
+
+                                            let col_w =
+                                                ((ui.available_width() - 8.0) * 0.5).max(110.0);
+                                            let mut items: Vec<(u8, &str, Color32)> =
+                                                vec![(0, "Reply", palette.text)];
+                                            if (has_body || has_media) && !is_deleted {
+                                                items.push((1, "Forward", palette.text));
+                                            }
+                                            if has_body {
+                                                items.push((2, "Copy Text", palette.text));
+                                            }
+                                            if has_body && can_translate {
+                                                items.push((3, "Translate", palette.text));
+                                            }
+                                            if is_out && has_body && !is_deleted {
+                                                items.push((4, "Edit Message", palette.text));
+                                            }
+                                            items.push((
+                                                5,
+                                                if is_starred { "Unstar" } else { "Star" },
+                                                palette.text,
+                                            ));
+                                            items.push((
+                                                6,
+                                                if is_pinned_msg { "Unpin" } else { "Pin to Top" },
+                                                palette.text,
+                                            ));
+                                            items.push((7, "Select", palette.text));
+                                            if is_out && is_group {
+                                                items.push((8, "Message Info", palette.text));
+                                            }
+                                            items.push((9, "Delete for Me", palette.warning));
+                                            if is_out && !is_deleted {
+                                                items.push((10, "Delete Everyone", palette.danger));
+                                            }
+
+                                            egui::Grid::new("mobile-msg-actions-grid")
+                                                .num_columns(2)
+                                                .spacing(vec2(8.0, 8.0))
+                                                .show(ui, |ui| {
+                                                    for (idx, (aid, lbl, col)) in
+                                                        items.into_iter().enumerate()
+                                                    {
+                                                        if ui
+                                                            .add_sized(
+                                                                vec2(col_w, 42.0),
+                                                                egui::Button::new(
+                                                                    RichText::new(lbl)
+                                                                        .size(14.0)
+                                                                        .color(col),
+                                                                )
+                                                                .fill(palette.surface)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    12,
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            match aid {
+                                                                0 => {
+                                                                    action_reply =
+                                                                        Some(quoted.clone())
+                                                                }
+                                                                1 => action_forward = Some(smid),
+                                                                2 => {
+                                                                    action_copy =
+                                                                        Some(body_txt.clone())
+                                                                }
+                                                                3 => {
+                                                                    action_translate = Some((
+                                                                        smid,
+                                                                        body_txt.clone(),
+                                                                    ))
+                                                                }
+                                                                4 => {
+                                                                    action_edit = Some((
+                                                                        smid,
+                                                                        body_txt.clone(),
+                                                                    ))
+                                                                }
+                                                                5 => action_star = Some(smid),
+                                                                6 => action_pin_msg = Some(smid),
+                                                                7 => {
+                                                                    action_toggle_select =
+                                                                        Some(smid)
+                                                                }
+                                                                8 => action_msg_info = Some(smid),
+                                                                9 => {
+                                                                    action_delete =
+                                                                        Some((smid, false))
+                                                                }
+                                                                10 => {
+                                                                    action_delete =
+                                                                        Some((smid, true))
+                                                                }
+                                                                _ => {}
+                                                            }
+                                                            close_sheet = true;
+                                                        }
+                                                        if (idx + 1) % 2 == 0 {
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                });
+
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new("Remind:")
+                                                        .size(12.5)
+                                                        .color(palette.secondary),
+                                                );
+                                                let now_utc = chrono::Utc::now().timestamp();
+                                                for (lbl, ts) in [
+                                                    ("15m", now_utc + 15 * 60),
+                                                    ("1h", now_utc + 3600),
+                                                    ("3h", now_utc + 3 * 3600),
+                                                    ("9 AM", tomorrow_at_9am_secs()),
+                                                ] {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(lbl)
+                                                                    .size(12.5)
+                                                                    .color(palette.accent),
+                                                            )
+                                                            .min_size(vec2(54.0, 34.0))
+                                                            .fill(palette.surface)
+                                                            .corner_radius(CornerRadius::same(10)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        action_remind = Some((smid, ts));
+                                                        close_sheet = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                });
+                            if close_sheet {
+                                app.mobile_msg_sheet = None;
+                            }
+                        } else {
+                            app.mobile_msg_sheet = None;
+                        }
+                    }
                 }
             }
             if let Some(mid) = action_open_lightbox {
@@ -3710,6 +4175,7 @@ fn render_message_row(
     action_translate: &mut Option<(u64, String)>,
     action_transcribe: &mut Option<(u64, std::path::PathBuf)>,
     action_open_emoji_react: &mut Option<u64>,
+    action_open_mobile_sheet: &mut Option<u64>,
     is_mobile: bool,
     is_pinned_msg: bool,
     link_preview: Option<&crate::desktop_services::LinkPreview>,
@@ -3870,10 +4336,12 @@ fn render_message_row(
                         }
                     };
 
+                    let max_media_w = (max_w - 14.0).clamp(150.0, 276.0);
+                    let max_media_h = (max_media_w * 0.92).clamp(140.0, 250.0);
                     if let Some(tex) = media_tex {
                         let tsize = tex.size_vec2();
-                        let scale = (276.0 / tsize.x.max(1.0))
-                            .min(250.0 / tsize.y.max(1.0))
+                        let scale = (max_media_w / tsize.x.max(1.0))
+                            .min(max_media_h / tsize.y.max(1.0))
                             .min(1.0);
                         let disp = vec2(
                             (tsize.x * scale).max(110.0),
@@ -3931,7 +4399,8 @@ fn render_message_row(
                         }
                         media_click_resp = Some(resp);
                     } else {
-                        let (mr, resp) = ui.allocate_exact_size(vec2(236.0, 96.0), Sense::click());
+                        let (mr, resp) =
+                            ui.allocate_exact_size(vec2(max_media_w.min(236.0), 96.0), Sense::click());
                         ui.painter().rect_filled(
                             mr,
                             CornerRadius::same(6),
@@ -4185,12 +4654,14 @@ fn render_message_row(
                         // Document Attachment Card
                         if let Some(att) = &msg.attachment {
                             let card_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 52);
+                            let doc_w = (max_w - 28.0).clamp(170.0, 250.0);
                             Frame::new()
                                 .fill(card_bg)
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
-                                    ui.set_min_width(240.0);
+                                    ui.set_min_width(doc_w);
+                                    ui.set_max_width(doc_w);
                                     ui.horizontal(|ui| {
                                         let (ic_r, _) =
                                             ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
@@ -4205,20 +4676,28 @@ fn render_message_row(
                                             Icon::FileDoc,
                                             palette.accent,
                                         );
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.label(
-                                                RichText::new(&att.filename)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(palette.text),
-                                            );
-                                            ui.label(
-                                                RichText::new(&att.meta)
-                                                    .size(11.0)
-                                                    .color(palette.secondary),
-                                            );
-                                        });
+                                        let text_w = (doc_w - 72.0).max(90.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(text_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_max_width(text_w);
+                                                ui.style_mut().wrap_mode =
+                                                    Some(egui::TextWrapMode::Wrap);
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.label(
+                                                    RichText::new(&att.filename)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(palette.text),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&att.meta)
+                                                        .size(11.0)
+                                                        .color(palette.secondary),
+                                                );
+                                            },
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -4277,7 +4756,8 @@ fn render_message_row(
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let bar_count = vn.bars.len().max(1);
-                                    let wave_w = (bar_count as f32 * 6.0).min(210.0);
+                                    let wave_w = (bar_count as f32 * 6.0)
+                                        .min((max_w - 78.0).clamp(100.0, 210.0));
                                     let (wave_r, wave_resp) =
                                         ui.allocate_exact_size(vec2(wave_w, 22.0), Sense::click());
                                     if wave_resp.hovered() {
@@ -4891,203 +5371,6 @@ fn render_message_row(
             }
         }
 
-        let btn_rect = if msg.outgoing {
-            egui::Rect::from_min_size(
-                pos2(bubble_rect.left() - 28.0, bubble_rect.top() + 3.0),
-                vec2(24.0, 24.0),
-            )
-        } else {
-            egui::Rect::from_min_size(
-                pos2(bubble_rect.right() + 4.0, bubble_rect.top() + 3.0),
-                vec2(24.0, 24.0),
-            )
-        };
-        let hover_zone = bubble_rect.union(btn_rect).expand(6.0);
-        let pointer_near = ui
-            .ctx()
-            .pointer_hover_pos()
-            .is_some_and(|p| hover_zone.contains(p));
-        let menu_btn_resp = ui.interact(
-            btn_rect,
-            ui.scope_id().with(("msg-more-btn", msg.id)),
-            Sense::click(),
-        );
-        let menu_is_open = egui::Popup::is_id_open(ui.ctx(), menu_btn_resp.id.with("popup"));
-        if pointer_near || menu_is_open {
-            let bg = if menu_btn_resp.hovered() || menu_is_open {
-                palette.surface_active
-            } else {
-                palette.surface
-            };
-            ui.painter()
-                .circle_filled(btn_rect.center(), 11.5, bg);
-            ui.painter().circle_stroke(
-                btn_rect.center(),
-                11.5,
-                Stroke::new(1.0, palette.outline_strong),
-            );
-            paint_icon(
-                ui.painter(),
-                btn_rect.shrink(4.0),
-                Icon::MoreDots,
-                if menu_btn_resp.hovered() || menu_is_open {
-                    palette.accent
-                } else {
-                    palette.secondary
-                },
-            );
-        }
-
-        let mut render_msg_menu = |ui: &mut Ui| {
-            ui.set_min_width(222.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (emoji, label) in [
-                    ("👍", "Thumbs up"),
-                    ("❤️", "Love"),
-                    ("😂", "Haha"),
-                    ("😮", "Wow"),
-                    ("😢", "Sad"),
-                    ("🙏", "Thanks"),
-                    ("🔥", "Fire"),
-                ] {
-                    if crate::emoji::emoji_button(
-                        ui,
-                        emoji,
-                        27.0,
-                        palette.surface,
-                        palette.surface_hover,
-                        Color32::TRANSPARENT,
-                        label,
-                    )
-                    .clicked()
-                    {
-                        *action_react = Some((msg.id, emoji.to_owned()));
-                        ui.close();
-                    }
-                }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").size(14.0).strong().color(palette.text))
-                            .min_size(vec2(27.0, 27.0))
-                            .fill(palette.surface)
-                            .corner_radius(CornerRadius::same(7)),
-                    )
-                    .on_hover_text("Pick any emoji reaction")
-                    .clicked()
-                {
-                    *action_open_emoji_react = Some(msg.id);
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if ui.button("Reply").clicked() {
-                *action_reply = Some(build_quoted_reply(msg));
-                ui.close();
-            }
-            if (!msg.body.trim().is_empty() || msg.media_path.is_some())
-                && msg.body != "You deleted this message"
-                && msg.body != "This message was deleted"
-                && ui.button("Forward").clicked()
-            {
-                *action_forward = Some(msg.id);
-                ui.close();
-            }
-            if !msg.body.trim().is_empty() && ui.button("Copy text").clicked() {
-                *action_copy = Some(msg.body.clone());
-                ui.close();
-            }
-            if !msg.body.trim().is_empty()
-                && msg.translated_body.is_none()
-                && ui.button("Translate").clicked()
-            {
-                *action_translate = Some((msg.id, msg.body.clone()));
-                ui.close();
-            }
-            if msg.outgoing
-                && !msg.body.trim().is_empty()
-                && msg.body != "You deleted this message"
-                && ui.button("Edit message").clicked()
-            {
-                *action_edit = Some((msg.id, msg.body.clone()));
-                ui.close();
-            }
-            if ui
-                .button(if msg.starred {
-                    "Unstar message"
-                } else {
-                    "Star message"
-                })
-                .clicked()
-            {
-                *action_star = Some(msg.id);
-                ui.close();
-            }
-            if ui
-                .button(if is_pinned_msg {
-                    "Unpin message"
-                } else {
-                    "Pin to top"
-                })
-                .clicked()
-            {
-                *action_pin_msg = Some(msg.id);
-                ui.close();
-            }
-            if ui.button("Select messages").clicked() {
-                *action_toggle_select = Some(msg.id);
-                ui.close();
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.label(RichText::new("Remind:").size(11.0).color(palette.secondary));
-                let now_utc = chrono::Utc::now().timestamp();
-                for (lbl, ts) in [
-                    ("15m", now_utc + 15 * 60),
-                    ("1h", now_utc + 3600),
-                    ("3h", now_utc + 3 * 3600),
-                    ("9 AM", tomorrow_at_9am_secs()),
-                ] {
-                    if ui
-                        .small_button(RichText::new(lbl).size(10.5).color(palette.accent))
-                        .clicked()
-                    {
-                        *action_remind = Some((msg.id, ts));
-                        ui.close();
-                    }
-                }
-            });
-            if msg.outgoing && is_group && ui.button("Message Info").clicked() {
-                *action_msg_info = Some(msg.id);
-                ui.close();
-            }
-            ui.separator();
-            if msg.outgoing
-                && msg.body != "You deleted this message"
-                && ui
-                    .button(RichText::new("Delete for everyone").color(palette.danger))
-                    .clicked()
-            {
-                *action_delete = Some((msg.id, true));
-                ui.close();
-            }
-            if ui
-                .button(RichText::new("Delete for me").color(palette.warning))
-                .clicked()
-            {
-                *action_delete = Some((msg.id, false));
-                ui.close();
-            }
-        };
-
-        if let Some(mresp) = &media_click_resp {
-            mresp.context_menu(&mut render_msg_menu);
-        }
-        if let Some(tresp) = &text_bubble_interact {
-            tresp.context_menu(&mut render_msg_menu);
-        }
-        let popup_id = menu_btn_resp.id.with("popup");
-        let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
         let double_replied = double_click_to_reply
             && !multi_select
             && !link_or_contact_clicked
@@ -5097,21 +5380,294 @@ fn render_message_row(
                 || media_click_resp
                     .as_ref()
                     .is_some_and(|r| r.double_clicked()));
-        egui::Popup::menu(&menu_btn_resp)
-            .id(popup_id)
-            .show(&mut render_msg_menu);
         if double_replied {
             *action_reply = Some(build_quoted_reply(msg));
-            egui::Popup::close_id(ui.ctx(), popup_id);
         }
-        if is_mobile
-            && !multi_select
-            && !link_or_contact_clicked
-            && !double_replied
-            && !was_open
-            && text_bubble_interact.as_ref().is_some_and(|r| r.clicked())
-        {
-            egui::Popup::open_id(ui.ctx(), popup_id);
+
+        let mut swipe_replied = false;
+        if is_mobile && !multi_select && !link_or_contact_clicked && bubble_rect.width() > 4.0 {
+            let swipe_id = ui.scope_id().with("mob-bubble-swipe");
+            let (primary_down, primary_released, press_origin, latest_pos) = ui.ctx().input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos(),
+                )
+            });
+            if primary_down {
+                if let (Some(start), Some(cur)) = (press_origin, latest_pos) {
+                    if start.x > 36.0 && bubble_rect.contains(start) {
+                        let dx = cur.x - start.x;
+                        let dy = (cur.y - start.y).abs();
+                        if dx >= 14.0 && dx > dy * 1.35 {
+                            let progress = ((dx - 14.0) / 38.0).clamp(0.0, 1.0);
+                            let ind_x = (bubble_rect.left() - 18.0).max(20.0);
+                            let ind_c = pos2(ind_x, bubble_rect.center().y);
+                            let alpha = (progress * 230.0) as u8;
+                            let bg = if dx >= 52.0 {
+                                palette.accent
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    palette.surface_active.r(),
+                                    palette.surface_active.g(),
+                                    palette.surface_active.b(),
+                                    alpha.max(80),
+                                )
+                            };
+                            let fg = if dx >= 52.0 {
+                                palette.on_accent
+                            } else {
+                                palette.accent
+                            };
+                            ui.painter().circle_filled(ind_c, 12.0, bg);
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(ind_c, vec2(12.0, 12.0)),
+                                Icon::ArrowLeft,
+                                fg,
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(swipe_id, Some((msg.id, dx >= 52.0)));
+                            });
+                        }
+                    }
+                }
+            }
+            if primary_released {
+                let recorded: Option<(u64, bool)> =
+                    ui.ctx().data(|d| d.get_temp(swipe_id)).flatten();
+                if let Some((mid, triggered)) = recorded {
+                    if mid == msg.id && triggered {
+                        *action_reply = Some(build_quoted_reply(msg));
+                        swipe_replied = true;
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp::<Option<(u64, bool)>>(swipe_id, None);
+                        });
+                    }
+                }
+            }
+        }
+
+        if is_mobile {
+            if !multi_select
+                && !link_or_contact_clicked
+                && !double_replied
+                && !swipe_replied
+                && (text_bubble_interact
+                    .as_ref()
+                    .is_some_and(|r| r.clicked() || r.secondary_clicked())
+                    || media_click_resp
+                        .as_ref()
+                        .is_some_and(|r| r.secondary_clicked()))
+            {
+                *action_open_mobile_sheet = Some(msg.id);
+            }
+        } else {
+            let btn_rect = if msg.outgoing {
+                egui::Rect::from_min_size(
+                    pos2(bubble_rect.left() - 28.0, bubble_rect.top() + 3.0),
+                    vec2(24.0, 24.0),
+                )
+            } else {
+                egui::Rect::from_min_size(
+                    pos2(bubble_rect.right() + 4.0, bubble_rect.top() + 3.0),
+                    vec2(24.0, 24.0),
+                )
+            };
+            let hover_zone = bubble_rect.union(btn_rect).expand(6.0);
+            let pointer_near = ui
+                .ctx()
+                .pointer_hover_pos()
+                .is_some_and(|p| hover_zone.contains(p));
+            let menu_btn_resp = ui.interact(
+                btn_rect,
+                ui.scope_id().with(("msg-more-btn", msg.id)),
+                Sense::click(),
+            );
+            let menu_is_open = egui::Popup::is_id_open(ui.ctx(), menu_btn_resp.id.with("popup"));
+            if pointer_near || menu_is_open {
+                let bg = if menu_btn_resp.hovered() || menu_is_open {
+                    palette.surface_active
+                } else {
+                    palette.surface
+                };
+                ui.painter()
+                    .circle_filled(btn_rect.center(), 11.5, bg);
+                ui.painter().circle_stroke(
+                    btn_rect.center(),
+                    11.5,
+                    Stroke::new(1.0, palette.outline_strong),
+                );
+                paint_icon(
+                    ui.painter(),
+                    btn_rect.shrink(4.0),
+                    Icon::MoreDots,
+                    if menu_btn_resp.hovered() || menu_is_open {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    },
+                );
+            }
+
+            let mut render_msg_menu = |ui: &mut Ui| {
+                ui.set_min_width(222.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (emoji, label) in [
+                        ("👍", "Thumbs up"),
+                        ("❤️", "Love"),
+                        ("😂", "Haha"),
+                        ("😮", "Wow"),
+                        ("😢", "Sad"),
+                        ("🙏", "Thanks"),
+                        ("🔥", "Fire"),
+                    ] {
+                        if crate::emoji::emoji_button(
+                            ui,
+                            emoji,
+                            27.0,
+                            palette.surface,
+                            palette.surface_hover,
+                            Color32::TRANSPARENT,
+                            label,
+                        )
+                        .clicked()
+                        {
+                            *action_react = Some((msg.id, emoji.to_owned()));
+                            ui.close();
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+").size(14.0).strong().color(palette.text),
+                            )
+                            .min_size(vec2(27.0, 27.0))
+                            .fill(palette.surface)
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .on_hover_text("Pick any emoji reaction")
+                        .clicked()
+                    {
+                        *action_open_emoji_react = Some(msg.id);
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui.button("Reply").clicked() {
+                    *action_reply = Some(build_quoted_reply(msg));
+                    ui.close();
+                }
+                if (!msg.body.trim().is_empty() || msg.media_path.is_some())
+                    && msg.body != "You deleted this message"
+                    && msg.body != "This message was deleted"
+                    && ui.button("Forward").clicked()
+                {
+                    *action_forward = Some(msg.id);
+                    ui.close();
+                }
+                if !msg.body.trim().is_empty() && ui.button("Copy text").clicked() {
+                    *action_copy = Some(msg.body.clone());
+                    ui.close();
+                }
+                if !msg.body.trim().is_empty()
+                    && msg.translated_body.is_none()
+                    && ui.button("Translate").clicked()
+                {
+                    *action_translate = Some((msg.id, msg.body.clone()));
+                    ui.close();
+                }
+                if msg.outgoing
+                    && !msg.body.trim().is_empty()
+                    && msg.body != "You deleted this message"
+                    && ui.button("Edit message").clicked()
+                {
+                    *action_edit = Some((msg.id, msg.body.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button(if msg.starred {
+                        "Unstar message"
+                    } else {
+                        "Star message"
+                    })
+                    .clicked()
+                {
+                    *action_star = Some(msg.id);
+                    ui.close();
+                }
+                if ui
+                    .button(if is_pinned_msg {
+                        "Unpin message"
+                    } else {
+                        "Pin to top"
+                    })
+                    .clicked()
+                {
+                    *action_pin_msg = Some(msg.id);
+                    ui.close();
+                }
+                if ui.button("Select messages").clicked() {
+                    *action_toggle_select = Some(msg.id);
+                    ui.close();
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(RichText::new("Remind:").size(11.0).color(palette.secondary));
+                    let now_utc = chrono::Utc::now().timestamp();
+                    for (lbl, ts) in [
+                        ("15m", now_utc + 15 * 60),
+                        ("1h", now_utc + 3600),
+                        ("3h", now_utc + 3 * 3600),
+                        ("9 AM", tomorrow_at_9am_secs()),
+                    ] {
+                        if ui
+                            .small_button(RichText::new(lbl).size(10.5).color(palette.accent))
+                            .clicked()
+                        {
+                            *action_remind = Some((msg.id, ts));
+                            ui.close();
+                        }
+                    }
+                });
+                if msg.outgoing && is_group && ui.button("Message Info").clicked() {
+                    *action_msg_info = Some(msg.id);
+                    ui.close();
+                }
+                ui.separator();
+                if msg.outgoing
+                    && msg.body != "You deleted this message"
+                    && ui
+                        .button(RichText::new("Delete for everyone").color(palette.danger))
+                        .clicked()
+                {
+                    *action_delete = Some((msg.id, true));
+                    ui.close();
+                }
+                if ui
+                    .button(RichText::new("Delete for me").color(palette.warning))
+                    .clicked()
+                {
+                    *action_delete = Some((msg.id, false));
+                    ui.close();
+                }
+            };
+
+            if let Some(mresp) = &media_click_resp {
+                mresp.context_menu(&mut render_msg_menu);
+            }
+            if let Some(tresp) = &text_bubble_interact {
+                tresp.context_menu(&mut render_msg_menu);
+            }
+            let popup_id = menu_btn_resp.id.with("popup");
+            egui::Popup::menu(&menu_btn_resp)
+                .id(popup_id)
+                .show(&mut render_msg_menu);
+            if double_replied {
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
         }
 
         // Compact Floating Reaction Pill tucked right below the bubble's corner
@@ -5684,7 +6240,13 @@ fn show_no_accounts_pane(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) 
         .show(ui, |ui| {
             let canvas = ui.max_rect();
             paint_doodle_wallpaper(ui.painter(), canvas, palette.doodle);
-            let card_rect = egui::Rect::from_center_size(canvas.center(), vec2(380.0, 220.0));
+            let card_rect = egui::Rect::from_center_size(
+                canvas.center(),
+                vec2(
+                    (canvas.width() - 28.0).clamp(240.0, 380.0),
+                    (canvas.height() - 28.0).clamp(180.0, 260.0),
+                ),
+            );
             ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
                 Frame::new()
                     .fill(palette.panel)
@@ -5891,7 +6453,7 @@ fn show_contact_info_panel(
             let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
             ui.horizontal(|ui| {
                 if is_mobile {
-                    if icon_button(ui, palette, Icon::ArrowLeft, 28.0, false, "Back to chat")
+                    if icon_button(ui, palette, Icon::ArrowLeft, 40.0, false, "Back to chat")
                         .clicked()
                     {
                         close_panel = true;
@@ -5904,7 +6466,7 @@ fn show_contact_info_panel(
                     } else {
                         "Contact Info"
                     })
-                    .size(if is_mobile { 17.5 } else { 15.0 })
+                    .size(if is_mobile { 18.5 } else { 15.0 })
                     .strong()
                     .color(palette.text),
                 );
@@ -5914,8 +6476,15 @@ fn show_contact_info_panel(
                     {
                         close_panel = true;
                     }
-                    if icon_button(ui, palette, Icon::Refresh, 26.0, false, "Refresh contact info")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        palette,
+                        Icon::Refresh,
+                        if is_mobile { 36.0 } else { 26.0 },
+                        false,
+                        "Refresh contact info",
+                    )
+                    .clicked()
                     {
                         refresh = true;
                     }
@@ -6252,12 +6821,45 @@ fn show_contact_info_panel(
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            ui.add(
+                                TextEdit::singleline(&mut app.contact_info_gallery_query)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Filter media, files & links…"),
+                            );
+                            ui.add_space(6.0);
+                            let gq = app.contact_info_gallery_query.trim().to_lowercase();
+                            let filtered_media: Vec<_> = shared_media
+                                .iter()
+                                .filter(|(_, p, is_vid)| {
+                                    gq.is_empty()
+                                        || p.as_deref()
+                                            .is_some_and(|s| s.to_lowercase().contains(&gq))
+                                        || (*is_vid && ("video".contains(&gq) || "mp4".contains(&gq)))
+                                        || (!*is_vid && ("photo".contains(&gq) || "image".contains(&gq)))
+                                })
+                                .collect();
+                            let filtered_files: Vec<_> = shared_files
+                                .iter()
+                                .filter(|(_, _, _, fname, meta, _, _)| {
+                                    gq.is_empty()
+                                        || fname.to_lowercase().contains(&gq)
+                                        || meta.to_lowercase().contains(&gq)
+                                })
+                                .collect();
+                            let filtered_links: Vec<_> = shared_links
+                                .iter()
+                                .filter(|(url, sender, _)| {
+                                    gq.is_empty()
+                                        || url.to_lowercase().contains(&gq)
+                                        || sender.to_lowercase().contains(&gq)
+                                })
+                                .collect();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let tabs = [
-                                    (0u8, format!("Media ({})", shared_media.len())),
-                                    (1u8, format!("Files ({})", shared_files.len())),
-                                    (2u8, format!("Links ({})", shared_links.len())),
+                                    (0u8, format!("Media ({})", filtered_media.len())),
+                                    (1u8, format!("Files ({})", filtered_files.len())),
+                                    (2u8, format!("Links ({})", filtered_links.len())),
                                 ];
                                 for (idx, label) in tabs {
                                     let active = app.contact_info_tab == idx;
@@ -6290,7 +6892,7 @@ fn show_contact_info_panel(
                             ui.add_space(8.0);
                             match app.contact_info_tab {
                                 0 => {
-                                    if shared_media.is_empty() {
+                                    if filtered_media.is_empty() {
                                         ui.label(
                                             RichText::new("No shared photos or videos yet")
                                                 .size(11.5)
@@ -6302,7 +6904,7 @@ fn show_contact_info_panel(
                                         let cell = ((ui.available_width() - gap * (cols as f32 - 1.0))
                                             / cols as f32)
                                             .clamp(56.0, 88.0);
-                                        for chunk in shared_media.iter().take(24).collect::<Vec<_>>().chunks(cols) {
+                                        for chunk in filtered_media.iter().take(24).copied().collect::<Vec<_>>().chunks(cols) {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = gap;
                                                 for (mid, _, is_vid) in chunk.iter().copied() {
@@ -6384,7 +6986,7 @@ fn show_contact_info_panel(
                                     }
                                 }
                                 1 => {
-                                    if shared_files.is_empty() {
+                                    if filtered_files.is_empty() {
                                         ui.label(
                                             RichText::new("No shared documents yet")
                                                 .size(11.5)
@@ -6392,7 +6994,7 @@ fn show_contact_info_panel(
                                         );
                                     } else {
                                         for (wa_id, spec, path, fname, meta, bytes, ts) in
-                                            shared_files.iter().take(20)
+                                            filtered_files.iter().take(20)
                                         {
                                             let row_resp = Frame::new()
                                                 .fill(palette.panel)
@@ -6412,12 +7014,18 @@ fn show_contact_info_panel(
                                                             palette.accent,
                                                         );
                                                         ui.vertical(|ui| {
+                                                            ui.set_max_width(
+                                                                (ui.available_width() - 6.0).max(60.0),
+                                                            );
                                                             ui.spacing_mut().item_spacing.y = 1.0;
-                                                            ui.label(
-                                                                RichText::new(fname)
-                                                                    .size(11.8)
-                                                                    .strong()
-                                                                    .color(palette.text),
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(fname)
+                                                                        .size(11.8)
+                                                                        .strong()
+                                                                        .color(palette.text),
+                                                                )
+                                                                .wrap(),
                                                             );
                                                             ui.label(
                                                                 RichText::new(format!(
@@ -6450,49 +7058,88 @@ fn show_contact_info_panel(
                                     }
                                 }
                                 _ => {
-                                    if shared_links.is_empty() {
+                                    if filtered_links.is_empty() {
                                         ui.label(
                                             RichText::new("No shared links yet")
                                                 .size(11.5)
                                                 .color(palette.dim),
                                         );
                                     } else {
-                                        for (url, sender, ts) in shared_links.iter().take(25) {
-                                            let short_url: String = if url.chars().count() > 38 {
-                                                format!("{}…", url.chars().take(37).collect::<String>())
+                                        for (url, sender, ts) in filtered_links.iter().take(25) {
+                                            let short_url: String = if url.chars().count() > 34 {
+                                                format!("{}…", url.chars().take(33).collect::<String>())
                                             } else {
                                                 url.clone()
                                             };
-                                            let row_resp = Frame::new()
+                                            let mut copied = false;
+                                            let mut open_clicked = false;
+                                            Frame::new()
                                                 .fill(palette.panel)
                                                 .corner_radius(CornerRadius::same(7))
                                                 .inner_margin(Margin::symmetric(8, 6))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
-                                                    ui.vertical(|ui| {
-                                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                                        ui.label(
-                                                            RichText::new(short_url)
-                                                                .size(11.5)
-                                                                .underline()
-                                                                .color(palette.link),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(format!("{sender} · {ts}"))
-                                                                .size(10.2)
-                                                                .color(palette.dim),
+                                                    ui.horizontal(|ui| {
+                                                        let text_resp = ui
+                                                            .vertical(|ui| {
+                                                                ui.set_max_width(
+                                                                    (ui.available_width() - 52.0)
+                                                                        .max(70.0),
+                                                                );
+                                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                                ui.label(
+                                                                    RichText::new(short_url)
+                                                                        .size(11.5)
+                                                                        .underline()
+                                                                        .color(palette.link),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{sender} · {ts}"
+                                                                    ))
+                                                                    .size(10.2)
+                                                                    .color(palette.dim),
+                                                                );
+                                                            })
+                                                            .response
+                                                            .interact(Sense::click())
+                                                            .on_hover_text(url);
+                                                        if text_resp.hovered() {
+                                                            ui.ctx().set_cursor_icon(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        }
+                                                        if text_resp.clicked() {
+                                                            open_clicked = true;
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("Copy")
+                                                                                .size(10.5)
+                                                                                .color(palette.secondary),
+                                                                        )
+                                                                        .fill(palette.surface)
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(6),
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    copied = true;
+                                                                }
+                                                            },
                                                         );
                                                     });
-                                                })
-                                                .response
-                                                .interact(Sense::click())
-                                                .on_hover_text(url);
-                                            if row_resp.hovered() {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                            }
-                                            if row_resp.clicked() {
+                                                });
+                                            if copied {
+                                                ui.ctx().copy_text(url.clone());
+                                            } else if open_clicked {
                                                 open_url = Some(url.clone());
                                             }
                                             ui.add_space(4.0);
@@ -7166,4 +7813,84 @@ fn parse_custom_hhmm_secs(raw: &str) -> Option<i64> {
         candidate = Local.from_local_datetime(&date.and_time(t)).single()?;
     }
     Some(candidate.timestamp())
+}
+
+fn render_composer_text_edit(
+    ui: &mut Ui,
+    app: &mut ObsidianApp,
+    chat_id: u64,
+    palette: &Palette,
+    input_w: f32,
+    is_mobile: bool,
+    at_mention_state: &Option<(usize, Vec<String>)>,
+) -> (bool, bool) {
+    let enter_to_send = app.settings.enter_to_send;
+    let editing_none = app.editing_message_id.is_none();
+    let mut send_now = false;
+    let mut edit_last_sent_req = false;
+
+    if let Some(c) = app
+        .active_account_mut()
+        .and_then(|a| a.chats.iter_mut().find(|c| c.id == chat_id))
+    {
+        let was_empty_before = c.draft.is_empty();
+        let enter_pressed =
+            enter_to_send && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        let tab_pressed =
+            !cfg!(target_os = "android") && ui.input(|i| i.key_pressed(egui::Key::Tab));
+        let up_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+        let font_sz = if is_mobile { 15.5 } else { 13.5 };
+        let hint = if is_mobile {
+            "Message"
+        } else {
+            "Type a message (or / for snippets)"
+        };
+        let resp = ui.add(
+            TextEdit::multiline(&mut c.draft)
+                .frame(Frame::NONE)
+                .font(FontId::proportional(font_sz))
+                .desired_rows(1)
+                .desired_width(input_w)
+                .hint_text(RichText::new(hint).size(font_sz).color(palette.dim)),
+        );
+        if resp.gained_focus() {
+            crate::android_bridge::sync_ime_text(&c.draft, c.draft.encode_utf16().count());
+        } else if resp.clicked() && resp.has_focus() {
+            crate::android_bridge::ensure_keyboard_visible();
+        }
+        if resp.has_focus() && was_empty_before && editing_none && up_pressed {
+            edit_last_sent_req = true;
+        }
+        if (resp.has_focus() || resp.lost_focus()) && tab_pressed {
+            let trimmed_tab = c.draft.strip_suffix('\t').unwrap_or(&c.draft);
+            let mut completed_tab = false;
+            if let Some((colon_idx, q)) = crate::emoji::extract_colon_shortcode(trimmed_tab) {
+                if let Some(first) = crate::emoji::search_emojis(q, 1).into_iter().next() {
+                    if colon_idx <= c.draft.len() && c.draft.is_char_boundary(colon_idx) {
+                        c.draft
+                            .replace_range(colon_idx.., &format!("{} ", first.emoji));
+                        resp.request_focus();
+                        completed_tab = true;
+                    }
+                }
+            }
+            if !completed_tab {
+                if let Some((at_idx, candidates)) = at_mention_state {
+                    if let Some(first_name) = candidates.first() {
+                        if *at_idx <= c.draft.len() && c.draft.is_char_boundary(*at_idx) {
+                            c.draft.replace_range(*at_idx.., &format!("@{first_name} "));
+                            resp.request_focus();
+                        }
+                    }
+                }
+            }
+        }
+        if resp.has_focus() && enter_pressed {
+            if c.draft.ends_with('\n') {
+                c.draft.pop();
+            }
+            send_now = true;
+        }
+    }
+    (send_now, edit_last_sent_req)
 }

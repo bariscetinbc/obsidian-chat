@@ -2,7 +2,7 @@
 Type=Application
 Name=OnyxHub
 Comment=OnyxHub — darker native multi-account messaging client
-Exec=obsidian-chat
+Exec=onyxhub
 Icon=obsidian-chat
 Categories=Network;InstantMessaging;Chat;
 Terminal=false

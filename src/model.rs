@@ -234,6 +234,20 @@ pub struct AppSettings {
     pub reduce_motion: bool,
     #[serde(default)]
     pub unified_chat: bool,
+    #[serde(default)]
+    pub run_in_background: bool,
+    #[serde(default)]
+    pub bg_permission_dismissed: bool,
+    #[serde(default)]
+    pub biometric_unlock_enabled: bool,
+    #[serde(default)]
+    pub away_reply_enabled: bool,
+    #[serde(default = "default_true")]
+    pub away_reply_only_quiet_hours: bool,
+    #[serde(default = "default_away_reply_message")]
+    pub away_reply_message: String,
+    #[serde(default = "default_true")]
+    pub merge_unified_contacts: bool,
 }
 
 fn default_translate_lang() -> String {
@@ -246,6 +260,10 @@ fn default_enter_to_send() -> bool {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_away_reply_message() -> String {
+    "I'm currently away and will reply as soon as I'm back.".to_owned()
 }
 
 impl Default for AppSettings {
@@ -306,6 +324,13 @@ impl Default for AppSettings {
             double_click_to_reply: true,
             reduce_motion: false,
             unified_chat: false,
+            run_in_background: false,
+            bg_permission_dismissed: false,
+            biometric_unlock_enabled: false,
+            away_reply_enabled: false,
+            away_reply_only_quiet_hours: true,
+            away_reply_message: default_away_reply_message(),
+            merge_unified_contacts: true,
         }
     }
 }
@@ -930,6 +955,12 @@ pub struct PersistedState {
 
 pub fn now_hhmm() -> String {
     Local::now().format("%H:%M").to_string()
+}
+
+pub fn load_state() -> Option<PersistedState> {
+    let path = app_data_dir().join("state.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<PersistedState>(&raw).ok()
 }
 
 pub fn initial_state() -> PersistedState {

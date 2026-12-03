@@ -2,6 +2,20 @@
 
 All notable changes to **OnyxHub** (formerly Obsidian Chat) are documented in this file.
 
+## v2.5.0
+
+### Major Feature Release
+- **Android Inline Reply & Mark Read Notifications**: Reply directly or mark chats as read right from Android notifications (`RemoteInput` + `OnyxNotificationActionReceiver`), handled smoothly both in-app and headlessly in background sync.
+- **Mobile Touch Gestures (Swipe-to-Reply, Archive & Pin)**: Swipe right on any message bubble to quote-reply, and swipe mobile chat rows left to archive or right to pin (safely preserving left-edge back navigation).
+- **Fingerprint & Biometric App Lock**: Unlock OnyxHub with Android device biometrics (`OnyxBiometricHelper` + toggle in Settings -> Privacy & Security) alongside your passcode.
+- **Android Share Sheet Receiver**: Share text, links, images, and files from other Android apps directly into OnyxHub (`ACTION_SEND` + chat picker modal).
+- **Upgraded Shared Media, Files & Links Gallery**: Filter Contact/Group Info media, documents, and URLs with live search, cleanly wrapped document rows, and one-tap link copying.
+- **Automatic Away Replies**: Configure automatic away messages during Quiet Hours (or whenever enabled) with a 30-minute per-chat cooldown for fresh 1-on-1 messages.
+- **Unified Contact Merging, Nicknames & Notes Search**: Deduplicate identical contacts across linked WhatsApp accounts in Unified view with a `+N` badge and header quick-switch pill, plus search across custom nicknames and private notes.
+- **One-Tap In-App Updates**: Download release updates inside Settings -> Diagnostics & About and trigger Android APK installation (via `OnyxFileProvider`) or open desktop packages directly.
+
+---
+
 ## v2.1.0
 
 ### Search Upgrade & 16 New Features

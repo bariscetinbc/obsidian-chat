@@ -255,8 +255,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     Frame::new()
         .fill(palette.window)
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
+            let page_w = ui.available_width();
+            ui.set_max_width(page_w);
             if !app.mobile_settings_in_detail {
                 ui.label(
                     RichText::new("Settings")
@@ -269,12 +271,14 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         .size(12.0)
                         .color(palette.secondary),
                 );
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 ScrollArea::vertical()
                     .id_salt("mobile-settings-menu")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        ui.set_max_width(avail_w);
                         ui.spacing_mut().item_spacing.y = 8.0;
                         for section in SettingsSection::all() {
                             if cfg!(target_os = "android")
@@ -282,13 +286,15 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                             {
                                 continue;
                             }
+                            let inner_w = (avail_w - 28.0).max(180.0);
                             let card = Frame::new()
                                 .fill(palette.panel)
                                 .stroke(Stroke::new(1.0, palette.outline_strong))
                                 .corner_radius(CornerRadius::same(14))
                                 .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
                                     ui.horizontal(|ui| {
                                         let (ic_r, _) = ui
                                             .allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
@@ -304,20 +310,28 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                             palette.accent,
                                         );
                                         ui.add_space(6.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.label(
-                                                RichText::new(section.title())
-                                                    .size(14.5)
-                                                    .strong()
-                                                    .color(palette.text),
-                                            );
-                                            ui.label(
-                                                RichText::new(section.subtitle())
-                                                    .size(11.5)
-                                                    .color(palette.secondary),
-                                            );
-                                        });
+                                        let text_w = (inner_w - 68.0).max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(text_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_max_width(text_w);
+                                                ui.style_mut().wrap_mode =
+                                                    Some(egui::TextWrapMode::Wrap);
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.label(
+                                                    RichText::new(section.title())
+                                                        .size(14.5)
+                                                        .strong()
+                                                        .color(palette.text),
+                                                );
+                                                ui.label(
+                                                    RichText::new(section.subtitle())
+                                                        .size(11.5)
+                                                        .color(palette.secondary),
+                                                );
+                                            },
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -345,7 +359,7 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     });
             } else {
                 ui.horizontal(|ui| {
-                    if icon_button(ui, palette, Icon::ArrowLeft, 30.0, false, "All Settings")
+                    if icon_button(ui, palette, Icon::ArrowLeft, 40.0, false, "All Settings")
                         .clicked()
                     {
                         app.mobile_settings_in_detail = false;
@@ -353,19 +367,21 @@ fn show_mobile(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(app.settings_section.title())
-                            .size(18.5)
+                            .size(19.0)
                             .strong()
                             .color(palette.text),
                     );
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 let section = app.settings_section;
                 ScrollArea::vertical()
                     .id_salt(("mobile-settings-page", section as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 12.0;
+                        let avail_w = ui.available_width();
+                        ui.set_max_width(avail_w);
+                        ui.spacing_mut().item_spacing.y = 10.0;
                         match section {
                             SettingsSection::Accounts => page_accounts(app, ui, palette),
                             SettingsSection::Appearance => page_appearance(app, ui, palette),
@@ -395,14 +411,19 @@ fn section_icon(sec: SettingsSection) -> Icon {
 }
 
 fn settings_card(ui: &mut Ui, palette: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    let pad: i8 = if is_mobile { 12 } else { 16 };
+    let inner_w = (ui.available_width() - (pad as f32) * 2.0 - 2.0).max(160.0);
     Frame::new()
         .fill(palette.panel)
         .stroke(Stroke::new(1.0, palette.outline_strong))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(pad))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.spacing_mut().item_spacing.y = 9.0;
             ui.label(
                 RichText::new(title)
                     .size(14.0)
@@ -421,12 +442,21 @@ fn toggle_row(
     value: &mut bool,
     dirty: &mut bool,
 ) {
+    let row_w = ui.available_width();
+    let text_w = (row_w - 52.0).max(120.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(13.5).color(palette.text));
-            ui.label(RichText::new(desc).size(11.8).color(palette.secondary));
-        });
+        ui.set_width(row_w);
+        ui.allocate_ui_with_layout(
+            vec2(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).size(13.5).color(palette.text));
+                ui.label(RichText::new(desc).size(11.8).color(palette.secondary));
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, palette, value).changed() {
                 *dirty = true;
@@ -520,107 +550,81 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         }
 
         let acc_count = app.accounts.len();
+        let narrow = ui.available_width() < 560.0;
         for (idx, acc) in app.accounts.iter_mut().enumerate() {
             let is_logged_in = logged_in_ids.contains(&acc.id);
+            let acc_id = acc.id;
+            let acc_color = acc.color();
+            let acc_enabled_snap = acc.enabled;
+            let acc_provider = acc.provider;
+            let acc_title = format!("{} · {}", acc.name, acc.provider.short_label());
+            let acc_sub = if acc.provider.is_web_app() {
+                format!(
+                    "{} · {}",
+                    acc.provider.default_host(),
+                    if is_logged_in {
+                        "Signed in"
+                    } else {
+                        "Not signed in"
+                    }
+                )
+            } else {
+                format!("{} · {} chats", acc.phone, acc.chats.len())
+            };
+            let card_inner_w = (ui.available_width() - 24.0).max(160.0);
             Frame::new()
                 .fill(palette.surface)
                 .stroke(Stroke::new(1.0, palette.outline))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (av, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                        crate::theme::paint_provider_badge(
-                            ui.painter(),
-                            av.center(),
-                            14.0,
-                            acc.provider,
-                            acc.color(),
-                            acc.enabled,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    acc.name,
-                                    acc.provider.short_label()
-                                ))
-                                .size(13.5)
-                                .strong()
-                                .color(palette.text),
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    let profile_identity = |ui: &mut Ui, max_text_w: f32| {
+                        ui.horizontal(|ui| {
+                            let (av, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                            crate::theme::paint_provider_badge(
+                                ui.painter(),
+                                av.center(),
+                                14.0,
+                                acc_provider,
+                                acc_color,
+                                acc_enabled_snap,
                             );
-                            let sub = if acc.provider.is_web_app() {
-                                format!(
-                                    "{} · {}",
-                                    acc.provider.default_host(),
-                                    if is_logged_in {
-                                        "Signed in"
-                                    } else {
-                                        "Not signed in"
-                                    }
-                                )
-                            } else {
-                                format!("{} · {} chats", acc.phone, acc.chats.len())
-                            };
-                            ui.label(RichText::new(sub).size(11.5).color(palette.secondary));
+                            ui.allocate_ui_with_layout(
+                                vec2(max_text_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_max_width(max_text_w);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new(&acc_title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(&acc_sub).size(11.5).color(palette.secondary),
+                                    );
+                                },
+                            );
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Delete").size(12.0).color(palette.danger),
-                                    )
-                                    .fill(palette.panel)
-                                    .stroke(Stroke::new(1.0, palette.danger))
-                                    .corner_radius(CornerRadius::same(7)),
-                                )
-                                .clicked()
-                            {
-                                del_id = Some(acc.id);
+                    };
+
+                    if narrow {
+                        profile_identity(ui, (card_inner_w - 44.0).max(120.0));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            ui.label(RichText::new("Enabled").size(11.5).color(palette.dim));
+                            if toggle_switch(ui, palette, &mut acc.enabled).changed() {
+                                changed = true;
                             }
-                            if is_logged_in {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Log Out")
-                                                .size(12.0)
-                                                .color(palette.warning),
-                                        )
-                                        .fill(palette.panel)
-                                        .stroke(Stroke::new(1.0, palette.warning))
-                                        .corner_radius(CornerRadius::same(7)),
-                                    )
-                                    .on_hover_text("Log out and clear all local chats/session data")
-                                    .clicked()
-                                {
-                                    logout_id = Some(acc.id);
-                                }
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                edit_id = Some(acc.id);
-                            }
-                            if acc_count > 1 {
-                                if ui
-                                    .add_enabled(
-                                        idx + 1 < acc_count,
-                                        egui::Button::new(RichText::new("Down").size(11.0)),
-                                    )
-                                    .on_hover_text("Move account down in left rail")
-                                    .clicked()
-                                {
-                                    move_req = Some((idx, idx + 1));
-                                }
-                                if ui
-                                    .add_enabled(
-                                        idx > 0,
-                                        egui::Button::new(RichText::new("Up").size(11.0)),
-                                    )
-                                    .on_hover_text("Move account up in left rail")
-                                    .clicked()
-                                {
-                                    move_req = Some((idx, idx - 1));
-                                }
+                            ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
+                            if toggle_switch(ui, palette, &mut acc.muted).changed() {
+                                changed = true;
                             }
                             ui.label(RichText::new("Tone").size(11.5).color(palette.dim));
                             if ui
@@ -644,17 +648,205 @@ fn page_accounts(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                 crate::desktop_services::play_notification_tone(acc.notify_sound);
                                 changed = true;
                             }
-                            ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
-                            if toggle_switch(ui, palette, &mut acc.muted).changed() {
-                                changed = true;
+                            if acc_count > 1 {
+                                if ui
+                                    .add_enabled(
+                                        idx > 0,
+                                        egui::Button::new(RichText::new("Up").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account up in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx - 1));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        idx + 1 < acc_count,
+                                        egui::Button::new(RichText::new("Down").size(11.0)),
+                                    )
+                                    .on_hover_text("Move account down in left rail")
+                                    .clicked()
+                                {
+                                    move_req = Some((idx, idx + 1));
+                                }
                             }
-                            ui.label(RichText::new("Enabled").size(11.5).color(palette.dim));
-                            if toggle_switch(ui, palette, &mut acc.enabled).changed() {
-                                changed = true;
+                            if ui.small_button("Edit").clicked() {
+                                edit_id = Some(acc_id);
+                            }
+                            if is_logged_in
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Log Out")
+                                                .size(12.0)
+                                                .color(palette.warning),
+                                        )
+                                        .fill(palette.panel)
+                                        .stroke(Stroke::new(1.0, palette.warning))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_text("Log out and clear all local chats/session data")
+                                    .clicked()
+                            {
+                                logout_id = Some(acc_id);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Delete").size(12.0).color(palette.danger),
+                                    )
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(1.0, palette.danger))
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                del_id = Some(acc_id);
                             }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            profile_identity(ui, (card_inner_w * 0.40).max(130.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Delete")
+                                                    .size(12.0)
+                                                    .color(palette.danger),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.danger))
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        del_id = Some(acc_id);
+                                    }
+                                    if is_logged_in
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Log Out")
+                                                        .size(12.0)
+                                                        .color(palette.warning),
+                                                )
+                                                .fill(palette.panel)
+                                                .stroke(Stroke::new(1.0, palette.warning))
+                                                .corner_radius(CornerRadius::same(7)),
+                                            )
+                                            .on_hover_text(
+                                                "Log out and clear all local chats/session data",
+                                            )
+                                            .clicked()
+                                    {
+                                        logout_id = Some(acc_id);
+                                    }
+                                    if ui.small_button("Edit").clicked() {
+                                        edit_id = Some(acc_id);
+                                    }
+                                    if acc_count > 1 {
+                                        if ui
+                                            .add_enabled(
+                                                idx + 1 < acc_count,
+                                                egui::Button::new(RichText::new("Down").size(11.0)),
+                                            )
+                                            .on_hover_text("Move account down in left rail")
+                                            .clicked()
+                                        {
+                                            move_req = Some((idx, idx + 1));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idx > 0,
+                                                egui::Button::new(RichText::new("Up").size(11.0)),
+                                            )
+                                            .on_hover_text("Move account up in left rail")
+                                            .clicked()
+                                        {
+                                            move_req = Some((idx, idx - 1));
+                                        }
+                                    }
+                                    ui.label(RichText::new("Tone").size(11.5).color(palette.dim));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(acc.notify_sound.label())
+                                                    .size(11.0)
+                                                    .color(palette.text),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.outline))
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text(
+                                            "Click to cycle notification sound for this account",
+                                        )
+                                        .clicked()
+                                    {
+                                        let all = crate::model::NotificationTone::all();
+                                        let cur = all
+                                            .iter()
+                                            .position(|&t| t == acc.notify_sound)
+                                            .unwrap_or(0);
+                                        acc.notify_sound = all[(cur + 1) % all.len()];
+                                        crate::desktop_services::play_notification_tone(
+                                            acc.notify_sound,
+                                        );
+                                        changed = true;
+                                    }
+                                    ui.label(RichText::new("Muted").size(11.5).color(palette.dim));
+                                    if toggle_switch(ui, palette, &mut acc.muted).changed() {
+                                        changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new("Enabled").size(11.5).color(palette.dim),
+                                    );
+                                    if toggle_switch(ui, palette, &mut acc.enabled).changed() {
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        });
+                    }
                 });
+        }
+        toggle_row(
+            ui,
+            palette,
+            "Automatic away reply",
+            "Send one automatic reply per chat (30-min cooldown) to new 1-on-1 messages.",
+            &mut app.settings.away_reply_enabled,
+            &mut app.dirty,
+        );
+        if app.settings.away_reply_enabled {
+            toggle_row(
+                ui,
+                palette,
+                "Only reply during Quiet Hours",
+                "Restrict automatic away replies to your configured Quiet Hours window.",
+                &mut app.settings.away_reply_only_quiet_hours,
+                &mut app.dirty,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Away reply message")
+                    .size(12.0)
+                    .color(palette.secondary),
+            );
+            if ui
+                .add(
+                    TextEdit::multiline(&mut app.settings.away_reply_message)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Thanks for reaching out — I'm away right now…"),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
         }
     });
 
@@ -721,6 +913,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     .size(13.0)
                     .color(palette.text),
             );
+            ui.spacing_mut().slider_width = (ui.available_width() - 56.0).clamp(80.0, 220.0);
             if ui
                 .add(Slider::new(&mut app.settings.darkness_depth, 0.0..=1.0).show_value(false))
                 .changed()
@@ -737,9 +930,9 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             );
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.label(RichText::new("Accent color").size(13.0).color(palette.text));
-            ui.add_space(6.0);
             for &preset in crate::theme::AccentPreset::all() {
                 let is_sel = app.settings.accent == preset;
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
@@ -786,6 +979,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         .size(12.5)
                         .color(palette.secondary),
                 );
+                ui.spacing_mut().slider_width = (ui.available_width() - 56.0).clamp(80.0, 220.0);
                 if ui
                     .add(
                         egui::Slider::new(&mut app.settings.wallpaper_dim, 0.30..=0.92)
@@ -818,6 +1012,9 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).clamp(100.0, 240.0);
             if ui
                 .add(
                     egui::Slider::new(&mut app.settings.font_size_px, 11.5..=17.5)
@@ -842,7 +1039,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.dirty,
         );
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Bubble style").size(13.0).color(palette.text));
             for style in [BubbleStyle::Classic, BubbleStyle::Modern] {
                 if ui
@@ -855,14 +1052,20 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
         });
 
-        ui.horizontal(|ui| {
+        let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+        let step: u16 = if is_mobile { 5 } else { 1 };
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Interface zoom")
-                    .size(13.0)
-                    .color(palette.text),
+                RichText::new(if is_mobile {
+                    "Display scale"
+                } else {
+                    "Interface zoom"
+                })
+                .size(13.0)
+                .color(palette.text),
             );
             if ui.small_button(" - ").clicked() {
-                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(1).max(70);
+                app.settings.zoom_percent = app.settings.zoom_percent.saturating_sub(step).max(70);
                 app.dirty = true;
             }
             let zoom_id = egui::Id::unique("settings-zoom-input");
@@ -879,7 +1082,8 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             let resp = ui.add(
                 TextEdit::singleline(&mut buf)
-                    .desired_width(44.0)
+                    .desired_width(56.0)
+                    .align(egui::Align2::CENTER_CENTER)
                     .text_color(palette.accent),
             );
             if resp.changed() {
@@ -902,7 +1106,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             }
             ui.label(RichText::new("%").size(13.0).strong().color(palette.accent));
             if ui.small_button(" + ").clicked() {
-                app.settings.zoom_percent = (app.settings.zoom_percent + 1).min(150);
+                app.settings.zoom_percent = (app.settings.zoom_percent + step).min(150);
                 buf = app.settings.zoom_percent.to_string();
                 last_seen = app.settings.zoom_percent;
                 app.dirty = true;
@@ -919,6 +1123,7 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     });
 
     settings_card(ui, palette, "Layout & Navigation", |ui| {
+        let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
         let mut unified_val = app.settings.unified_chat;
         toggle_row(
             ui,
@@ -931,35 +1136,45 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
         if unified_val != app.settings.unified_chat {
             app.set_unified_chat(unified_val);
         }
+        if !is_mobile {
+            toggle_row(
+                ui,
+                palette,
+                "Show left account rail",
+                "Keep multi-account switcher and quick tools pinned on the far left.",
+                &mut app.settings.show_account_rail,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Show top menu bar",
+                "Display File, View, Account, and Help menus above the workspace.",
+                &mut app.settings.show_menu_bar,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Integrated account selector pills",
+                "Show quick profile switcher pills directly inside the Chats header.",
+                &mut app.settings.integrated_account_selector,
+                &mut app.dirty,
+            );
+        }
         toggle_row(
             ui,
             palette,
-            "Show left account rail",
-            "Keep multi-account switcher and quick tools pinned on the far left.",
-            &mut app.settings.show_account_rail,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Show top menu bar",
-            "Display File, View, Account, and Help menus above the workspace.",
-            &mut app.settings.show_menu_bar,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Integrated account selector pills",
-            "Show quick profile switcher pills directly inside the Chats header.",
-            &mut app.settings.integrated_account_selector,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Double-click / double-tap message to reply",
-            "Double-click (or double-tap on phone) any chat bubble to start a quoted reply.",
+            if is_mobile {
+                "Double-tap message to reply"
+            } else {
+                "Double-click / double-tap message to reply"
+            },
+            if is_mobile {
+                "Double-tap any chat bubble to start a quoted reply."
+            } else {
+                "Double-click (or double-tap on phone) any chat bubble to start a quoted reply."
+            },
             &mut app.settings.double_click_to_reply,
             &mut app.dirty,
         );
@@ -971,163 +1186,278 @@ fn page_appearance(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.settings.reduce_motion,
             &mut app.dirty,
         );
-    });
-
-    settings_card(ui, palette, "Floating Monitoring Panel", |ui| {
         toggle_row(
             ui,
             palette,
-            "Enable floating monitoring panel",
-            "Compact quick-access window listing all accounts and live unread counts.",
-            &mut app.settings.floating_panel_enabled,
+            "Merge duplicate contacts in Unified Chat",
+            "Combine chats with the same phone number across linked WhatsApp accounts into one row.",
+            &mut app.settings.merge_unified_contacts,
             &mut app.dirty,
         );
-        if app.settings.floating_panel_enabled {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Display mode")
-                        .size(13.0)
-                        .color(palette.secondary),
-                );
-                for mode in [
-                    FloatingPanelMode::Always,
-                    FloatingPanelMode::WhenHidden,
-                    FloatingPanelMode::OnDemand,
-                ] {
-                    if ui
-                        .selectable_label(app.settings.floating_panel_mode == mode, mode.label())
-                        .clicked()
-                    {
-                        app.settings.floating_panel_mode = mode;
-                        app.dirty = true;
-                    }
-                }
-            });
-            toggle_row(
-                ui,
-                palette,
-                "Keep monitor above workspace",
-                "Float the monitoring card over conversations.",
-                &mut app.settings.floating_panel_on_top,
-                &mut app.dirty,
-            );
-            toggle_row(
-                ui,
-                palette,
-                "Lock monitor position",
-                "Prevent accidental dragging of the floating monitor card.",
-                &mut app.settings.floating_panel_lock_pos,
-                &mut app.dirty,
-            );
-            if ui.button("Show Floating Monitor Now").clicked() {
-                app.floating_monitor_open = true;
-            }
-        }
     });
+
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    if !is_mobile {
+        settings_card(ui, palette, "Floating Monitoring Panel", |ui| {
+            toggle_row(
+                ui,
+                palette,
+                "Enable floating monitoring panel",
+                "Compact quick-access window listing all accounts and live unread counts.",
+                &mut app.settings.floating_panel_enabled,
+                &mut app.dirty,
+            );
+            if app.settings.floating_panel_enabled {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Display mode")
+                            .size(13.0)
+                            .color(palette.secondary),
+                    );
+                    for mode in [
+                        FloatingPanelMode::Always,
+                        FloatingPanelMode::WhenHidden,
+                        FloatingPanelMode::OnDemand,
+                    ] {
+                        if ui
+                            .selectable_label(
+                                app.settings.floating_panel_mode == mode,
+                                mode.label(),
+                            )
+                            .clicked()
+                        {
+                            app.settings.floating_panel_mode = mode;
+                            app.dirty = true;
+                        }
+                    }
+                });
+                toggle_row(
+                    ui,
+                    palette,
+                    "Keep monitor above workspace",
+                    "Float the monitoring card over conversations.",
+                    &mut app.settings.floating_panel_on_top,
+                    &mut app.dirty,
+                );
+                toggle_row(
+                    ui,
+                    palette,
+                    "Lock monitor position",
+                    "Prevent accidental dragging of the floating monitor card.",
+                    &mut app.settings.floating_panel_lock_pos,
+                    &mut app.dirty,
+                );
+                if ui.button("Show Floating Monitor Now").clicked() {
+                    app.floating_monitor_open = true;
+                }
+            }
+        });
+    }
 }
 
 fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
-    settings_card(ui, palette, "Desktop Notifications", |ui| {
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    settings_card(ui, palette, "Background Sync & Permissions", |ui| {
+        let mut bg_val = app.settings.run_in_background;
+        let mut bg_dirty = false;
         toggle_row(
             ui,
             palette,
-            "Enable notifications",
-            "Deliver alerts for new incoming messages across enabled accounts.",
-            &mut app.settings.notifications_enabled,
-            &mut app.dirty,
+            "Run in background",
+            "Stay connected when the app is closed or after restarting your device so new messages arrive before you open OnyxHub.",
+            &mut bg_val,
+            &mut bg_dirty,
         );
-        toggle_row(
-            ui,
-            palette,
-            "Global Do Not Disturb (Mute All)",
-            "Silence all notification banners and alert sounds immediately.",
-            &mut app.settings.global_mute,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Direct Messages Only (Mute Groups)",
-            "Beeper-style triage: notify on 1-on-1 messages while keeping noisy groups quiet.",
-            &mut app.settings.mute_groups_only,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Show sender name",
-            "Display contact or group name on incoming alerts.",
-            &mut app.settings.notify_show_name,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Show message preview",
-            "Include a snippet of the message body in alerts.",
-            &mut app.settings.notify_show_preview,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Hide content while locked",
-            "Suppress message snippets when App Lock is active.",
-            &mut app.settings.notify_hide_when_locked,
-            &mut app.dirty,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "Notification sound",
-            "Play a subtle chime when new messages arrive.",
-            &mut app.settings.notification_sound,
-            &mut app.dirty,
-        );
-        if ui.button("Send Test Notification").clicked() {
-            let active_target = app
-                .active_account()
-                .and_then(|a| a.active_chat_id.map(|cid| (a.id, cid, a.name.clone())));
-            if let Some((aid, cid, acc_name)) = active_target {
-                app.push_message_toast(
-                    "Notifications Active",
-                    "Try replying right from this notification!",
-                    acc_name,
-                    aid,
-                    cid,
-                );
-                if let Some(hub) = &app.notif_hub {
-                    hub.notify(
-                        "OnyxHub · Notifications Active".to_owned(),
-                        "Desktop notifications with inline reply are ready.".to_owned(),
-                        Some((aid, cid)),
-                        "Type a quick reply…".to_owned(),
-                    );
-                }
-            } else {
-                app.push_toast(
-                    "Notifications Active",
-                    "Desktop notification banners are enabled for this profile.",
-                    "System",
-                );
-                if let Some(hub) = &app.notif_hub {
-                    hub.notify(
-                        "OnyxHub · Notifications Active".to_owned(),
-                        "Desktop notification banners are enabled.".to_owned(),
-                        None,
-                        String::new(),
-                    );
-                }
-            }
+        if bg_dirty {
+            app.set_run_in_background(bg_val);
         }
-        let pending_sched = app.scheduled_messages.len() + app.reminders.len();
-        if ui
-            .button(format!("Scheduled Messages & Reminders ({pending_sched})"))
-            .clicked()
-        {
-            app.scheduled_modal_open = true;
+
+        if cfg!(target_os = "android") {
+            let has_notif = crate::android_bridge::android_has_notification_permission();
+            let ignoring_bat = crate::android_bridge::android_is_ignoring_battery_optimizations();
+            let svc_running = crate::android_bridge::android_background_is_running();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(
+                    RichText::new(if svc_running {
+                        "Service: Active"
+                    } else if app.settings.run_in_background {
+                        "Service: Starting…"
+                    } else {
+                        "Service: Off"
+                    })
+                    .size(12.0)
+                    .color(if svc_running {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    }),
+                );
+                if has_notif {
+                    ui.label(
+                        RichText::new("Notifications: Allowed")
+                            .size(12.0)
+                            .color(palette.accent),
+                    );
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Allow Notifications")
+                                .size(12.0)
+                                .strong()
+                                .color(palette.on_accent),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    crate::android_bridge::android_request_notification_permission();
+                }
+
+                if ignoring_bat {
+                    ui.label(
+                        RichText::new("Battery: Unrestricted")
+                            .size(12.0)
+                            .color(palette.accent),
+                    );
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Allow Background Battery")
+                                .size(12.0)
+                                .color(palette.text),
+                        )
+                        .fill(palette.surface)
+                        .stroke(Stroke::new(1.0, palette.accent))
+                        .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    crate::android_bridge::android_request_ignore_battery_optimizations();
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new(
+                    "When enabled, OnyxHub stays connected in your system tray and starts quietly on login.",
+                )
+                .size(11.8)
+                .color(palette.secondary),
+            );
         }
     });
+
+    settings_card(
+        ui,
+        palette,
+        if is_mobile {
+            "Notifications"
+        } else {
+            "Desktop Notifications"
+        },
+        |ui| {
+            toggle_row(
+                ui,
+                palette,
+                "Enable notifications",
+                "Deliver alerts for new incoming messages across enabled accounts.",
+                &mut app.settings.notifications_enabled,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Global Do Not Disturb (Mute All)",
+                "Silence all notification banners and alert sounds immediately.",
+                &mut app.settings.global_mute,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Direct Messages Only (Mute Groups)",
+                "Beeper-style triage: notify on 1-on-1 messages while keeping noisy groups quiet.",
+                &mut app.settings.mute_groups_only,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Show sender name",
+                "Display contact or group name on incoming alerts.",
+                &mut app.settings.notify_show_name,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Show message preview",
+                "Include a snippet of the message body in alerts.",
+                &mut app.settings.notify_show_preview,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Hide content while locked",
+                "Suppress message snippets when App Lock is active.",
+                &mut app.settings.notify_hide_when_locked,
+                &mut app.dirty,
+            );
+            toggle_row(
+                ui,
+                palette,
+                "Notification sound",
+                "Play a subtle chime when new messages arrive.",
+                &mut app.settings.notification_sound,
+                &mut app.dirty,
+            );
+            if ui.button("Send Test Notification").clicked() {
+                let active_target = app
+                    .active_account()
+                    .and_then(|a| a.active_chat_id.map(|cid| (a.id, cid, a.name.clone())));
+                if let Some((aid, cid, acc_name)) = active_target {
+                    app.push_message_toast(
+                        "Notifications Active",
+                        "Try replying right from this notification!",
+                        acc_name,
+                        aid,
+                        cid,
+                    );
+                    if let Some(hub) = &app.notif_hub {
+                        hub.notify(
+                            "OnyxHub · Notifications Active".to_owned(),
+                            "Desktop notifications with inline reply are ready.".to_owned(),
+                            Some((aid, cid)),
+                            "Type a quick reply…".to_owned(),
+                        );
+                    }
+                } else {
+                    app.push_toast(
+                        "Notifications Active",
+                        "Desktop notification banners are enabled for this profile.",
+                        "System",
+                    );
+                    if let Some(hub) = &app.notif_hub {
+                        hub.notify(
+                            "OnyxHub · Notifications Active".to_owned(),
+                            "Desktop notification banners are enabled.".to_owned(),
+                            None,
+                            String::new(),
+                        );
+                    }
+                }
+            }
+            let pending_sched = app.scheduled_messages.len() + app.reminders.len();
+            if ui
+                .button(format!("Scheduled Messages & Reminders ({pending_sched})"))
+                .clicked()
+            {
+                app.scheduled_modal_open = true;
+            }
+        },
+    );
 
     settings_card(ui, palette, "Quiet Hours", |ui| {
         toggle_row(
@@ -1139,7 +1469,7 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
             &mut app.dirty,
         );
         if app.settings.quiet_hours_enabled {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("From").size(12.5).color(palette.secondary));
                 if ui
                     .add(
@@ -1160,6 +1490,41 @@ fn page_notifications(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     app.dirty = true;
                 }
             });
+        }
+        toggle_row(
+            ui,
+            palette,
+            "Automatic away reply",
+            "Send one automatic reply per chat (30-min cooldown) to new 1-on-1 messages.",
+            &mut app.settings.away_reply_enabled,
+            &mut app.dirty,
+        );
+        if app.settings.away_reply_enabled {
+            toggle_row(
+                ui,
+                palette,
+                "Only reply during Quiet Hours",
+                "Restrict automatic away replies to your configured Quiet Hours window.",
+                &mut app.settings.away_reply_only_quiet_hours,
+                &mut app.dirty,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Away reply message")
+                    .size(12.0)
+                    .color(palette.secondary),
+            );
+            if ui
+                .add(
+                    TextEdit::multiline(&mut app.settings.away_reply_message)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Thanks for reaching out — I'm away right now…"),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
         }
     });
 }
@@ -1215,7 +1580,18 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             &mut app.settings.app_lock_enabled,
             &mut app.dirty,
         );
-        ui.horizontal(|ui| {
+        if crate::android_bridge::android_biometric_available() {
+            toggle_row(
+                ui,
+                palette,
+                "Unlock with Fingerprint / Biometrics",
+                "Allow device fingerprint or face unlock alongside your App Lock passcode.",
+                &mut app.settings.biometric_unlock_enabled,
+                &mut app.dirty,
+            );
+        }
+        let narrow = ui.available_width() < 420.0;
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Lock passcode")
                     .size(12.5)
@@ -1231,7 +1607,14 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             {
                 app.dirty = true;
             }
-            if ui.button("Lock Window Now (Ctrl+L)").clicked() {
+            if ui
+                .button(if narrow {
+                    "Lock Now"
+                } else {
+                    "Lock Window Now (Ctrl+L)"
+                })
+                .clicked()
+            {
                 app.lock_now();
             }
         });
@@ -1306,7 +1689,7 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 .color(palette.secondary),
         );
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(
@@ -1405,7 +1788,8 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             }
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        let narrow = ui.available_width() < 420.0;
+        if narrow {
             ui.label(
                 RichText::new("Whisper API URL")
                     .size(12.5)
@@ -1414,15 +1798,13 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             if ui
                 .add(
                     TextEdit::singleline(&mut app.settings.whisper_api_url)
-                        .desired_width(ui.available_width().clamp(140.0, 290.0))
-                        .hint_text("Optional — leave empty to use local whisper-cli"),
+                        .desired_width(ui.available_width())
+                        .hint_text("Optional — leave empty for local whisper-cli"),
                 )
                 .changed()
             {
                 app.dirty = true;
             }
-        });
-        ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Whisper API Key")
                     .size(12.5)
@@ -1432,18 +1814,89 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 .add(
                     TextEdit::singleline(&mut app.settings.whisper_api_key)
                         .password(true)
-                        .desired_width(ui.available_width().clamp(140.0, 290.0))
+                        .desired_width(ui.available_width())
                         .hint_text("Optional bearer token"),
                 )
                 .changed()
             {
                 app.dirty = true;
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Whisper API URL")
+                        .size(12.5)
+                        .color(palette.text),
+                );
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut app.settings.whisper_api_url)
+                            .desired_width(ui.available_width().clamp(140.0, 290.0))
+                            .hint_text("Optional — leave empty to use local whisper-cli"),
+                    )
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Whisper API Key")
+                        .size(12.5)
+                        .color(palette.text),
+                );
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut app.settings.whisper_api_key)
+                            .password(true)
+                            .desired_width(ui.available_width().clamp(140.0, 290.0))
+                            .hint_text("Optional bearer token"),
+                    )
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+            });
+        }
+        toggle_row(
+            ui,
+            palette,
+            "Automatic away reply",
+            "Send one automatic reply per chat (30-min cooldown) to new 1-on-1 messages.",
+            &mut app.settings.away_reply_enabled,
+            &mut app.dirty,
+        );
+        if app.settings.away_reply_enabled {
+            toggle_row(
+                ui,
+                palette,
+                "Only reply during Quiet Hours",
+                "Restrict automatic away replies to your configured Quiet Hours window.",
+                &mut app.settings.away_reply_only_quiet_hours,
+                &mut app.dirty,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Away reply message")
+                    .size(12.0)
+                    .color(palette.secondary),
+            );
+            if ui
+                .add(
+                    TextEdit::multiline(&mut app.settings.away_reply_message)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Thanks for reaching out — I'm away right now…"),
+                )
+                .changed()
+            {
+                app.dirty = true;
+            }
+        }
     });
 
     settings_card(ui, palette, "Downloads", |ui| {
-        ui.horizontal(|ui| {
+        if ui.available_width() < 420.0 {
             ui.label(
                 RichText::new("Download folder")
                     .size(13.0)
@@ -1452,13 +1905,30 @@ fn page_privacy_downloads(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             if ui
                 .add(
                     TextEdit::singleline(&mut app.settings.download_folder)
-                        .desired_width(ui.available_width().clamp(140.0, 300.0)),
+                        .desired_width(ui.available_width()),
                 )
                 .changed()
             {
                 app.dirty = true;
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Download folder")
+                        .size(13.0)
+                        .color(palette.text),
+                );
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut app.settings.download_folder)
+                            .desired_width(ui.available_width().clamp(140.0, 300.0)),
+                    )
+                    .changed()
+                {
+                    app.dirty = true;
+                }
+            });
+        }
         #[cfg(not(target_os = "android"))]
         {
             ui.add_space(6.0);
@@ -1540,6 +2010,7 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             crate::desktop_services::UpdateCheckState::Checking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     ui.label(
                         RichText::new("Checking GitHub Releases for newer versions…")
                             .size(12.0)
@@ -1560,6 +2031,8 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                 latest_tag,
                 release_url,
                 notes,
+                download_url,
+                asset_name,
             } => {
                 Frame::new()
                     .fill(palette.surface)
@@ -1567,7 +2040,7 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!("Update Available: {latest_tag}"))
                                     .size(13.0)
@@ -1582,19 +2055,91 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
                                             egui::Button::new(
                                                 RichText::new("Open Download Page")
                                                     .size(12.0)
-                                                    .strong()
-                                                    .color(palette.on_accent),
+                                                    .color(palette.text),
                                             )
-                                            .fill(palette.accent)
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(1.0, palette.outline_strong))
                                             .corner_radius(CornerRadius::same(8)),
                                         )
                                         .clicked()
                                     {
                                         let _ = app.teams.open_in_system_browser(&release_url);
                                     }
+                                    if let Some(url) = download_url.clone() {
+                                        let name = asset_name
+                                            .clone()
+                                            .unwrap_or_else(|| "onyxhub-update".to_owned());
+                                        match &app.update_download_state {
+                                            crate::desktop_services::UpdateDownloadState::Downloading(msg) => {
+                                                ui.label(
+                                                    RichText::new(msg.as_str())
+                                                        .size(12.0)
+                                                        .color(palette.accent),
+                                                );
+                                            }
+                                            crate::desktop_services::UpdateDownloadState::Ready(path) => {
+                                                let path = path.clone();
+                                                let btn_lbl = if cfg!(target_os = "android") {
+                                                    "Install APK"
+                                                } else {
+                                                    "Open Update Package"
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(btn_lbl)
+                                                                .size(12.0)
+                                                                .strong()
+                                                                .color(palette.on_accent),
+                                                        )
+                                                        .fill(palette.accent)
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if cfg!(target_os = "android") {
+                                                        if !crate::android_bridge::android_install_apk(
+                                                            &path.to_string_lossy(),
+                                                        ) {
+                                                            app.push_toast(
+                                                                "Install Permission Needed",
+                                                                "Allow OnyxHub to install unknown apps, then tap Install APK again.",
+                                                                "Updater",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        crate::desktop_services::open_local_file(&path);
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(format!("Download & Install ({name})"))
+                                                                .size(12.0)
+                                                                .strong()
+                                                                .color(palette.on_accent),
+                                                        )
+                                                        .fill(palette.accent)
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    app.start_one_tap_update(url, name);
+                                                }
+                                            }
+                                        }
+                                    }
                                 },
                             );
                         });
+                        if let crate::desktop_services::UpdateDownloadState::Error(err) =
+                            &app.update_download_state
+                        {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                        }
                         if !notes.is_empty() {
                             let preview: String = notes.chars().take(360).collect();
                             ui.add_space(4.0);
@@ -1619,10 +2164,13 @@ fn page_diagnostics_about(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ScrollArea::vertical()
                     .id_salt("diag-log-scroll")
                     .max_height(150.0)
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
                         for entry in app.logs.iter().rev() {
                             ui.label(
                                 RichText::new(format!(

@@ -20,6 +20,109 @@ fn responsive_modal_size(ctx: &egui::Context, max_w: f32, max_h: f32) -> egui::V
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn show_sheet_or_window(
+    ctx: &egui::Context,
+    title: &str,
+    max_w: f32,
+    max_h: f32,
+    corner_r: u8,
+    margin: i8,
+    fill: Color32,
+    palette: &Palette,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
+    if is_mobile {
+        let screen = ctx.content_rect();
+        let scrim = egui::Area::new(egui::Id::unique(("mobile-modal-scrim", title)))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                );
+                resp
+            })
+            .inner;
+        if scrim.clicked() {
+            *open = false;
+        }
+        let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let sheet_w = (screen.width() - 16.0).clamp(250.0, max_w.max(440.0));
+        let sheet_h = (screen.height() - safe_top - safe_bottom - 44.0)
+            .clamp(200.0, (max_h + 72.0).max(340.0));
+        let mut close_btn = false;
+        Window::new(title)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(safe_bottom + 8.0)))
+            .fixed_size(vec2(sheet_w, sheet_h))
+            .frame(
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, palette.outline_strong))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let (hr, _) = ui.allocate_exact_size(vec2(38.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(hr.center(), vec2(36.0, 4.0)),
+                        CornerRadius::same(2),
+                        palette.outline_strong,
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(18.0).strong().color(palette.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, palette, Icon::Close, 36.0, false, "Close").clicked() {
+                            close_btn = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt(("mobile-modal-scroll", title))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        ui.set_max_width(inner_w);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        add_contents(ui);
+                    });
+            });
+        if close_btn {
+            *open = false;
+        }
+    } else {
+        Window::new(title)
+            .open(open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(responsive_modal_size(ctx, max_w, max_h))
+            .frame(
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, palette.outline_strong))
+                    .corner_radius(CornerRadius::same(corner_r))
+                    .inner_margin(Margin::same(margin)),
+            )
+            .show(ctx, add_contents);
+    }
+}
+
 pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_link_device_modal(app, ctx, palette);
     show_phone_dialog(app, ctx, palette);
@@ -40,6 +143,7 @@ pub fn show_all(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     show_status_modal(app, ctx, palette);
     show_scheduled_reminders_modal(app, ctx, palette);
     show_encrypted_backup_modal(app, ctx, palette);
+    show_incoming_share_modal(app, ctx, palette);
     show_toasts(app, ctx, palette);
     show_lock_screen(app, ctx, palette);
 }
@@ -63,25 +167,22 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
     let mut trigger_logout = false;
     let mut trigger_disconnect = false;
 
-    Window::new(format!("Link WhatsApp · {acc_name}"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 430.0, 440.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::same(20)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        &format!("Link WhatsApp · {acc_name}"),
+        430.0,
+        440.0,
+        16,
+        20,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 7.0;
                 match &status {
                     crate::live::LiveLinkStatus::Connecting => {
-                        ui.add_space(50.0);
+                        ui.add_space(16.0);
                         ui.spinner();
                         ui.label(
                             RichText::new("Connecting to WhatsApp…")
@@ -96,7 +197,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         );
                     }
                     crate::live::LiveLinkStatus::RequestingPairCode { phone } => {
-                        ui.add_space(50.0);
+                        ui.add_space(16.0);
                         ui.spinner();
                         ui.label(
                             RichText::new(format!("Requesting a code for +{phone}…"))
@@ -106,7 +207,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         );
                     }
                     crate::live::LiveLinkStatus::Paired { .. } => {
-                        ui.add_space(50.0);
+                        ui.add_space(16.0);
                         ui.spinner();
                         ui.label(
                             RichText::new("Linked. Waiting for your chats…")
@@ -117,7 +218,8 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                     }
                     crate::live::LiveLinkStatus::QrCode(qr_payload) => {
                         if !app.pair_use_phone_mode {
-                            render_qr_card(ui, qr_payload);
+                            let qr_px = (ui.available_height() - 135.0).clamp(140.0, 192.0);
+                            render_qr_card_sized(ui, qr_payload, qr_px);
                             ui.label(
                                 RichText::new("Scan with WhatsApp on your phone")
                                     .size(14.5)
@@ -142,10 +244,10 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                                 app.pair_use_phone_mode = true;
                             }
                         } else {
-                            ui.add_space(24.0);
+                            ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Link with Phone Number")
-                                    .size(16.0)
+                                    .size(15.5)
                                     .strong()
                                     .color(palette.text),
                             );
@@ -158,7 +260,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             );
                             ui.add(
                                 TextEdit::singleline(&mut app.pair_phone_input)
-                                    .desired_width(240.0)
+                                    .desired_width((ui.available_width() - 16.0).clamp(160.0, 240.0))
                                     .hint_text("+1 555 123 4567"),
                             );
                             ui.horizontal(|ui| {
@@ -183,10 +285,10 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         }
                     }
                     crate::live::LiveLinkStatus::PairCode { code, phone } => {
-                        ui.add_space(24.0);
+                        ui.add_space(8.0);
                         ui.label(
                             RichText::new("Enter this code on your phone")
-                                .size(16.0)
+                                .size(15.5)
                                 .strong()
                                 .color(palette.text),
                         );
@@ -206,11 +308,11 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             .fill(palette.surface)
                             .stroke(Stroke::new(1.5, palette.accent))
                             .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(22, 14))
+                            .inner_margin(Margin::symmetric(20, 10))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(&formatted)
-                                        .size(28.0)
+                                        .size(26.0)
                                         .monospace()
                                         .strong()
                                         .color(palette.accent),
@@ -244,7 +346,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         }
                     }
                     crate::live::LiveLinkStatus::Connected { jid } => {
-                        ui.add_space(36.0);
+                        ui.add_space(14.0);
                         ui.label(
                             RichText::new("Connected Live to WhatsApp")
                                 .size(17.0)
@@ -265,7 +367,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             .size(12.0)
                             .color(palette.secondary),
                         );
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Pause Connection").clicked() {
                                 trigger_disconnect = true;
@@ -287,7 +389,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         });
                     }
                     crate::live::LiveLinkStatus::Disconnected(reason) => {
-                        ui.add_space(40.0);
+                        ui.add_space(16.0);
                         ui.spinner();
                         ui.label(
                             RichText::new("Reconnecting to WhatsApp…")
@@ -301,7 +403,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                         }
                     }
                     crate::live::LiveLinkStatus::Error(err) => {
-                        ui.add_space(36.0);
+                        ui.add_space(14.0);
                         ui.label(
                             RichText::new("Could not link WhatsApp")
                                 .size(15.5)
@@ -309,7 +411,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                                 .color(palette.danger),
                         );
                         ui.label(RichText::new(err).size(12.0).color(palette.secondary));
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -327,7 +429,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                     }
                     crate::live::LiveLinkStatus::Offline
                     | crate::live::LiveLinkStatus::LoggedOut => {
-                        ui.add_space(40.0);
+                        ui.add_space(16.0);
                         ui.label(
                             RichText::new(format!("Link '{acc_name}' to WhatsApp"))
                                 .size(16.0)
@@ -341,7 +443,7 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                             .size(12.0)
                             .color(palette.secondary),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -359,7 +461,8 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
                     }
                 }
             });
-        });
+        },
+    );
 
     if !open {
         app.link_modal_account_id = None;
@@ -379,6 +482,10 @@ fn show_link_device_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &
 }
 
 pub fn render_qr_card(ui: &mut Ui, payload: &str) {
+    render_qr_card_sized(ui, payload, 196.0);
+}
+
+pub fn render_qr_card_sized(ui: &mut Ui, payload: &str, card_px: f32) {
     let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
         ui.label("Encoding QR code…");
         return;
@@ -386,7 +493,6 @@ pub fn render_qr_card(ui: &mut Ui, payload: &str) {
     let dim = code.width();
     let quiet = 3usize;
     let total = dim + quiet * 2;
-    let card_px = 236.0_f32;
     let cell = card_px / total as f32;
 
     let (rect, _) = ui.allocate_exact_size(vec2(card_px, card_px), Sense::hover());
@@ -420,20 +526,17 @@ fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
     let mut submit = false;
     let mut cancel = false;
 
-    Window::new("Message a Phone Number")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 400.0, 240.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(18)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Message a Phone Number",
+        400.0,
+        240.0,
+        14,
+        18,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.label(
                 RichText::new(
@@ -494,7 +597,8 @@ fn show_phone_dialog(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                     }
                 });
             });
-        });
+        },
+    );
 
     app.phone_dialog.open = open && !cancel;
     if submit {
@@ -533,20 +637,17 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
         vec2(450.0, 356.0)
     };
 
-    Window::new(title)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, modal_size.x, modal_size.y))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::same(20)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        title,
+        modal_size.x,
+        modal_size.y,
+        16,
+        20,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 11.0;
 
             let selected_provider = app.account_form.provider;
@@ -899,7 +1000,8 @@ fn show_account_form(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                     }
                 });
             });
-        });
+        },
+    );
 
     app.account_form.open = open && !cancel;
     if let Some(del_id) = delete_this {
@@ -1019,20 +1121,17 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
         format!("{} KB", (sz / 1024).max(1))
     };
 
-    Window::new("Send Photo")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 480.0, 470.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Send Photo",
+        480.0,
+        470.0,
+        14,
+        16,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             let preview_tex = att
                 .preview_path
                 .as_deref()
@@ -1068,13 +1167,16 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    let box_size = vec2(432.0, 276.0);
+                    let box_w = ui.available_width().clamp(200.0, 432.0);
+                    let box_h = (box_w * 0.64).clamp(160.0, 276.0);
+                    let box_size = vec2(box_w, box_h);
                     ui.allocate_ui(box_size, |ui| {
                         ui.centered_and_justified(|ui| {
                             if let Some(tex) = preview_tex {
                                 let ts = tex.size_vec2();
-                                let scale =
-                                    (416.0 / ts.x.max(1.0)).min(264.0 / ts.y.max(1.0)).min(1.0);
+                                let scale = ((box_w - 16.0) / ts.x.max(1.0))
+                                    .min((box_h - 12.0) / ts.y.max(1.0))
+                                    .min(1.0);
                                 let disp = vec2((ts.x * scale).max(60.0), (ts.y * scale).max(60.0));
                                 ui.add(
                                     egui::Image::new((tex.id(), disp))
@@ -1149,7 +1251,8 @@ fn show_attachment_preview_modal(app: &mut ObsidianApp, ctx: &egui::Context, pal
                     do_cancel = true;
                 }
             });
-        });
+        },
+    );
 
     if !open || do_cancel {
         app.attachment_preview_open = false;
@@ -1612,7 +1715,14 @@ fn show_toasts(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
 
 fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
     if !app.locked {
+        app.biometric_auto_prompted = false;
         return;
+    }
+    let bio_ready = app.settings.biometric_unlock_enabled
+        && crate::android_bridge::android_biometric_available();
+    if bio_ready && !app.biometric_auto_prompted && app.screenshot_path.is_none() {
+        app.biometric_auto_prompted = true;
+        crate::android_bridge::android_request_biometric_unlock();
     }
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique("obsidian-lock-overlay"))
@@ -1628,7 +1738,10 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(
                     rect.center(),
-                    vec2(340.0, 410.0),
+                    vec2(
+                        (rect.width() - 24.0).clamp(260.0, 340.0),
+                        (rect.height() - 24.0).clamp(320.0, 410.0),
+                    ),
                 )),
                 |ui| {
                     Frame::new()
@@ -1746,6 +1859,25 @@ fn show_lock_screen(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palett
                                 if let Some(err) = &app.lock_error {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                                }
+                                if bio_ready {
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized(
+                                            vec2(190.0, 34.0),
+                                            egui::Button::new(
+                                                RichText::new("Unlock with Biometrics")
+                                                    .size(12.5)
+                                                    .color(palette.accent),
+                                            )
+                                            .fill(palette.surface)
+                                            .stroke(Stroke::new(1.0, palette.accent))
+                                            .corner_radius(CornerRadius::same(9)),
+                                        )
+                                        .clicked()
+                                    {
+                                        crate::android_bridge::android_request_biometric_unlock();
+                                    }
                                 }
                             });
                         });
@@ -2058,10 +2190,16 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(4, 7, 10, 175),
             );
-            let card_w = 540.0_f32.min(screen.width() - 32.0).max(280.0);
-            let card_h = 430.0_f32.min(screen.height() - 60.0).max(240.0);
+            let (safe_top, _) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let card_w = 540.0_f32.min(screen.width() - 24.0).max(260.0);
+            let card_h = 430.0_f32
+                .min(screen.height() - safe_top - 48.0)
+                .max(220.0);
             let card_rect = egui::Rect::from_center_size(
-                pos2(screen.center().x, screen.top() + card_h * 0.5 + 48.0),
+                pos2(
+                    screen.center().x,
+                    (screen.top() + safe_top + card_h * 0.5 + 18.0).min(screen.center().y),
+                ),
                 vec2(card_w, card_h),
             );
             if bg_resp.clicked() {
@@ -2085,6 +2223,9 @@ fn show_quick_switcher(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         color: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
                     })
                     .show(ui, |ui| {
+                        let qs_inner_w = (card_w - 28.0).max(200.0);
+                        ui.set_width(qs_inner_w);
+                        ui.set_max_width(qs_inner_w);
                         ui.horizontal(|ui| {
                             let (ic_r, _) =
                                 ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
@@ -2471,6 +2612,9 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
         }
     }
 
+    let is_mobile = cfg!(target_os = "android") || screen.width() < 680.0;
+    let (safe_top, safe_bottom) = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+
     egui::Area::new(egui::Id::unique("obsidian-image-lightbox"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
@@ -2479,11 +2623,18 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(3, 5, 8, 232),
+                Color32::from_rgba_unmultiplied(3, 5, 8, if is_mobile { 248 } else { 232 }),
             );
-            let card_w = (screen.width() - 64.0).clamp(360.0, 1080.0);
-            let card_h = (screen.height() - 64.0).clamp(320.0, 820.0);
-            let card_r = egui::Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+            let card_r = if is_mobile {
+                egui::Rect::from_min_max(
+                    pos2(screen.left(), screen.top() + safe_top),
+                    pos2(screen.right(), screen.bottom() - safe_bottom),
+                )
+            } else {
+                let card_w = (screen.width() - 48.0).clamp(320.0, 1080.0);
+                let card_h = (screen.height() - 48.0).clamp(300.0, 820.0);
+                egui::Rect::from_center_size(screen.center(), vec2(card_w, card_h))
+            };
             if bg_resp.clicked() {
                 if let Some(pos) = bg_resp.interact_pointer_pos() {
                     if !card_r.contains(pos) {
@@ -2492,161 +2643,335 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                 }
             }
 
+            let pad_x: i8 = if is_mobile { 10 } else { 14 };
+            let pad_y: i8 = if is_mobile { 8 } else { 14 };
             ui.scope_builder(egui::UiBuilder::new().max_rect(card_r), |ui| {
                 Frame::new()
                     .fill(palette.panel)
-                    .stroke(Stroke::new(1.0, palette.outline_strong))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(14))
+                    .stroke(if is_mobile {
+                        Stroke::NONE
+                    } else {
+                        Stroke::new(1.0, palette.outline_strong)
+                    })
+                    .corner_radius(CornerRadius::same(if is_mobile { 0 } else { 16 }))
+                    .inner_margin(Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
-                        // Top bar: counter pill, media kind badge, sender/time/caption, action buttons
-                        ui.horizontal(|ui| {
-                            if total > 1 {
-                                Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(0, 168, 132, 34))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(0, 168, 132, 110),
-                                    ))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} / {}",
-                                                current_idx + 1,
-                                                total
-                                            ))
-                                            .size(11.5)
-                                            .strong()
-                                            .color(palette.accent),
+                        let inner_w = (card_r.width() - (pad_x as f32) * 2.0).max(200.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+
+                        // Top bar: mobile uses a clean 2-row header; desktop uses a single row
+                        if is_mobile {
+                            ui.horizontal(|ui| {
+                                if icon_button(
+                                    ui,
+                                    palette,
+                                    Icon::ArrowLeft,
+                                    36.0,
+                                    false,
+                                    "Back to chat",
+                                )
+                                .clicked()
+                                {
+                                    close_now = true;
+                                }
+                                let right_reserve = if total > 1 { 110.0 } else { 46.0 };
+                                let text_w = (inner_w - 44.0 - right_reserve).max(90.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(text_w);
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&current.caption)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            )
+                                            .truncate(),
                                         );
-                                    });
-                            }
-                            if current.is_video {
-                                Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(98, 100, 167, 45))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("VIDEO")
-                                                .size(10.0)
-                                                .strong()
-                                                .color(palette.text),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} · {}",
+                                                    current.sender, current.timestamp
+                                                ))
+                                                .size(11.0)
+                                                .color(palette.secondary),
+                                            )
+                                            .truncate(),
                                         );
-                                    });
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(&current.caption)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(palette.text),
+                                    },
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  ·  {}",
-                                        current.sender, current.timestamp
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.secondary),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            palette,
+                                            Icon::Close,
+                                            34.0,
+                                            false,
+                                            "Close",
+                                        )
+                                        .clicked()
+                                        {
+                                            close_now = true;
+                                        }
+                                        if total > 1 {
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    0, 168, 132, 34,
+                                                ))
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0, 168, 132, 110,
+                                                    ),
+                                                ))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(7, 3))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}/{}",
+                                                            current_idx + 1,
+                                                            total
+                                                        ))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(palette.accent),
+                                                    );
+                                                });
+                                        }
+                                    },
                                 );
                             });
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if icon_button(
-                                        ui,
-                                        palette,
-                                        Icon::Close,
-                                        26.0,
-                                        false,
-                                        "Close (Esc)",
-                                    )
-                                    .clicked()
-                                    {
-                                        close_now = true;
-                                    }
-                                    if current.is_video {
-                                        let play_lbl = if is_video_downloading {
-                                            "Downloading…"
-                                        } else if is_video_ready {
-                                            "Play Video"
-                                        } else {
-                                            "Download & Play"
-                                        };
-                                        if ui
-                                            .add_enabled(
-                                                !is_video_downloading,
-                                                egui::Button::new(
-                                                    RichText::new(play_lbl)
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(palette.accent)
-                                                .corner_radius(CornerRadius::same(8)),
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if current.is_video {
+                                    let play_lbl = if is_video_downloading {
+                                        "Downloading…"
+                                    } else if is_video_ready {
+                                        "Play"
+                                    } else {
+                                        "Download & Play"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !is_video_downloading,
+                                            egui::Button::new(
+                                                RichText::new(play_lbl)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
                                             )
-                                            .clicked()
-                                        {
-                                            play_video = true;
-                                        }
-                                    } else if !current.path.is_empty()
-                                        && ui.button("Open Externally").clicked()
+                                            .fill(palette.accent)
+                                            .corner_radius(CornerRadius::same(8)),
+                                        )
+                                        .clicked()
                                     {
-                                        open_externally = true;
+                                        play_video = true;
                                     }
-                                    if (!current.path.is_empty() || current.spec.is_some())
-                                        && ui.button("Save to Downloads").clicked()
-                                    {
-                                        save_copy = true;
-                                    }
-                                    if main_tex.is_some() {
-                                        if ui
-                                            .button("+")
-                                            .on_hover_text("Zoom in (Ctrl + Scroll or Ctrl +)")
-                                            .clicked()
-                                        {
-                                            if let Some(lb) = app.lightbox_image.as_mut() {
-                                                lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
-                                            }
-                                        }
-                                        let zoom_pct = (lb_snapshot.zoom * 100.0).round() as i32;
-                                        if ui
-                                            .button(format!("{zoom_pct}%"))
-                                            .on_hover_text("Reset zoom (Ctrl + 0 or double-click)")
-                                            .clicked()
-                                        {
-                                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                } else if !current.path.is_empty() && ui.button("Open").clicked() {
+                                    open_externally = true;
+                                }
+                                if (!current.path.is_empty() || current.spec.is_some())
+                                    && ui.button("Save").clicked()
+                                {
+                                    save_copy = true;
+                                }
+                                if main_tex.is_some() {
+                                    if ui.button("-").clicked() {
+                                        if let Some(lb) = app.lightbox_image.as_mut() {
+                                            lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
+                                            if lb.zoom <= 1.01 {
                                                 lb.zoom = 1.0;
                                                 lb.pan = [0.0, 0.0];
                                             }
                                         }
-                                        if ui
-                                            .button("-")
-                                            .on_hover_text("Zoom out (Ctrl + Scroll or Ctrl -)")
-                                            .clicked()
+                                    }
+                                    let zoom_pct = (lb_snapshot.zoom * 100.0).round() as i32;
+                                    if ui.button(format!("{zoom_pct}%")).clicked() {
+                                        if let Some(lb) = app.lightbox_image.as_mut() {
+                                            lb.zoom = 1.0;
+                                            lb.pan = [0.0, 0.0];
+                                        }
+                                    }
+                                    if ui.button("+").clicked() {
+                                        if let Some(lb) = app.lightbox_image.as_mut() {
+                                            lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if total > 1 {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(0, 168, 132, 34))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(0, 168, 132, 110),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} / {}",
+                                                    current_idx + 1,
+                                                    total
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette.accent),
+                                            );
+                                        });
+                                }
+                                if current.is_video {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(98, 100, 167, 45))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("VIDEO")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            );
+                                        });
+                                }
+                                let desktop_text_w = (inner_w - 430.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(desktop_text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(desktop_text_w);
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&current.caption)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{}  ·  {}",
+                                                    current.sender, current.timestamp
+                                                ))
+                                                .size(11.0)
+                                                .color(palette.secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            palette,
+                                            Icon::Close,
+                                            26.0,
+                                            false,
+                                            "Close (Esc)",
+                                        )
+                                        .clicked()
                                         {
-                                            if let Some(lb) = app.lightbox_image.as_mut() {
-                                                lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
-                                                if lb.zoom <= 1.01 {
+                                            close_now = true;
+                                        }
+                                        if current.is_video {
+                                            let play_lbl = if is_video_downloading {
+                                                "Downloading…"
+                                            } else if is_video_ready {
+                                                "Play Video"
+                                            } else {
+                                                "Download & Play"
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    !is_video_downloading,
+                                                    egui::Button::new(
+                                                        RichText::new(play_lbl)
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(palette.accent)
+                                                    .corner_radius(CornerRadius::same(8)),
+                                                )
+                                                .clicked()
+                                            {
+                                                play_video = true;
+                                            }
+                                        } else if !current.path.is_empty()
+                                            && ui.button("Open Externally").clicked()
+                                        {
+                                            open_externally = true;
+                                        }
+                                        if (!current.path.is_empty() || current.spec.is_some())
+                                            && ui.button("Save to Downloads").clicked()
+                                        {
+                                            save_copy = true;
+                                        }
+                                        if main_tex.is_some() {
+                                            if ui
+                                                .button("+")
+                                                .on_hover_text("Zoom in (Ctrl + Scroll or Ctrl +)")
+                                                .clicked()
+                                            {
+                                                if let Some(lb) = app.lightbox_image.as_mut() {
+                                                    lb.zoom = (lb.zoom * 1.25).clamp(1.0, 5.0);
+                                                }
+                                            }
+                                            let zoom_pct =
+                                                (lb_snapshot.zoom * 100.0).round() as i32;
+                                            if ui
+                                                .button(format!("{zoom_pct}%"))
+                                                .on_hover_text(
+                                                    "Reset zoom (Ctrl + 0 or double-click)",
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(lb) = app.lightbox_image.as_mut() {
                                                     lb.zoom = 1.0;
                                                     lb.pan = [0.0, 0.0];
                                                 }
                                             }
+                                            if ui
+                                                .button("-")
+                                                .on_hover_text("Zoom out (Ctrl + Scroll or Ctrl -)")
+                                                .clicked()
+                                            {
+                                                if let Some(lb) = app.lightbox_image.as_mut() {
+                                                    lb.zoom = (lb.zoom / 1.25).clamp(1.0, 5.0);
+                                                    if lb.zoom <= 1.01 {
+                                                        lb.zoom = 1.0;
+                                                        lb.pan = [0.0, 0.0];
+                                                    }
+                                                }
+                                            }
                                         }
-                                    }
-                                },
-                            );
-                        });
+                                    },
+                                );
+                            });
+                        }
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
 
-                        let filmstrip_h = if total > 1 { 74.0 } else { 0.0 };
-                        let stage_h = (ui.available_height() - filmstrip_h - 8.0).max(150.0);
+                        let filmstrip_h = if total > 1 { 70.0 } else { 0.0 };
+                        let stage_h = (ui.available_height() - filmstrip_h - 6.0).max(140.0);
                         let stage_w = ui.available_width();
                         let (stage_r, stage_resp) =
                             ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click_and_drag());
@@ -2654,13 +2979,20 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         // Dark recessed stage canvas
                         ui.painter().rect_filled(
                             stage_r,
-                            CornerRadius::same(12),
+                            CornerRadius::same(if is_mobile { 10 } else { 12 }),
                             Color32::from_rgb(0x07, 0x0c, 0x10),
                         );
 
-                        // Inner media rect (leaves breathing room for floating Prev/Next arrows)
-                        let arrow_pad = if total > 1 { 54.0 } else { 12.0 };
-                        let media_box = stage_r.shrink2(vec2(arrow_pad, 12.0));
+                        // Inner media rect (full-width on mobile; leaves arrow margin on desktop)
+                        let arrow_pad = if is_mobile {
+                            6.0
+                        } else if total > 1 {
+                            54.0
+                        } else {
+                            12.0
+                        };
+                        let media_box =
+                            stage_r.shrink2(vec2(arrow_pad, if is_mobile { 6.0 } else { 12.0 }));
 
                         // Handle Ctrl+Scroll / trackpad pinch zoom, drag-to-pan, double-click zoom,
                         // and plain mouse-wheel scrolling between photos/videos.
@@ -2720,40 +3052,70 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             }
                         }
 
-                        // Double-click toggles 1x <-> 2.25x zoom; drag pans when zoomed in
-                        if main_tex.is_some() && !current.is_video {
-                            if stage_resp.double_clicked() {
-                                if let Some(lb) = app.lightbox_image.as_mut() {
-                                    if lb.zoom > 1.05 {
-                                        lb.zoom = 1.0;
-                                        lb.pan = [0.0, 0.0];
-                                    } else {
-                                        lb.zoom = 2.25;
-                                        lb.pan = [0.0, 0.0];
-                                    }
+                        // Double-click toggles 1x <-> 2.25x zoom; drag pans when zoomed in, or swipes on mobile
+                        let swipe_id = egui::Id::unique("lb-mobile-swipe-start");
+                        let cur_zoom = app.lightbox_image.as_ref().map(|lb| lb.zoom).unwrap_or(1.0);
+                        if main_tex.is_some() && !current.is_video && stage_resp.double_clicked() {
+                            if let Some(lb) = app.lightbox_image.as_mut() {
+                                if lb.zoom > 1.05 {
+                                    lb.zoom = 1.0;
+                                    lb.pan = [0.0, 0.0];
+                                } else {
+                                    lb.zoom = 2.25;
+                                    lb.pan = [0.0, 0.0];
                                 }
                             }
-                            let cur_zoom =
-                                app.lightbox_image.as_ref().map(|lb| lb.zoom).unwrap_or(1.0);
-                            if cur_zoom > 1.01 {
-                                if stage_resp.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                                    let d = stage_resp.drag_delta();
-                                    if let Some(lb) = app.lightbox_image.as_mut() {
-                                        lb.pan[0] += d.x;
-                                        lb.pan[1] += d.y;
+                        }
+                        if cur_zoom > 1.01 && main_tex.is_some() && !current.is_video {
+                            ctx.data_mut(|d| d.remove::<egui::Pos2>(swipe_id));
+                            if stage_resp.dragged() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                let d = stage_resp.drag_delta();
+                                if let Some(lb) = app.lightbox_image.as_mut() {
+                                    lb.pan[0] += d.x;
+                                    lb.pan[1] += d.y;
+                                }
+                            } else if stage_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                        } else if is_mobile {
+                            if stage_resp.drag_started() {
+                                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    ctx.data_mut(|d| d.insert_temp(swipe_id, pos));
+                                }
+                            }
+                            if stage_resp.drag_stopped() {
+                                let start_opt =
+                                    ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(swipe_id));
+                                let end_opt = ctx.input(|i| i.pointer.interact_pos());
+                                if let (Some(start), Some(end)) = (start_opt, end_opt) {
+                                    let dx = end.x - start.x;
+                                    let dy = end.y - start.y;
+                                    if dx <= -48.0
+                                        && dy.abs() < 64.0
+                                        && total > 1
+                                        && current_idx + 1 < total
+                                    {
+                                        next_idx = Some(current_idx + 1);
+                                    } else if dx >= 48.0
+                                        && dy.abs() < 64.0
+                                        && total > 1
+                                        && current_idx > 0
+                                    {
+                                        next_idx = Some(current_idx - 1);
+                                    } else if dy >= 72.0 && dx.abs() < 56.0 {
+                                        close_now = true;
                                     }
-                                } else if stage_resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
                                 }
                             }
                         }
 
                         if let Some(t) = main_tex {
                             let ts = t.size_vec2();
+                            let max_auto_scale = if is_mobile { 2.0 } else { 1.0 };
                             let base_scale = (media_box.width() / ts.x.max(1.0))
                                 .min(media_box.height() / ts.y.max(1.0))
-                                .min(1.0);
+                                .min(max_auto_scale);
                             let (zoom, pan) = app
                                 .lightbox_image
                                 .as_mut()
@@ -2861,10 +3223,13 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                         if total > 1 {
                             let prev_enabled = current_idx > 0;
                             let next_enabled = current_idx + 1 < total;
+                            let nav_sz = if is_mobile { 32.0 } else { 38.0 };
+                            let nav_r = nav_sz * 0.5;
+                            let nav_inset = if is_mobile { 22.0 } else { 28.0 };
 
                             let left_r = egui::Rect::from_center_size(
-                                pos2(stage_r.left() + 28.0, stage_r.center().y),
-                                vec2(38.0, 38.0),
+                                pos2(stage_r.left() + nav_inset, stage_r.center().y),
+                                vec2(nav_sz, nav_sz),
                             );
                             let left_resp = ui.interact(
                                 left_r,
@@ -2876,7 +3241,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             }
                             ui.painter().circle_filled(
                                 left_r.center(),
-                                19.0,
+                                nav_r,
                                 if !prev_enabled {
                                     Color32::from_rgba_unmultiplied(15, 22, 27, 110)
                                 } else if left_resp.hovered() {
@@ -2887,7 +3252,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             );
                             ui.painter().circle_stroke(
                                 left_r.center(),
-                                19.0,
+                                nav_r,
                                 Stroke::new(
                                     1.0,
                                     if prev_enabled {
@@ -2899,7 +3264,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             );
                             paint_icon(
                                 ui.painter(),
-                                egui::Rect::from_center_size(left_r.center(), vec2(18.0, 18.0)),
+                                egui::Rect::from_center_size(left_r.center(), vec2(16.0, 16.0)),
                                 Icon::ArrowLeft,
                                 if !prev_enabled {
                                     palette.secondary.gamma_multiply(0.45)
@@ -2918,8 +3283,8 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             }
 
                             let right_r = egui::Rect::from_center_size(
-                                pos2(stage_r.right() - 28.0, stage_r.center().y),
-                                vec2(38.0, 38.0),
+                                pos2(stage_r.right() - nav_inset, stage_r.center().y),
+                                vec2(nav_sz, nav_sz),
                             );
                             let right_resp = ui.interact(
                                 right_r,
@@ -2931,7 +3296,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             }
                             ui.painter().circle_filled(
                                 right_r.center(),
-                                19.0,
+                                nav_r,
                                 if !next_enabled {
                                     Color32::from_rgba_unmultiplied(15, 22, 27, 110)
                                 } else if right_resp.hovered() {
@@ -2942,7 +3307,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             );
                             ui.painter().circle_stroke(
                                 right_r.center(),
-                                19.0,
+                                nav_r,
                                 Stroke::new(
                                     1.0,
                                     if next_enabled {
@@ -2954,7 +3319,7 @@ fn show_image_lightbox(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                             );
                             paint_icon(
                                 ui.painter(),
-                                egui::Rect::from_center_size(right_r.center(), vec2(18.0, 18.0)),
+                                egui::Rect::from_center_size(right_r.center(), vec2(16.0, 16.0)),
                                 Icon::ArrowRight,
                                 if !next_enabled {
                                     palette.secondary.gamma_multiply(0.45)
@@ -3199,32 +3564,36 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
     let mut close_now = false;
     let mut chosen_chat: Option<u64> = None;
 
-    Window::new("Forward Message")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 380.0, 420.0))
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(14)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Forward to…")
-                        .size(15.0)
-                        .strong()
-                        .color(palette.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, palette, Icon::Close, 24.0, false, "Close (Esc)").clicked() {
-                        close_now = true;
-                    }
+    let mut fwd_open = true;
+    show_sheet_or_window(
+        ctx,
+        "Forward Message",
+        380.0,
+        420.0,
+        14,
+        14,
+        palette.panel,
+        palette,
+        &mut fwd_open,
+        |ui| {
+            let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
+            if !is_mobile {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Forward to…")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, palette, Icon::Close, 24.0, false, "Close (Esc)")
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
+                    });
                 });
-            });
+            }
             ui.add_space(4.0);
             Frame::new()
                 .fill(palette.surface)
@@ -3253,7 +3622,8 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
                     }
                     for (cid, cname, is_grp) in &targets {
                         let row_w = ui.available_width();
-                        let (r, resp) = ui.allocate_exact_size(vec2(row_w, 36.0), Sense::click());
+                        let row_h = if is_mobile { 46.0 } else { 36.0 };
+                        let (r, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_filled(
@@ -3283,7 +3653,11 @@ fn show_forward_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pale
                         }
                     }
                 });
-        });
+        },
+    );
+    if !fwd_open {
+        close_now = true;
+    }
 
     if let Some(target_cid) = chosen_chat {
         if app.multi_forward_msgs.len() > 1 {
@@ -3691,20 +4065,17 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
     };
 
     let mut open = true;
-    Window::new("Message Info")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 380.0, 420.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Message Info",
+        380.0,
+        420.0,
+        14,
+        16,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             // Message preview card
             Frame::new()
                 .fill(palette.bubble_out)
@@ -3802,7 +4173,8 @@ fn show_message_info_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: 
                         }
                     }
                 });
-        });
+        },
+    );
 
     if !open {
         app.message_info_target = None;
@@ -3815,20 +4187,17 @@ fn show_poll_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette
     }
     let mut open = true;
     let mut submit = false;
-    Window::new("Create WhatsApp Poll")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 420.0, 340.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(18)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Create WhatsApp Poll",
+        420.0,
+        340.0,
+        14,
+        18,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
                 RichText::new("Question")
@@ -3875,7 +4244,8 @@ fn show_poll_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette
                     }
                 });
             });
-        });
+        },
+    );
     if submit {
         app.submit_create_poll();
     } else if !open {
@@ -3889,20 +4259,17 @@ fn show_location_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
     }
     let mut open = true;
     let mut submit = false;
-    Window::new("Share Location")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 430.0, 350.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(18)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Share Location",
+        430.0,
+        350.0,
+        14,
+        18,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
             ui.label(
                 RichText::new("Paste Google Maps Link (optional auto-fill)")
@@ -3996,7 +4363,8 @@ fn show_location_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pal
                     }
                 });
             });
-        });
+        },
+    );
     if submit {
         app.submit_share_location();
     } else if !open {
@@ -4010,20 +4378,17 @@ fn show_new_group_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pa
     }
     let mut open = true;
     let mut submit = false;
-    Window::new("Create WhatsApp Group")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 420.0, 310.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(18)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Create WhatsApp Group",
+        420.0,
+        310.0,
+        14,
+        18,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
                 RichText::new("Group Subject")
@@ -4069,7 +4434,8 @@ fn show_new_group_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Pa
                     }
                 });
             });
-        });
+        },
+    );
     if submit {
         app.submit_create_group();
     } else if !open {
@@ -4088,20 +4454,17 @@ fn show_status_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
         .map(|a| a.status_updates.clone())
         .unwrap_or_default();
 
-    Window::new("WhatsApp Status (Last 48h)")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 480.0, 490.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(18)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "WhatsApp Status (Last 48h)",
+        480.0,
+        490.0,
+        14,
+        18,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             Frame::new()
                 .fill(palette.surface)
@@ -4224,7 +4587,8 @@ fn show_status_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palet
                         }
                     }
                 });
-        });
+        },
+    );
 
     if post_now {
         app.submit_post_status();
@@ -4335,20 +4699,17 @@ fn show_scheduled_reminders_modal(app: &mut ObsidianApp, ctx: &egui::Context, pa
     let mut cancel_rem_id: Option<u64> = None;
     let mut jump_rem: Option<(u64, u64, u64)> = None;
 
-    Window::new("Scheduled Messages & Reminders")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(responsive_modal_size(ctx, 480.0, 440.0))
-        .frame(
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline_strong))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(16)),
-        )
-        .show(ctx, |ui| {
+    show_sheet_or_window(
+        ctx,
+        "Scheduled Messages & Reminders",
+        480.0,
+        440.0,
+        14,
+        16,
+        palette.overlay,
+        palette,
+        &mut open,
+        |ui| {
             ScrollArea::vertical()
                 .id_salt("scheduled-reminders-scroll")
                 .show(ui, |ui| {
@@ -4497,7 +4858,8 @@ fn show_scheduled_reminders_modal(app: &mut ObsidianApp, ctx: &egui::Context, pa
                         }
                     }
                 });
-        });
+        },
+    );
 
     app.scheduled_modal_open = open;
     if let Some(id) = send_now_id {
@@ -4512,5 +4874,125 @@ fn show_scheduled_reminders_modal(app: &mut ObsidianApp, ctx: &egui::Context, pa
     if let Some((aid, cid, mid)) = jump_rem {
         app.scheduled_modal_open = false;
         app.jump_to_account_chat_msg(aid, cid, mid);
+    }
+}
+
+fn show_incoming_share_modal(app: &mut ObsidianApp, ctx: &egui::Context, palette: &Palette) {
+    let Some(share) = app.pending_incoming_share.clone() else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let max_w = (screen.width() - 28.0).min(420.0);
+    let max_h = (screen.height() - 48.0).min(540.0);
+    let mut open = true;
+    let mut picked: Option<(u64, u64)> = None;
+    let mut cancel = false;
+
+    egui::Window::new("Share to OnyxHub")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(max_w, max_h))
+        .frame(
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.outline_strong))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            let mut summary = String::new();
+            if let Some(p) = &share.file_path {
+                let fname = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Shared item");
+                summary.push_str(&format!("Attachment: {fname}"));
+            }
+            let t = share.text.trim();
+            if !t.is_empty() {
+                if !summary.is_empty() {
+                    summary.push('\n');
+                }
+                let preview: String = t.chars().take(120).collect();
+                summary.push_str(&preview);
+            }
+            if summary.is_empty() {
+                summary.push_str("Choose a chat to receive this shared item.");
+            }
+            ui.label(RichText::new(summary).size(12.0).color(palette.secondary));
+            ui.add_space(6.0);
+            ui.add(
+                TextEdit::singleline(&mut app.share_picker_query)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Search chats…"),
+            );
+            ui.add_space(6.0);
+            let q = app.share_picker_query.trim().to_lowercase();
+            let mut candidates: Vec<(u64, u64, String, String, i64)> = Vec::new();
+            for acc in &app.accounts {
+                if !acc.enabled || acc.provider.is_web_app() {
+                    continue;
+                }
+                for c in &acc.chats {
+                    if c.archived {
+                        continue;
+                    }
+                    if !q.is_empty() && !crate::search::chat_matches_query(c, &q) {
+                        continue;
+                    }
+                    candidates.push((
+                        acc.id,
+                        c.id,
+                        c.display_name().to_owned(),
+                        acc.name.clone(),
+                        c.last_timestamp_secs,
+                    ));
+                }
+            }
+            candidates.sort_by_key(|r| std::cmp::Reverse(r.4));
+            ScrollArea::vertical()
+                .id_salt("incoming-share-chats")
+                .max_height((max_h - 140.0).max(160.0))
+                .show(ui, |ui| {
+                    if candidates.is_empty() {
+                        ui.label(
+                            RichText::new("No matching chats found")
+                                .size(12.0)
+                                .color(palette.dim),
+                        );
+                    }
+                    for (aid, cid, cname, aname, _) in candidates.iter().take(60) {
+                        if ui
+                            .add_sized(
+                                vec2(ui.available_width(), 40.0),
+                                egui::Button::new(
+                                    RichText::new(format!("{cname} · {aname}"))
+                                        .size(13.0)
+                                        .color(palette.text),
+                                )
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            picked = Some((*aid, *cid));
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+            ui.add_space(6.0);
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+
+    if let Some((aid, cid)) = picked {
+        app.apply_incoming_share_to_chat(aid, cid);
+    } else if !open || cancel {
+        app.pending_incoming_share = None;
+        app.share_picker_query.clear();
     }
 }

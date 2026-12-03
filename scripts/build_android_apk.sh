@@ -44,8 +44,8 @@ mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name '*.class')
     --manifest "$APP_DIR/android/AndroidManifest.xml" \
     --min-sdk-version 24 \
     --target-sdk-version 34 \
-    --version-code 20101000 \
-    --version-name 2.1.1 \
+    --version-code 20500000 \
+    --version-name 2.5.0 \
     -o "$BUILD_DIR/unaligned.apk" \
     "$BUILD_DIR/res.zip"
 
@@ -69,8 +69,8 @@ mkdir -p "$APP_DIR/dist"
     --key-pass pass:obsidianchat-release \
     --v2-signing-enabled true \
     --v3-signing-enabled true \
-    --out "$APP_DIR/dist/obsidian-chat-android-arm64.apk" \
+    --out "$APP_DIR/dist/onyxhub-android-arm64.apk" \
     "$BUILD_DIR/aligned.apk"
 
 # F. Verify APK signature
-"$BUILD_TOOLS/apksigner" verify --verbose "$APP_DIR/dist/obsidian-chat-android-arm64.apk"
+"$BUILD_TOOLS/apksigner" verify --verbose "$APP_DIR/dist/onyxhub-android-arm64.apk"

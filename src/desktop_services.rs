@@ -99,7 +99,18 @@ pub enum UpdateCheckState {
         latest_tag: String,
         release_url: String,
         notes: String,
+        download_url: Option<String>,
+        asset_name: Option<String>,
     },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateDownloadState {
+    #[default]
+    Idle,
+    Downloading(String),
+    Ready(PathBuf),
     Error(String),
 }
 
@@ -1181,14 +1192,135 @@ fn fetch_latest_github_release(current_version: &str) -> UpdateCheckState {
         .to_owned();
 
     if parse_semver(&latest_tag) > parse_semver(current_version) {
+        let assets = json
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let picked = pick_platform_release_asset(assets);
         UpdateCheckState::UpdateAvailable {
             latest_tag,
             release_url,
             notes,
+            download_url: picked.as_ref().map(|(u, _)| u.clone()),
+            asset_name: picked.map(|(_, n)| n),
         }
     } else {
         UpdateCheckState::UpToDate { latest_tag }
     }
+}
+
+/// Picks the best GitHub release installer/archive asset `(browser_download_url, name)`
+/// for the current platform.
+pub fn pick_platform_release_asset(assets: &[serde_json::Value]) -> Option<(String, String)> {
+    let preferred_suffixes: &[&str] = if cfg!(target_os = "android") {
+        &["-android-arm64.apk", ".apk"]
+    } else if cfg!(target_os = "windows") {
+        &["-windows-x86_64.zip", ".zip"]
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            &["-macos-arm64.tar.gz", "-macos-x86_64.tar.gz"]
+        } else {
+            &["-macos-x86_64.tar.gz", "-macos-arm64.tar.gz"]
+        }
+    } else {
+        &[
+            "-linux-x86_64.AppImage",
+            "-linux-amd64.deb",
+            "-linux-x86_64.tar.gz",
+        ]
+    };
+
+    for suffix in preferred_suffixes {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if name.ends_with(suffix) && url.starts_with("https://") {
+                return Some((url.to_owned(), name.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Downloads a GitHub release asset to `dest_path` asynchronously (150 MB cap, atomic rename).
+pub fn download_release_asset_async(
+    url: String,
+    dest_path: PathBuf,
+) -> mpsc::Receiver<Result<PathBuf, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("onyxhub-update-dl".to_owned())
+        .spawn(move || {
+            let res = (|| -> Result<PathBuf, String> {
+                if !url.starts_with("https://") {
+                    return Err("Refusing non-HTTPS update URL.".to_owned());
+                }
+                if let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Could not prepare update folder: {e}"))?;
+                }
+                let config = ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(120)))
+                    .build();
+                let agent: ureq::Agent = config.into();
+                let mut resp = agent
+                    .get(&url)
+                    .header("User-Agent", "OnyxHub-Updater")
+                    .call()
+                    .map_err(|e| format!("Download failed: {e}"))?;
+                let part_path = dest_path.with_extension("part");
+                {
+                    use std::io::{Read, Write};
+                    let mut out = std::fs::File::create(&part_path)
+                        .map_err(|e| format!("Could not create temp update file: {e}"))?;
+                    let mut reader = resp.body_mut().as_reader().take(150 * 1024 * 1024);
+                    let mut buf = [0u8; 32768];
+                    let mut total = 0usize;
+                    loop {
+                        let n = reader
+                            .read(&mut buf)
+                            .map_err(|e| format!("Read error during update download: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        out.write_all(&buf[..n])
+                            .map_err(|e| format!("Write error saving update: {e}"))?;
+                    }
+                    if total < 1024 {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("Downloaded update file was unexpectedly empty.".to_owned());
+                    }
+                    let _ = out.sync_all();
+                }
+                std::fs::rename(&part_path, &dest_path)
+                    .map_err(|e| format!("Could not finalize update file: {e}"))?;
+                #[cfg(target_os = "linux")]
+                if dest_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(".AppImage"))
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &dest_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+                Ok(dest_path)
+            })();
+            let _ = tx.send(res);
+        });
+    rx
 }
 
 fn parse_semver(raw: &str) -> (u32, u32, u32) {
@@ -1647,7 +1779,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
              Type=Application\n\
              Name=OnyxHub\n\
              Comment=OnyxHub Multi-Account Messaging\n\
-             Exec=\"{exe_escaped}\"\n\
+             Exec=\"{exe_escaped}\" --background\n\
              Icon=obsidian-chat\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n"
@@ -1684,7 +1816,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <plist version=\"1.0\"><dict>\n\
              <key>Label</key><string>org.obsidianchat.app</string>\n\
-             <key>ProgramArguments</key><array><string>{exe_xml}</string></array>\n\
+             <key>ProgramArguments</key><array><string>{exe_xml}</string><string>--background</string></array>\n\
              <key>RunAtLoad</key><true/>\n\
              </dict></plist>\n"
         );
@@ -1709,7 +1841,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
         }
         let exe = std::env::current_exe()
             .map_err(|e| format!("Could not locate OnyxHub executable: {e}"))?;
-        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        let quoted = format!("\"{}\" --background", exe.to_string_lossy());
         let status = std::process::Command::new("reg")
             .args([
                 "add",
@@ -2378,5 +2510,30 @@ mod link_preview_tests {
             Some((51.5074, -0.1278))
         );
         assert_eq!(parse_maps_coords("999.0, 20.0"), None);
+    }
+
+    #[test]
+    fn picks_platform_release_asset_correctly() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "onyxhub-v2.5.0-linux-x86_64.tar.gz",
+                "browser_download_url": "https://example.com/linux.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "onyxhub-v2.5.0-linux-x86_64.AppImage",
+                "browser_download_url": "https://example.com/OnyxHub.AppImage"
+            }),
+            serde_json::json!({
+                "name": "onyxhub-v2.5.0-android-arm64.apk",
+                "browser_download_url": "https://example.com/OnyxHub.apk"
+            }),
+            serde_json::json!({
+                "name": "onyxhub-v2.5.0-windows-x86_64.zip",
+                "browser_download_url": "https://example.com/win.zip"
+            }),
+        ];
+        let picked = pick_platform_release_asset(&assets).expect("platform asset should match");
+        assert!(picked.0.starts_with("https://"));
+        assert!(!picked.1.is_empty());
     }
 }

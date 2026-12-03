@@ -105,6 +105,68 @@ pub fn parse_query(raw: &str) -> ParsedSearchQuery {
     parsed
 }
 
+/// Returns `true` if a chat matches a lowercased search query across display name,
+/// original name, local nickname override, phone number, chat notes, or last message preview.
+pub fn chat_matches_query(chat: &Chat, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    chat.display_name().to_lowercase().contains(query_lower)
+        || chat.name.to_lowercase().contains(query_lower)
+        || chat
+            .nickname
+            .as_deref()
+            .is_some_and(|n| n.to_lowercase().contains(query_lower))
+        || chat.phone.to_lowercase().contains(query_lower)
+        || chat.notes.to_lowercase().contains(query_lower)
+        || chat.last_preview().to_lowercase().contains(query_lower)
+}
+
+/// Computes a cross-account contact deduplication key for Unified Chat merging.
+pub fn normalized_contact_key(chat: &Chat) -> String {
+    if !chat.is_group {
+        let mut digits: String = chat.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() < 7 {
+            if let Some(jid) = &chat.wa_jid {
+                let user = jid.split('@').next().unwrap_or("");
+                let jid_digits: String = user.chars().filter(|c| c.is_ascii_digit()).collect();
+                if jid_digits.len() >= 7 {
+                    digits = jid_digits;
+                }
+            }
+        }
+        if digits.len() >= 7 {
+            let start = digits.len().saturating_sub(10);
+            return format!("pn:{}", &digits[start..]);
+        }
+    }
+    let prefix = if chat.is_group { "grp" } else { "dm" };
+    format!("{prefix}:{}", chat.display_name().trim().to_lowercase())
+}
+
+/// Deduplicates already-sorted `(acc_idx, chat_idx, pinned, last_ts)` Unified Chat rows
+/// by `normalized_contact_key`, returning `(acc_idx, chat_idx, pinned, last_ts, merged_count)`.
+pub fn merge_unified_chat_rows(
+    accounts: &[crate::model::Account],
+    rows: Vec<(usize, usize, bool, i64)>,
+) -> Vec<(usize, usize, bool, i64, usize)> {
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<(usize, usize, bool, i64, usize)> = Vec::with_capacity(rows.len());
+    for (acc_idx, chat_idx, pinned, last_ts) in rows {
+        let Some(chat) = accounts.get(acc_idx).and_then(|a| a.chats.get(chat_idx)) else {
+            continue;
+        };
+        let key = normalized_contact_key(chat);
+        if let Some(&pos) = index_by_key.get(&key) {
+            out[pos].4 += 1;
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push((acc_idx, chat_idx, pinned, last_ts, 1));
+        }
+    }
+    out
+}
+
 /// Returns `true` if any text terms, operators, or non-`All` filter chips are active.
 pub fn is_active(parsed: &ParsedSearchQuery, kind: SearchFilterKind) -> bool {
     kind != SearchFilterKind::All
@@ -863,8 +925,63 @@ mod tests {
         assert!(!crate::model::AppSettings::default().unified_chat);
         let parsed: crate::model::AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!parsed.unified_chat);
+        assert!(!parsed.biometric_unlock_enabled);
+        assert!(!parsed.away_reply_enabled);
+        assert!(parsed.away_reply_only_quiet_hours);
+        assert!(parsed.merge_unified_contacts);
         let enabled: crate::model::AppSettings =
             serde_json::from_str(r#"{"unified_chat": true}"#).unwrap();
         assert!(enabled.unified_chat);
+    }
+
+    #[test]
+    fn chat_search_matches_nicknames_notes_and_merges_unified_contacts() {
+        use crate::model::{Account, AccountProvider, NotificationTone};
+
+        let mut c1 = base_chat(Vec::new());
+        c1.id = 10;
+        c1.phone = "+90 555 111 2233".to_owned();
+        c1.nickname = Some("Plumber".to_owned());
+        c1.notes = "Fixed kitchen sink".to_owned();
+        assert!(chat_matches_query(&c1, "plumber"));
+        assert!(chat_matches_query(&c1, "kitchen"));
+        assert!(!chat_matches_query(&c1, "nonexistent"));
+
+        let mut c2 = c1.clone();
+        c2.id = 20;
+        c2.phone = "905551112233".to_owned();
+        let mut c3 = base_chat(Vec::new());
+        c3.id = 30;
+        c3.name = "Bob".to_owned();
+        c3.phone = "+1 555 999 0000".to_owned();
+
+        let mk_acc = |id: u64, chats: Vec<Chat>| Account {
+            id,
+            provider: AccountProvider::WhatsApp,
+            name: format!("Acc{id}"),
+            initials: "A".to_owned(),
+            phone: String::new(),
+            teams_url: String::new(),
+            teams_auto_launch: false,
+            color_rgb: [0, 168, 132],
+            enabled: true,
+            muted: false,
+            notify_sound: NotificationTone::Default,
+            live_synced: true,
+            contact_names: HashMap::new(),
+            lid_pn_map: HashMap::new(),
+            saved_stickers: Vec::new(),
+            status_updates: Vec::new(),
+            chats,
+            active_chat_id: None,
+        };
+        let accounts = vec![mk_acc(1, vec![c1]), mk_acc(2, vec![c2, c3])];
+        let merged = merge_unified_chat_rows(
+            &accounts,
+            vec![(0, 0, false, 300), (1, 0, false, 200), (1, 1, false, 100)],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], (0, 0, false, 300, 2));
+        assert_eq!(merged[1], (1, 1, false, 100, 1));
     }
 }

@@ -283,6 +283,67 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
 
             ui.add_space(8.0);
 
+            let has_wa_session = app.accounts.iter().any(|a| {
+                a.enabled
+                    && !a.provider.is_web_app()
+                    && (app.link_status(a.id).is_connected() || !a.chats.is_empty())
+            });
+            if has_wa_session
+                && !app.settings.run_in_background
+                && !app.settings.bg_permission_dismissed
+                && app.screenshot_path.is_none()
+            {
+                let mut enable_bg = false;
+                Frame::new()
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 22.0).max(150.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new("Receive messages in background?")
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Allow OnyxHub to stay connected and start on login so messages arrive before you open it.",
+                            )
+                            .size(11.2)
+                            .color(palette.secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Allow")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                enable_bg = true;
+                            }
+                            if ui.small_button("Not Now").clicked() {
+                                app.settings.bg_permission_dismissed = true;
+                                app.dirty = true;
+                            }
+                        });
+                    });
+                if enable_bg {
+                    app.set_run_in_background(true);
+                }
+                ui.add_space(6.0);
+            }
+
             if unified {
                 let web_apps: Vec<(u64, String, Color32, usize)> = app
                     .accounts
@@ -621,12 +682,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                 if !matches_filter {
                     continue;
                 }
-                if !query.is_empty()
-                    && !c.display_name().to_lowercase().contains(&query)
-                    && !c.name.to_lowercase().contains(&query)
-                    && !c.last_preview().to_lowercase().contains(&query)
-                    && !c.phone.to_lowercase().contains(&query)
-                {
+                if !query.is_empty() && !crate::search::chat_matches_query(c, &query) {
                     continue;
                 }
                 rows.push((acc_idx, chat_idx, c.pinned, c.last_timestamp_secs));
@@ -637,6 +693,14 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
     if unified {
         rows.sort_by_key(|r| (std::cmp::Reverse(r.2), std::cmp::Reverse(r.3)));
     }
+    let rows: Vec<(usize, usize, bool, i64, usize)> =
+        if unified && app.settings.merge_unified_contacts {
+            crate::search::merge_unified_chat_rows(&app.accounts, rows)
+        } else {
+            rows.into_iter()
+                .map(|(a, c, p, ts)| (a, c, p, ts, 1usize))
+                .collect()
+        };
 
     let mut selected_row_rect: Option<egui::Rect> = None;
     let mut missing_avatars: Vec<String> = Vec::new();
@@ -686,7 +750,7 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                         .inner_margin(Margin::symmetric(6, 0))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
-                            for &(acc_idx, chat_idx, _, _) in &rows[row_range] {
+                            for &(acc_idx, chat_idx, _, _, merged_count) in &rows[row_range] {
                                 let acc = &accounts[acc_idx];
                                 let row_account_id = acc.id;
                                 let row_account_color = acc.color();
@@ -906,6 +970,34 @@ fn show_contents(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                         );
                                         paint_icon(ui.painter(), mr, Icon::BellOff, palette.dim);
                                         badge_right -= 16.0;
+                                    }
+
+                                    if merged_count > 1 {
+                                        let m_txt = format!("+{}", merged_count - 1);
+                                        let mg = ui.painter().layout_no_wrap(
+                                            m_txt,
+                                            FontId::proportional(9.5),
+                                            palette.secondary,
+                                        );
+                                        let mw = (mg.size().x + 8.0).max(20.0);
+                                        let mr = egui::Rect::from_min_size(
+                                            pos2(badge_right - mw, rect.bottom() - 22.0),
+                                            vec2(mw, 15.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            mr,
+                                            CornerRadius::same(7),
+                                            palette.surface_active,
+                                        );
+                                        ui.painter().galley(
+                                            pos2(
+                                                mr.center().x - mg.size().x * 0.5,
+                                                mr.center().y - mg.size().y * 0.5,
+                                            ),
+                                            mg,
+                                            palette.secondary,
+                                        );
+                                        badge_right -= mw + 5.0;
                                     }
 
                                     let mut preview_x = text_left;

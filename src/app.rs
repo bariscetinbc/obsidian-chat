@@ -8,11 +8,11 @@ use chrono::TimeZone;
 
 use crate::desktop_services::{
     AudioPlayer, DesktopNotificationHub, GifSearchItem, LinkPreview, NotificationReplyEvent,
-    TrayManager, UpdateCheckState, VoiceRecorder, check_github_updates_async, classify_file,
-    decrypt_backup_bytes, encrypt_backup_bytes, fetch_link_preview_sync, fetch_tenor_media_bytes,
-    is_encrypted_backup, parse_maps_coords, pick_file_async, play_notification_tone,
-    read_clipboard_image_png, search_gifs_async, send_os_notification, transcribe_voice_async,
-    translate_text_async,
+    TrayManager, UpdateCheckState, UpdateDownloadState, VoiceRecorder, check_github_updates_async,
+    classify_file, decrypt_backup_bytes, download_release_asset_async, encrypt_backup_bytes,
+    fetch_link_preview_sync, fetch_tenor_media_bytes, is_encrypted_backup, open_local_file,
+    parse_maps_coords, pick_file_async, play_notification_tone, read_clipboard_image_png,
+    search_gifs_async, send_os_notification, transcribe_voice_async, translate_text_async,
 };
 #[cfg(not(target_os = "android"))]
 use crate::desktop_services::{TrayAction, format_window_title};
@@ -257,13 +257,21 @@ pub struct ObsidianApp {
     pub highlight_msg: Option<(u64, Instant)>,
     pub update_state: UpdateCheckState,
     pub update_rx: Option<std::sync::mpsc::Receiver<UpdateCheckState>>,
+    pub update_download_state: UpdateDownloadState,
+    pub update_download_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     pub update_notify_up_to_date: bool,
     pub update_banner_dismissed: bool,
+    pub pending_incoming_share: Option<crate::android_bridge::IncomingShare>,
+    pub share_picker_query: String,
+    pub biometric_auto_prompted: bool,
+    pub contact_info_gallery_query: String,
+    away_replied_chats: HashMap<(u64, u64), Instant>,
 
     // Desktop system tray & background mode
     pub tray: Option<TrayManager>,
     pub notif_hub: Option<DesktopNotificationHub>,
     pub force_quit: bool,
+    pub start_hidden_to_tray: bool,
     pub window_focused: bool,
     pub last_window_title: String,
 
@@ -287,6 +295,11 @@ pub struct ObsidianApp {
     pub mobile_tab: MobileTab,
     pub mobile_inbox_account: Option<u64>,
     pub mobile_settings_in_detail: bool,
+    pub mobile_msg_sheet: Option<(u64, u64)>,
+    pub mobile_chat_sheet: Option<(u64, u64)>,
+    pub mobile_search_open: bool,
+    pub mobile_long_press: Option<(u64, Instant, egui::Pos2)>,
+    pub mobile_edge_swipe_start: Option<egui::Pos2>,
     pub dragging_account_id: Option<u64>,
     pub dragging_account_start_y: f32,
 
@@ -368,6 +381,7 @@ pub struct ObsidianApp {
         crate::theme::AccentPreset,
         u16,
         bool,
+        bool,
     )>,
     pub last_applied_zoom: f32,
 
@@ -395,6 +409,10 @@ pub struct ObsidianApp {
 
 impl ObsidianApp {
     pub fn new(screenshot_path: Option<PathBuf>) -> Self {
+        Self::new_with_options(screenshot_path, false)
+    }
+
+    pub fn new_with_options(screenshot_path: Option<PathBuf>, start_background: bool) -> Self {
         let is_screenshot = screenshot_path.is_some();
         let state_path = if is_screenshot {
             None
@@ -479,10 +497,18 @@ impl ObsidianApp {
             );
 
         let locked = persisted.settings.app_lock_enabled && !is_screenshot;
+        let start_hidden_to_tray =
+            start_background && !is_screenshot && persisted.settings.run_in_background;
+        if start_hidden_to_tray {
+            persisted.settings.show_tray_icon = true;
+            persisted.settings.close_to_tray = true;
+        }
         let show_tray_on_start = !is_screenshot && persisted.settings.show_tray_icon;
         let live = if is_screenshot {
             None
         } else {
+            crate::live::mark_ui_attached();
+            crate::live::sync_bg_notify_config(&persisted.settings, &persisted.accounts);
             Some(LiveManager::spawn())
         };
 
@@ -631,8 +657,15 @@ impl ObsidianApp {
             } else {
                 Some(check_github_updates_async(env!("CARGO_PKG_VERSION")))
             },
+            update_download_state: UpdateDownloadState::Idle,
+            update_download_rx: None,
             update_notify_up_to_date: false,
             update_banner_dismissed: false,
+            pending_incoming_share: None,
+            share_picker_query: String::new(),
+            biometric_auto_prompted: false,
+            contact_info_gallery_query: String::new(),
+            away_replied_chats: HashMap::new(),
 
             tray: if show_tray_on_start {
                 Some(TrayManager::start())
@@ -641,6 +674,7 @@ impl ObsidianApp {
             },
             notif_hub: None,
             force_quit: false,
+            start_hidden_to_tray,
             window_focused: true,
             last_window_title: "OnyxHub".to_owned(),
 
@@ -663,6 +697,11 @@ impl ObsidianApp {
             mobile_tab: MobileTab::Inbox,
             mobile_inbox_account: init_mobile_account,
             mobile_settings_in_detail: false,
+            mobile_msg_sheet: None,
+            mobile_chat_sheet: None,
+            mobile_search_open: false,
+            mobile_long_press: None,
+            mobile_edge_swipe_start: None,
             dragging_account_id: None,
             dragging_account_start_y: 0.0,
 
@@ -882,28 +921,34 @@ impl ObsidianApp {
         }
 
         // Auto-go-live on normal launch (skipped during automated `--screenshot`):
-        // - Every enabled WhatsApp account with a saved session reconnects silently.
+        // - Every enabled WhatsApp account with a saved session reconnects (or reuses an
+        //   already-live background service connection).
         // - If the active WhatsApp account is not linked yet, start connecting immediately so
         //   its live QR code renders directly inside the main workspace pane.
-        if !is_screenshot && !app.accounts.is_empty() {
-            let saved_ids: Vec<u64> = app
-                .accounts
-                .iter()
-                .filter(|a| {
-                    a.provider == AccountProvider::WhatsApp && a.enabled && has_saved_session(a.id)
-                })
-                .map(|a| a.id)
-                .collect();
-            for id in &saved_ids {
-                app.start_live_connect(*id, false);
-            }
-            let active_id = app.active_account_id;
-            let active_is_wa = app
-                .accounts
-                .iter()
-                .any(|a| a.id == active_id && a.provider == AccountProvider::WhatsApp && a.enabled);
-            if active_is_wa && !saved_ids.contains(&active_id) {
-                app.start_live_connect(active_id, false);
+        if !is_screenshot {
+            #[cfg(target_os = "android")]
+            crate::android_bridge::set_android_background_enabled(app.settings.run_in_background);
+            if !app.accounts.is_empty() {
+                let saved_ids: Vec<u64> = app
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        a.provider == AccountProvider::WhatsApp
+                            && a.enabled
+                            && has_saved_session(a.id)
+                    })
+                    .map(|a| a.id)
+                    .collect();
+                for id in &saved_ids {
+                    app.ensure_live_connected(*id);
+                }
+                let active_id = app.active_account_id;
+                let active_is_wa = app.accounts.iter().any(|a| {
+                    a.id == active_id && a.provider == AccountProvider::WhatsApp && a.enabled
+                });
+                if active_is_wa && !saved_ids.contains(&active_id) {
+                    app.start_live_connect(active_id, false);
+                }
             }
         }
 
@@ -915,6 +960,75 @@ impl ObsidianApp {
             .get(&account_id)
             .cloned()
             .unwrap_or(LiveLinkStatus::Offline)
+    }
+
+    pub fn ensure_live_connected(&mut self, account_id: u64) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let db_path = session_db_path(account_id);
+        if !self.link_status(account_id).is_connected() {
+            self.link_statuses
+                .insert(account_id, LiveLinkStatus::Connecting);
+        }
+        live.send(LiveCommand::EnsureConnected {
+            account_id,
+            db_path,
+        });
+    }
+
+    pub fn set_run_in_background(&mut self, enabled: bool) {
+        self.settings.run_in_background = enabled;
+        self.settings.bg_permission_dismissed = true;
+        self.dirty = true;
+        crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
+        #[cfg(target_os = "android")]
+        {
+            if enabled {
+                if !crate::android_bridge::android_has_notification_permission() {
+                    crate::android_bridge::android_request_notification_permission();
+                }
+                crate::android_bridge::set_android_background_enabled(true);
+                self.push_toast(
+                    "Background Sync Enabled",
+                    "OnyxHub will stay connected to deliver messages before you open the app.",
+                    "System",
+                );
+            } else {
+                crate::android_bridge::set_android_background_enabled(false);
+                self.push_toast(
+                    "Background Sync Off",
+                    "OnyxHub will no longer run in the background.",
+                    "System",
+                );
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if enabled {
+                self.settings.show_tray_icon = true;
+                self.settings.close_to_tray = true;
+                self.settings.start_on_login = true;
+                if let Err(err) = crate::desktop_services::set_start_on_login(true) {
+                    self.push_toast("Startup Permission Notice", err, "System");
+                } else {
+                    self.push_toast(
+                        "Background Sync Enabled",
+                        "OnyxHub will stay in your tray and start quietly on login.",
+                        "System",
+                    );
+                }
+            } else {
+                self.settings.start_on_login = false;
+                self.settings.close_to_tray = false;
+                let _ = crate::desktop_services::set_start_on_login(false);
+                self.push_toast(
+                    "Background Sync Off",
+                    "OnyxHub will close completely when you exit the window.",
+                    "System",
+                );
+            }
+        }
     }
 
     pub fn start_live_connect(&mut self, account_id: u64, open_modal: bool) {
@@ -1051,6 +1165,8 @@ impl ObsidianApp {
             self.conv_search_open = false;
             self.conv_search_query.clear();
             self.chat_search.clear();
+            self.mobile_msg_sheet = None;
+            self.mobile_chat_sheet = None;
         }
         self.sync_progress.remove(&account_id);
         self.dirty = true;
@@ -2636,7 +2752,12 @@ impl ObsidianApp {
         let new_msg_id = self.alloc_id();
         let is_active_account = self.active_account_id == account_id;
         let my_digits = self.account_own_digits(account_id);
-        let mut notify_info: Option<(u64, u64, String, String, String)> = None;
+        let away_cfg_enabled = self.settings.away_reply_enabled;
+        let away_cfg_only_quiet = self.settings.away_reply_only_quiet_hours;
+        let away_cfg_in_quiet = self.in_quiet_hours();
+        let away_cfg_msg = self.settings.away_reply_message.trim().to_owned();
+        let mut notify_info: Option<(u64, u64, String, String, String, String)> = None;
+        let mut away_reply_target: Option<(u64, u64, String)> = None;
 
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
             if !acc.live_synced {
@@ -2827,7 +2948,32 @@ impl ObsidianApp {
                         chat.name.clone(),
                         preview_text,
                         acc_name,
+                        lm.wa_id.clone(),
                     ));
+                }
+            }
+            if !is_group_chat && !acc_muted && !chat.muted {
+                let fresh_for_away = chrono::Utc::now().timestamp() - lm.timestamp_secs <= 120;
+                let cooldown_elapsed = self
+                    .away_replied_chats
+                    .get(&(account_id, chat.id))
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1800));
+                let has_content = !lm.body.trim().is_empty()
+                    || lm.media_caption.is_some()
+                    || lm.attachment.is_some()
+                    || lm.voice_note.is_some();
+                if should_send_away_reply(
+                    away_cfg_enabled,
+                    away_cfg_only_quiet,
+                    away_cfg_in_quiet,
+                    is_group_chat,
+                    lm.outgoing,
+                    fresh_for_away,
+                    cooldown_elapsed,
+                    has_content && !away_cfg_msg.is_empty(),
+                ) && chat.wa_jid.is_some()
+                {
+                    away_reply_target = Some((account_id, chat.id, away_cfg_msg));
                 }
             }
             chat.typing_text = None;
@@ -2911,8 +3057,15 @@ impl ObsidianApp {
             }
         }
 
-        if let Some((acc_id, cid, title, body, acc_name)) = notify_info {
-            self.notify_incoming_message(acc_id, cid, &title, &body, &acc_name);
+        if let Some((acc_id, cid, title, body, acc_name, wa_id)) = notify_info {
+            if !crate::live::take_bg_notified(&wa_id) {
+                self.notify_incoming_message(acc_id, cid, &title, &body, &acc_name);
+            }
+        }
+        if let Some((acc_id, cid, reply_text)) = away_reply_target {
+            self.send_quick_reply(acc_id, cid, &reply_text);
+            self.away_replied_chats
+                .insert((acc_id, cid), Instant::now());
         }
         self.dirty = true;
     }
@@ -3030,6 +3183,7 @@ impl ObsidianApp {
         }
         self.dirty = false;
         self.last_save_at = std::time::Instant::now();
+        crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
         let Some(path) = self.state_path.clone() else {
             return;
         };
@@ -3055,6 +3209,7 @@ impl ObsidianApp {
         }
         self.dirty = false;
         self.last_save_at = std::time::Instant::now();
+        crate::live::sync_bg_notify_config(&self.settings, &self.accounts);
         let Some(path) = self.state_path.clone() else {
             return;
         };
@@ -3422,7 +3577,7 @@ impl ObsidianApp {
             send_os_notification(title.clone(), body.clone());
         }
         #[cfg(target_os = "android")]
-        crate::android_bridge::android_notify_message(&title, &body);
+        crate::android_bridge::android_notify_chat_message(account_id, chat_id, &title, &body);
         if self.settings.notification_sound {
             let tone = self
                 .accounts
@@ -5270,6 +5425,94 @@ impl ObsidianApp {
             }
         }
 
+        // 2b. Poll in-app update download
+        if let Some(rx) = &self.update_download_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.update_download_rx = None;
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("update")
+                        .to_owned();
+                    self.update_download_state = UpdateDownloadState::Ready(path.clone());
+                    #[cfg(target_os = "android")]
+                    {
+                        let launched =
+                            crate::android_bridge::android_install_apk(&path.to_string_lossy());
+                        self.push_toast(
+                            "Update Ready",
+                            if launched {
+                                format!("Opening installer for {fname}…")
+                            } else {
+                                format!("Downloaded {fname}. Tap Install to finish.")
+                            },
+                            "System",
+                        );
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        open_local_file(path.parent().unwrap_or(&path));
+                        self.push_toast(
+                            "Update Downloaded",
+                            format!("Saved {fname} and opened your downloads folder."),
+                            "System",
+                        );
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.update_download_rx = None;
+                    self.update_download_state = UpdateDownloadState::Error(err.clone());
+                    self.push_toast("Update Download Failed", err, "System");
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_download_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 2c. Drain Android notification inline replies / mark-read actions, biometric unlocks & Share Sheet payloads
+        for action in crate::android_bridge::drain_android_notif_actions() {
+            match action {
+                crate::android_bridge::AndroidNotifAction::Reply {
+                    account_id,
+                    chat_id,
+                    text,
+                } => {
+                    self.send_quick_reply(account_id, chat_id, &text);
+                }
+                crate::android_bridge::AndroidNotifAction::MarkRead {
+                    account_id,
+                    chat_id,
+                } => {
+                    if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                        if let Some(c) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                            c.unread_count = 0;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if crate::android_bridge::take_android_biometric_unlocked() {
+            self.locked = false;
+            self.lock_pin_input.clear();
+            self.lock_error = None;
+            self.biometric_auto_prompted = false;
+            self.last_activity_at = Instant::now();
+            ctx.request_repaint();
+        }
+        if self.screenshot_path.is_none() && !self.locked {
+            if let Some(share) = crate::android_bridge::poll_android_incoming_share() {
+                self.pending_incoming_share = Some(share);
+                self.share_picker_query.clear();
+                ctx.request_repaint();
+            }
+        }
+
         // 3. Keep system tray & interactive desktop notification hub alive
         if self.screenshot_path.is_none() {
             if self.notif_hub.is_none() {
@@ -5981,6 +6224,8 @@ impl ObsidianApp {
         self.emoji_picker_open = false;
         self.emoji_react_target_msg = None;
         self.attach_menu_open = false;
+        self.mobile_msg_sheet = None;
+        self.mobile_chat_sheet = None;
         self.conv_search_match_idx = 0;
         self.conv_search_last_key.clear();
         if chat_changed || had_unread {
@@ -6215,6 +6460,57 @@ impl ObsidianApp {
         self.select_chat(chat_id);
         self.mobile_show_conversation = true;
         self.chat_anim_start = self.last_time_sec;
+    }
+
+    pub fn start_one_tap_update(&mut self, url: String, asset_name: String) {
+        if self.update_download_rx.is_some() {
+            return;
+        }
+        let safe_name = asset_name
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("onyxhub-update")
+            .to_owned();
+        let dest_dir = if let Some(android_dir) = crate::android_bridge::android_updates_dir() {
+            android_dir
+        } else {
+            let raw = self.settings.download_folder.trim();
+            if let Some(rest) = raw.strip_prefix("~/") {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(raw))
+            } else {
+                PathBuf::from(raw)
+            }
+        };
+        let dest = dest_dir.join(&safe_name);
+        self.update_download_state = UpdateDownloadState::Downloading(safe_name);
+        self.update_download_rx = Some(download_release_asset_async(url, dest));
+    }
+
+    pub fn apply_incoming_share_to_chat(&mut self, account_id: u64, chat_id: u64) {
+        let Some(share) = self.pending_incoming_share.take() else {
+            return;
+        };
+        self.open_mobile_chat(account_id, chat_id);
+        if !share.text.trim().is_empty() {
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                if let Some(c) = acc.chats.iter_mut().find(|c| c.id == chat_id) {
+                    if c.draft.trim().is_empty() {
+                        c.draft = share.text.clone();
+                    } else {
+                        c.draft.push(' ');
+                        c.draft.push_str(&share.text);
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+        if let Some(path) = share.file_path {
+            self.attach_file_from_path(PathBuf::from(path));
+        }
     }
 
     pub fn send_draft(&mut self) {
@@ -8445,6 +8741,26 @@ fn default_state_path() -> Option<PathBuf> {
     Some(crate::model::app_data_dir().join("state.json"))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn should_send_away_reply(
+    enabled: bool,
+    only_quiet_hours: bool,
+    in_quiet_hours: bool,
+    is_group: bool,
+    is_outgoing: bool,
+    is_recent: bool,
+    cooldown_elapsed: bool,
+    has_payload: bool,
+) -> bool {
+    enabled
+        && has_payload
+        && !is_group
+        && !is_outgoing
+        && is_recent
+        && cooldown_elapsed
+        && (!only_quiet_hours || in_quiet_hours)
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
@@ -8523,5 +8839,33 @@ mod perf_tests {
         let inc_headers: Vec<_> = inc.iter().map(|m| m.date_header.clone()).collect();
         let full_headers: Vec<_> = full.iter().map(|m| m.date_header.clone()).collect();
         assert_eq!(inc_headers, full_headers);
+    }
+
+    #[test]
+    fn away_reply_guard_enforces_quiet_hours_group_and_cooldown() {
+        assert!(should_send_away_reply(
+            true, true, true, false, false, true, true, true
+        ));
+        // Suppressed outside quiet hours when only_quiet_hours=true
+        assert!(!should_send_away_reply(
+            true, true, false, false, false, true, true, true
+        ));
+        // Allowed outside quiet hours when only_quiet_hours=false
+        assert!(should_send_away_reply(
+            true, false, false, false, false, true, true, true
+        ));
+        // Never reply to groups, outgoing messages, stale history, or active cooldown
+        assert!(!should_send_away_reply(
+            true, false, true, true, false, true, true, true
+        ));
+        assert!(!should_send_away_reply(
+            true, false, true, false, true, true, true, true
+        ));
+        assert!(!should_send_away_reply(
+            true, false, true, false, false, false, true, true
+        ));
+        assert!(!should_send_away_reply(
+            true, false, true, false, false, true, false, true
+        ));
     }
 }

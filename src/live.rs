@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use chrono::{Local, TimeZone};
+use chrono::{Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
@@ -26,8 +26,9 @@ use whatsapp_rust::{
 };
 
 use crate::model::{
-    DeliveryStatus, DocAttachment, GroupMember, MediaDownloadSpec, MediaKind, QuotedReply,
-    SharedContact, SharedLocation, SharedPoll, StatusUpdate, VoiceNote,
+    Account, AccountProvider, AppSettings, DeliveryStatus, DocAttachment, GroupMember,
+    MediaDownloadSpec, MediaKind, QuotedReply, SharedContact, SharedLocation, SharedPoll,
+    StatusUpdate, VoiceNote,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -429,6 +430,10 @@ pub enum LiveCommand {
         account_id: u64,
         db_path: PathBuf,
     },
+    EnsureConnected {
+        account_id: u64,
+        db_path: PathBuf,
+    },
     Relink {
         account_id: u64,
         db_path: PathBuf,
@@ -605,14 +610,171 @@ impl UiWaker {
     }
 }
 
+static UI_ATTACHED: AtomicBool = AtomicBool::new(false);
+static UI_LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_LIVE: OnceLock<LiveManager> = OnceLock::new();
+static BG_NOTIFY_CONFIG: OnceLock<Mutex<BgNotifyConfig>> = OnceLock::new();
+static BG_NOTIFIED_WA_IDS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BgNotifyConfig {
+    pub enabled: bool,
+    pub show_name: bool,
+    pub show_preview: bool,
+    pub global_mute: bool,
+    pub mute_groups_only: bool,
+    pub quiet_hours_enabled: bool,
+    pub quiet_hours_start: String,
+    pub quiet_hours_end: String,
+    pub account_names: HashMap<u64, String>,
+    pub muted_accounts: HashSet<u64>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub chat_ids_by_jid: HashMap<(u64, String), u64>,
+}
+
+fn epoch_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn mark_ui_attached() {
+    UI_ATTACHED.store(true, Ordering::Release);
+    UI_LAST_TICK_MS.store(epoch_millis_now(), Ordering::Release);
+}
+
+pub fn mark_ui_active() {
+    UI_LAST_TICK_MS.store(epoch_millis_now(), Ordering::Release);
+}
+
+pub fn is_ui_backgrounded() -> bool {
+    if !UI_ATTACHED.load(Ordering::Acquire) {
+        return true;
+    }
+    epoch_millis_now().saturating_sub(UI_LAST_TICK_MS.load(Ordering::Acquire)) > 2500
+}
+
+pub fn sync_bg_notify_config(settings: &AppSettings, accounts: &[Account]) {
+    let mut chat_ids_by_jid = HashMap::new();
+    for acc in accounts {
+        for chat in &acc.chats {
+            if let Some(j) = &chat.wa_jid {
+                chat_ids_by_jid.insert((acc.id, j.clone()), chat.id);
+            }
+            if let Some(aj) = &chat.alt_jid {
+                chat_ids_by_jid.insert((acc.id, aj.clone()), chat.id);
+            }
+        }
+    }
+    let cfg = BgNotifyConfig {
+        enabled: settings.notifications_enabled,
+        show_name: settings.notify_show_name,
+        show_preview: settings.notify_show_preview,
+        global_mute: settings.global_mute,
+        mute_groups_only: settings.mute_groups_only,
+        quiet_hours_enabled: settings.quiet_hours_enabled,
+        quiet_hours_start: settings.quiet_hours_start.clone(),
+        quiet_hours_end: settings.quiet_hours_end.clone(),
+        account_names: accounts.iter().map(|a| (a.id, a.name.clone())).collect(),
+        muted_accounts: accounts.iter().filter(|a| a.muted).map(|a| a.id).collect(),
+        chat_ids_by_jid,
+    };
+    let slot = BG_NOTIFY_CONFIG.get_or_init(|| Mutex::new(BgNotifyConfig::default()));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = cfg;
+    }
+}
+
+fn parse_hhmm_mins(s: &str) -> Option<u16> {
+    let (h, m) = s.trim().split_once(':')?;
+    let hh: u16 = h.parse().ok()?;
+    let mm: u16 = m.parse().ok()?;
+    if hh >= 24 || mm >= 60 {
+        return None;
+    }
+    Some(hh * 60 + mm)
+}
+
+pub(crate) fn should_send_bg_notification(
+    cfg: &BgNotifyConfig,
+    account_id: u64,
+    is_group: bool,
+    cur_mins: u16,
+) -> bool {
+    if !cfg.enabled || cfg.global_mute || cfg.muted_accounts.contains(&account_id) {
+        return false;
+    }
+    if cfg.mute_groups_only && is_group {
+        return false;
+    }
+    if cfg.quiet_hours_enabled {
+        if let (Some(start), Some(end)) = (
+            parse_hhmm_mins(&cfg.quiet_hours_start),
+            parse_hhmm_mins(&cfg.quiet_hours_end),
+        ) {
+            let in_quiet = if start <= end {
+                cur_mins >= start && cur_mins < end
+            } else {
+                cur_mins >= start || cur_mins < end
+            };
+            if in_quiet {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn record_bg_notified(wa_id: &str) {
+    if wa_id.is_empty() {
+        return;
+    }
+    let slot = BG_NOTIFIED_WA_IDS.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut guard) = slot.lock() {
+        if guard.iter().any(|s| s == wa_id) {
+            return;
+        }
+        if guard.len() >= 256 {
+            guard.pop_front();
+        }
+        guard.push_back(wa_id.to_owned());
+    }
+}
+
+pub fn take_bg_notified(wa_id: &str) -> bool {
+    if wa_id.is_empty() {
+        return false;
+    }
+    let Some(slot) = BG_NOTIFIED_WA_IDS.get() else {
+        return false;
+    };
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(pos) = guard.iter().position(|s| s == wa_id) {
+            guard.remove(pos);
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
 pub struct LiveManager {
     cmd_tx: tokio_mpsc::UnboundedSender<LiveCommand>,
-    evt_rx: mpsc::Receiver<LiveEvent>,
+    evt_rx: Arc<Mutex<mpsc::Receiver<LiveEvent>>>,
     pub waker: UiWaker,
 }
 
 impl LiveManager {
+    pub fn global() -> Self {
+        GLOBAL_LIVE.get_or_init(Self::spawn_worker).clone()
+    }
+
     pub fn spawn() -> Self {
+        Self::global()
+    }
+
+    fn spawn_worker() -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<LiveCommand>();
         let worker_cmd_tx = cmd_tx.clone();
         let (evt_tx, evt_rx) = mpsc::channel::<LiveEvent>();
@@ -665,6 +827,36 @@ impl LiveManager {
                         };
 
                         match cmd {
+                            LiveCommand::EnsureConnected {
+                                account_id,
+                                db_path,
+                            } => {
+                                if let Some(sess) = sessions.get(&account_id) {
+                                    let is_conn = sess.connected.load(Ordering::Relaxed);
+                                    emit(
+                                        &evt_tx,
+                                        &worker_waker,
+                                        LiveEvent::LinkStatus {
+                                            account_id,
+                                            status: if is_conn {
+                                                LiveLinkStatus::Connected { jid: None }
+                                            } else {
+                                                LiveLinkStatus::Connecting
+                                            },
+                                        },
+                                    );
+                                    continue;
+                                }
+                                start_or_relink_session(
+                                    account_id,
+                                    db_path,
+                                    &mut sessions,
+                                    &evt_tx,
+                                    &worker_cmd_tx,
+                                    &worker_waker,
+                                )
+                                .await;
+                            }
                             LiveCommand::Connect {
                                 account_id,
                                 db_path,
@@ -673,111 +865,15 @@ impl LiveManager {
                                 account_id,
                                 db_path,
                             } => {
-                                // Stop any existing handle for this account cleanly
-                                if let Some(prev) = sessions.remove(&account_id) {
-                                    drop(prev.handle);
-                                }
-                                emit(
+                                start_or_relink_session(
+                                    account_id,
+                                    db_path,
+                                    &mut sessions,
                                     &evt_tx,
+                                    &worker_cmd_tx,
                                     &worker_waker,
-                                    LiveEvent::LinkStatus {
-                                        account_id,
-                                        status: LiveLinkStatus::Connecting,
-                                    },
-                                );
-                                if let Some(parent) = db_path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                let db_str = db_path.to_string_lossy().to_string();
-                                match SqliteStore::open(&db_str).await {
-                                    Ok(store) => {
-                                        let connected_flag = Arc::new(
-                                            std::sync::atomic::AtomicBool::new(false),
-                                        );
-                                        let pairing_phone = Arc::new(Mutex::new(None::<String>));
-                                        let pair_code_needs_refresh = Arc::new(
-                                            std::sync::atomic::AtomicBool::new(false),
-                                        );
-                                        let poll_secrets = Arc::new(Mutex::new(HashMap::new()));
-                                        let handler = BridgeEventHandler {
-                                            account_id,
-                                            db_path: db_path.clone(),
-                                            evt_tx: evt_tx.clone(),
-                                            cmd_tx: worker_cmd_tx.clone(),
-                                            waker: worker_waker.clone(),
-                                            connected: connected_flag.clone(),
-                                            pairing_phone: pairing_phone.clone(),
-                                            pair_code_needs_refresh: pair_code_needs_refresh
-                                                .clone(),
-                                            poll_secrets: poll_secrets.clone(),
-                                        };
-                                        let bot_res = Bot::builder()
-                                            .with_backend(store)
-                                            .with_device_props(
-                                                DevicePropsOverride::new()
-                                                    .with_os(zapfast_device_name())
-                                                    .with_version(zapfast_app_version())
-                                                    .with_platform_type(
-                                                        wa::device_props::PlatformType::DESKTOP,
-                                                    ),
-                                            )
-                                            .with_event_handler(handler)
-                                            .build()
-                                            .await;
-
-                                        match bot_res {
-                                            Ok(bot) => {
-                                                let handle = bot.spawn();
-                                                let client = handle.client();
-                                                sessions.insert(
-                                                    account_id,
-                                                    ActiveSession {
-                                                        handle,
-                                                        client,
-                                                        connected: connected_flag,
-                                                        pairing_phone,
-                                                        pair_code_needs_refresh,
-                                                        poll_secrets,
-                                                    },
-                                                );
-                                                emit(
-                                                    &evt_tx,
-                                                    &worker_waker,
-                                                    LiveEvent::Log {
-                                                        level: "INFO",
-                                                        message: format!(
-                                                            "Started ZapFast native WhatsApp session for account #{account_id}."
-                                                        ),
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                emit(
-                                                    &evt_tx,
-                                                    &worker_waker,
-                                                    LiveEvent::LinkStatus {
-                                                        account_id,
-                                                        status: LiveLinkStatus::Error(format!(
-                                                            "Connection error: {err}"
-                                                        )),
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        emit(
-                                            &evt_tx,
-                                            &worker_waker,
-                                            LiveEvent::LinkStatus {
-                                                account_id,
-                                                status: LiveLinkStatus::Error(format!(
-                                                    "Could not open session store: {err}"
-                                                )),
-                                            },
-                                        );
-                                    }
-                                }
+                                )
+                                .await;
                             }
                             LiveCommand::PairWithPhone { account_id, phone } => {
                                 let clean_digits: String =
@@ -2667,7 +2763,7 @@ impl LiveManager {
 
         Self {
             cmd_tx,
-            evt_rx,
+            evt_rx: Arc::new(Mutex::new(evt_rx)),
             waker,
         }
     }
@@ -2678,11 +2774,169 @@ impl LiveManager {
 
     pub fn drain_events(&self) -> Vec<LiveEvent> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.evt_rx.try_recv() {
-            out.push(ev);
+        if let Ok(rx) = self.evt_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
         }
         out
     }
+}
+
+async fn start_or_relink_session(
+    account_id: u64,
+    db_path: PathBuf,
+    sessions: &mut HashMap<u64, ActiveSession>,
+    evt_tx: &mpsc::Sender<LiveEvent>,
+    worker_cmd_tx: &tokio_mpsc::UnboundedSender<LiveCommand>,
+    worker_waker: &UiWaker,
+) {
+    if let Some(prev) = sessions.remove(&account_id) {
+        drop(prev.handle);
+    }
+    emit(
+        evt_tx,
+        worker_waker,
+        LiveEvent::LinkStatus {
+            account_id,
+            status: LiveLinkStatus::Connecting,
+        },
+    );
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let db_str = db_path.to_string_lossy().to_string();
+    match SqliteStore::open(&db_str).await {
+        Ok(store) => {
+            let connected_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pairing_phone = Arc::new(Mutex::new(None::<String>));
+            let pair_code_needs_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let poll_secrets = Arc::new(Mutex::new(HashMap::new()));
+            let handler = BridgeEventHandler {
+                account_id,
+                db_path: db_path.clone(),
+                evt_tx: evt_tx.clone(),
+                cmd_tx: worker_cmd_tx.clone(),
+                waker: worker_waker.clone(),
+                connected: connected_flag.clone(),
+                pairing_phone: pairing_phone.clone(),
+                pair_code_needs_refresh: pair_code_needs_refresh.clone(),
+                poll_secrets: poll_secrets.clone(),
+            };
+            let bot_res = Bot::builder()
+                .with_backend(store)
+                .with_device_props(
+                    DevicePropsOverride::new()
+                        .with_os(zapfast_device_name())
+                        .with_version(zapfast_app_version())
+                        .with_platform_type(wa::device_props::PlatformType::DESKTOP),
+                )
+                .with_event_handler(handler)
+                .build()
+                .await;
+
+            match bot_res {
+                Ok(bot) => {
+                    let handle = bot.spawn();
+                    let client = handle.client();
+                    sessions.insert(
+                        account_id,
+                        ActiveSession {
+                            handle,
+                            client,
+                            connected: connected_flag,
+                            pairing_phone,
+                            pair_code_needs_refresh,
+                            poll_secrets,
+                        },
+                    );
+                    emit(
+                        evt_tx,
+                        worker_waker,
+                        LiveEvent::Log {
+                            level: "INFO",
+                            message: format!(
+                                "Started ZapFast native WhatsApp session for account #{account_id}."
+                            ),
+                        },
+                    );
+                }
+                Err(err) => {
+                    emit(
+                        evt_tx,
+                        worker_waker,
+                        LiveEvent::LinkStatus {
+                            account_id,
+                            status: LiveLinkStatus::Error(format!("Connection error: {err}")),
+                        },
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            emit(
+                evt_tx,
+                worker_waker,
+                LiveEvent::LinkStatus {
+                    account_id,
+                    status: LiveLinkStatus::Error(format!("Could not open session store: {err}")),
+                },
+            );
+        }
+    }
+}
+
+pub fn start_headless_background_sync() {
+    let Some(state) = crate::model::load_state() else {
+        return;
+    };
+    if !state.settings.run_in_background {
+        return;
+    }
+    sync_bg_notify_config(&state.settings, &state.accounts);
+    let live = LiveManager::global();
+    for acc in &state.accounts {
+        if acc.enabled && acc.provider == AccountProvider::WhatsApp && has_saved_session(acc.id) {
+            live.send(LiveCommand::EnsureConnected {
+                account_id: acc.id,
+                db_path: session_db_path(acc.id),
+            });
+        }
+    }
+}
+
+pub fn dispatch_headless_quick_reply(account_id: u64, chat_id: u64, raw_text: &str) {
+    let text = raw_text.trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    let Some(state) = crate::model::load_state() else {
+        return;
+    };
+    let Some(wa_jid) = state
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+        .and_then(|c| c.wa_jid.clone())
+    else {
+        return;
+    };
+    let live = LiveManager::global();
+    if has_saved_session(account_id) {
+        live.send(LiveCommand::EnsureConnected {
+            account_id,
+            db_path: session_db_path(account_id),
+        });
+    }
+    let local_msg_id = epoch_millis_now();
+    live.send(LiveCommand::SendText {
+        account_id,
+        local_msg_id,
+        jid: wa_jid,
+        text,
+        reply_to: None,
+    });
 }
 
 type PollSecretsMap = Arc<Mutex<HashMap<String, (String, Vec<u8>, Vec<String>)>>>;
@@ -3592,6 +3846,75 @@ impl EventHandler for BridgeEventHandler {
                         is_group,
                         msg: Box::new(live_msg.clone()),
                     });
+                    if !outgoing
+                        && is_ui_backgrounded()
+                        && chrono::Utc::now().timestamp() - live_msg.timestamp_secs <= 600
+                    {
+                        let cfg = BG_NOTIFY_CONFIG
+                            .get()
+                            .and_then(|m| m.lock().ok())
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let now = Local::now();
+                        let cur_mins = (now.hour() * 60 + now.minute()) as u16;
+                        if should_send_bg_notification(&cfg, self.account_id, is_group, cur_mins) {
+                            record_bg_notified(&live_msg.wa_id);
+                            let acc_label = cfg
+                                .account_names
+                                .get(&self.account_id)
+                                .cloned()
+                                .unwrap_or_else(|| "WhatsApp".to_owned());
+                            let sender_display = if is_group {
+                                format!("{} · {}", live_msg.sender, chat_name)
+                            } else {
+                                chat_name.clone()
+                            };
+                            let title = if cfg.show_name {
+                                format!("{sender_display} · {acc_label}")
+                            } else {
+                                format!("OnyxHub · {acc_label}")
+                            };
+                            let preview = if !live_msg.body.trim().is_empty() {
+                                live_msg.body.clone()
+                            } else if let Some(cap) = &live_msg.media_caption {
+                                cap.clone()
+                            } else if let Some(att) = &live_msg.attachment {
+                                format!("File: {}", att.filename)
+                            } else if live_msg.voice_note.is_some() {
+                                "Voice message".to_owned()
+                            } else {
+                                "New message".to_owned()
+                            };
+                            let body = if cfg.show_preview {
+                                preview
+                            } else {
+                                "New message".to_owned()
+                            };
+                            #[cfg(target_os = "android")]
+                            {
+                                let resolved_chat_id = cfg
+                                    .chat_ids_by_jid
+                                    .get(&(self.account_id, chat_jid.clone()))
+                                    .copied()
+                                    .or_else(|| {
+                                        alt_jid.as_ref().and_then(|aj| {
+                                            cfg.chat_ids_by_jid
+                                                .get(&(self.account_id, aj.clone()))
+                                                .copied()
+                                        })
+                                    })
+                                    .unwrap_or(0);
+                                crate::android_bridge::android_notify_chat_message(
+                                    self.account_id,
+                                    resolved_chat_id,
+                                    &title,
+                                    &body,
+                                );
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            crate::desktop_services::send_os_notification(title, body);
+                        }
+                    }
                     emit(
                         &self.evt_tx,
                         &self.waker,
@@ -3806,6 +4129,9 @@ impl EventHandler for BridgeEventHandler {
 }
 
 fn emit(tx: &mpsc::Sender<LiveEvent>, waker: &UiWaker, ev: LiveEvent) {
+    if !UI_ATTACHED.load(Ordering::Relaxed) {
+        return;
+    }
     let _ = tx.send(ev);
     waker.wake();
 }
@@ -4668,4 +4994,57 @@ pub fn self_test_live_qr() -> Result<String, String> {
     let _ = std::fs::remove_file(format!("{}-wal", temp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", temp_db.display()));
     result
+}
+
+#[cfg(test)]
+mod bg_sync_tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_background_flags_default_false_on_legacy_json() {
+        let s: AppSettings = serde_json::from_str("{}").expect("empty JSON should deserialize");
+        assert!(!s.run_in_background);
+        assert!(!s.bg_permission_dismissed);
+    }
+
+    #[test]
+    fn bg_notification_filter_respects_mute_groups_and_quiet_hours() {
+        let mut cfg = BgNotifyConfig {
+            enabled: true,
+            show_name: true,
+            show_preview: true,
+            global_mute: false,
+            mute_groups_only: true,
+            quiet_hours_enabled: true,
+            quiet_hours_start: "23:00".to_owned(),
+            quiet_hours_end: "07:30".to_owned(),
+            account_names: HashMap::new(),
+            muted_accounts: HashSet::from([9]),
+            chat_ids_by_jid: HashMap::new(),
+        };
+
+        // Allowed DM at 14:00
+        assert!(should_send_bg_notification(&cfg, 1, false, 14 * 60));
+        // Suppressed group when mute_groups_only=true
+        assert!(!should_send_bg_notification(&cfg, 1, true, 14 * 60));
+        // Suppressed muted account
+        assert!(!should_send_bg_notification(&cfg, 9, false, 14 * 60));
+        // Suppressed during overnight quiet hours (23:30 and 06:00)
+        assert!(!should_send_bg_notification(&cfg, 1, false, 23 * 60 + 30));
+        assert!(!should_send_bg_notification(&cfg, 1, false, 6 * 60));
+        // Allowed right at quiet-hours end boundary (07:30)
+        assert!(should_send_bg_notification(&cfg, 1, false, 7 * 60 + 30));
+        // Suppressed when global_mute=true
+        cfg.global_mute = true;
+        assert!(!should_send_bg_notification(&cfg, 1, false, 14 * 60));
+    }
+
+    #[test]
+    fn bg_notified_wa_id_dedup_consumes_once() {
+        let unique = format!("bg_dedup_test_{}", std::process::id());
+        assert!(!take_bg_notified(&unique));
+        record_bg_notified(&unique);
+        assert!(take_bg_notified(&unique));
+        assert!(!take_bg_notified(&unique));
+    }
 }

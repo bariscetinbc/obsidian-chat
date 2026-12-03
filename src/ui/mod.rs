@@ -51,6 +51,15 @@ impl eframe::App for ObsidianApp {
         self.last_time_sec = ctx.input(|i| i.time);
         self.frames_drawn = self.frames_drawn.saturating_add(1);
         self.desired_webview = None;
+        if self.screenshot_path.is_none() {
+            crate::live::mark_ui_active();
+        }
+        if self.start_hidden_to_tray && self.frames_drawn >= 2 {
+            self.start_hidden_to_tray = false;
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        }
 
         // Drain live WhatsApp events (QR codes, history sync, incoming messages, typing, receipts)
         self.poll_live_events(&ctx);
@@ -63,6 +72,7 @@ impl eframe::App for ObsidianApp {
                 || self.backup_restore_rx.is_some()
                 || self.wallpaper_picker_rx.is_some()
                 || self.update_rx.is_some()
+                || self.update_download_rx.is_some()
                 || self.gif_search_rx.is_some()
                 || self.gif_thumb_rx.is_some()
                 || self.gif_send_rx.is_some()
@@ -107,8 +117,10 @@ impl eframe::App for ObsidianApp {
             ctx.set_zoom_factor(zoom);
         }
 
-        // Handle ZapZap & messaging keyboard shortcuts
-        handle_shortcuts(self, &ctx);
+        // Handle ZapZap & messaging keyboard shortcuts + Android edge-swipe back
+        let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
+        handle_shortcuts(self, &ctx, is_mobile);
+        handle_mobile_edge_swipe_back(self, &ctx, is_mobile);
 
         // Apply darker Obsidian / selected palette to egui visuals ONLY when theme/darkness changes
         let palette = self.palette(&ctx);
@@ -121,10 +133,11 @@ impl eframe::App for ObsidianApp {
             self.settings.accent,
             (self.settings.darkness_depth * 1000.0).round() as u16,
             sys_dark,
+            is_mobile,
         );
         if self.last_applied_palette_key != Some(palette_key) {
             self.last_applied_palette_key = Some(palette_key);
-            palette.apply_to_ctx(&ctx);
+            palette.apply_to_ctx(&ctx, is_mobile);
         }
 
         // Keep Android soft keyboard synchronized with text-input focus and reserve safe insets
@@ -149,6 +162,7 @@ impl eframe::App for ObsidianApp {
                 .frame(Frame::new().fill(top_bg).inner_margin(Margin::ZERO))
                 .show(ui, |_ui| {});
         }
+        // Safe-area top & bottom padding for Android status bar / gesture navigation bar.
         if safe_bottom > 0.0 {
             let bot_bg = if self.mobile_tab == MobileTab::Inbox && self.mobile_show_conversation {
                 palette.panel
@@ -162,8 +176,6 @@ impl eframe::App for ObsidianApp {
                 .frame(Frame::new().fill(bot_bg).inner_margin(Margin::ZERO))
                 .show(ui, |_ui| {});
         }
-
-        let is_mobile = cfg!(target_os = "android") || ctx.content_rect().width() < 680.0;
 
         // Optional Top Menu Bar (desktop only; hidden on mobile/Android for clean Beeper-style chrome)
         if !is_mobile && self.settings.show_menu_bar {
@@ -442,7 +454,10 @@ impl eframe::App for ObsidianApp {
                     egui::CornerRadius::ZERO,
                     egui::Color32::from_rgba_unmultiplied(6, 12, 16, 195),
                 );
-                let card = egui::Rect::from_center_size(screen.center(), egui::vec2(340.0, 120.0));
+                let card = egui::Rect::from_center_size(
+                    screen.center(),
+                    egui::vec2((screen.width() - 24.0).clamp(240.0, 340.0), 120.0),
+                );
                 painter.rect_filled(card, egui::CornerRadius::same(16), palette.panel);
                 painter.rect_stroke(
                     card,
@@ -490,6 +505,8 @@ impl eframe::App for ObsidianApp {
             || self.status_modal_open
             || self.scheduled_modal_open
             || self.pending_encrypted_backup_path.is_some()
+            || self.mobile_msg_sheet.is_some()
+            || self.mobile_chat_sheet.is_some()
             || self.screenshot_path.is_some()
             || egui::Popup::is_any_open(&ctx);
         let desired = if overlay_blocking || self.frames_drawn < 4 {
@@ -591,7 +608,106 @@ impl eframe::App for ObsidianApp {
     }
 }
 
-fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
+fn perform_back_navigation(app: &mut ObsidianApp, is_mobile: bool) -> bool {
+    if app.mobile_msg_sheet.is_some() {
+        app.mobile_msg_sheet = None;
+    } else if app.mobile_chat_sheet.is_some() {
+        app.mobile_chat_sheet = None;
+    } else if app.lightbox_image.is_some() {
+        app.lightbox_image = None;
+    } else if app.message_info_target.is_some() {
+        app.message_info_target = None;
+    } else if app.forward_target.is_some() {
+        app.forward_target = None;
+        app.forward_query.clear();
+    } else if app.attachment_preview_open {
+        app.attachment_preview_open = false;
+        app.attachment_caption.clear();
+        app.pending_attachment = None;
+    } else if app.link_modal_account_id.is_some() {
+        app.link_modal_account_id = None;
+    } else if app.quick_switcher_open {
+        app.quick_switcher_open = false;
+        app.quick_switcher_query.clear();
+    } else if app.starred_view_open {
+        app.starred_view_open = false;
+        app.starred_query.clear();
+    } else if app.unified_inbox_open {
+        app.unified_inbox_open = false;
+    } else if app.phone_dialog.open {
+        app.phone_dialog.open = false;
+    } else if app.account_form.open {
+        app.account_form.open = false;
+    } else if app.shortcuts_open {
+        app.shortcuts_open = false;
+    } else if app.downloads_open {
+        app.downloads_open = false;
+    } else if app.poll_modal_open {
+        app.poll_modal_open = false;
+    } else if app.location_modal_open {
+        app.location_modal_open = false;
+    } else if app.new_group_modal_open {
+        app.new_group_modal_open = false;
+    } else if app.status_modal_open {
+        app.status_modal_open = false;
+    } else if app.scheduled_modal_open {
+        app.scheduled_modal_open = false;
+    } else if app.pending_encrypted_backup_path.is_some() {
+        app.pending_encrypted_backup_path = None;
+        app.backup_restore_password_input.clear();
+    } else if app.pending_incoming_share.is_some() {
+        app.pending_incoming_share = None;
+        app.share_picker_query.clear();
+    } else if app.emoji_picker_open
+        || app.gif_picker_open
+        || app.attach_menu_open
+        || app.quick_replies_open
+        || app.schedule_picker_open
+    {
+        app.emoji_picker_open = false;
+        app.gif_picker_open = false;
+        app.attach_menu_open = false;
+        app.quick_replies_open = false;
+        app.schedule_picker_open = false;
+    } else if app.view != MainView::Chats {
+        app.set_view(MainView::Chats);
+    } else if app.editing_message_id.is_some() {
+        app.editing_message_id = None;
+        if let Some(c) = app.active_account_mut().and_then(|a| {
+            a.active_chat_id
+                .and_then(|cid| a.chats.iter_mut().find(|c| c.id == cid))
+        }) {
+            c.draft.clear();
+        }
+    } else if app.replying_to.is_some() {
+        app.replying_to = None;
+    } else if app.multi_select_mode {
+        app.multi_select_mode = false;
+        app.selected_msg_ids.clear();
+    } else if app.voice_recorder.is_recording() || app.recorded_voice_preview.is_some() {
+        app.cancel_voice_recording();
+    } else if app.conv_search_open {
+        app.conv_search_open = false;
+        app.conv_search_query.clear();
+    } else if is_mobile && app.contact_info_open {
+        app.contact_info_open = false;
+    } else if is_mobile && (app.mobile_search_open || !app.chat_search.is_empty()) {
+        app.mobile_search_open = false;
+        app.chat_search.clear();
+    } else if is_mobile && app.mobile_show_conversation {
+        app.mobile_show_conversation = false;
+        app.chat_anim_start = app.last_time_sec;
+    } else if is_mobile && app.mobile_settings_in_detail {
+        app.mobile_settings_in_detail = false;
+    } else if is_mobile && app.mobile_tab != MobileTab::Inbox {
+        app.mobile_tab = MobileTab::Inbox;
+    } else {
+        return false;
+    }
+    true
+}
+
+fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool) {
     if app.locked {
         return;
     }
@@ -603,73 +719,16 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         )
     });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if app.message_info_target.is_some() {
-            app.message_info_target = None;
-        } else if app.forward_target.is_some() {
-            app.forward_target = None;
-            app.forward_query.clear();
-        } else if app.lightbox_image.is_some() {
-            app.lightbox_image = None;
-        } else if app.attachment_preview_open {
-            app.attachment_preview_open = false;
-            app.attachment_caption.clear();
-            app.pending_attachment = None;
-        } else if app.quick_switcher_open {
-            app.quick_switcher_open = false;
-            app.quick_switcher_query.clear();
-        } else if app.starred_view_open {
-            app.starred_view_open = false;
-            app.starred_query.clear();
-        } else if app.unified_inbox_open {
-            app.unified_inbox_open = false;
-        } else if app.phone_dialog.open {
-            app.phone_dialog.open = false;
-        } else if app.account_form.open {
-            app.account_form.open = false;
-        } else if app.shortcuts_open {
-            app.shortcuts_open = false;
-        } else if app.downloads_open {
-            app.downloads_open = false;
-        } else if app.poll_modal_open {
-            app.poll_modal_open = false;
-        } else if app.location_modal_open {
-            app.location_modal_open = false;
-        } else if app.new_group_modal_open {
-            app.new_group_modal_open = false;
-        } else if app.status_modal_open {
-            app.status_modal_open = false;
-        } else if app.scheduled_modal_open {
-            app.scheduled_modal_open = false;
-        } else if app.pending_encrypted_backup_path.is_some() {
-            app.pending_encrypted_backup_path = None;
-            app.backup_restore_password_input.clear();
-        } else if app.view != MainView::Chats {
-            app.set_view(MainView::Chats);
-        } else if app.editing_message_id.is_some() {
-            app.editing_message_id = None;
-            if let Some(c) = app.active_account_mut().and_then(|a| {
-                a.active_chat_id
-                    .and_then(|cid| a.chats.iter_mut().find(|c| c.id == cid))
-            }) {
-                c.draft.clear();
-            }
-        } else if app.replying_to.is_some() {
-            app.replying_to = None;
-        } else if app.multi_select_mode {
-            app.multi_select_mode = false;
-            app.selected_msg_ids.clear();
-        } else if app.schedule_picker_open {
-            app.schedule_picker_open = false;
-        } else if app.quick_replies_open {
-            app.quick_replies_open = false;
-        } else if app.gif_picker_open {
-            app.gif_picker_open = false;
-        } else if app.voice_recorder.is_recording() || app.recorded_voice_preview.is_some() {
-            app.cancel_voice_recording();
-        } else if app.conv_search_open {
-            app.conv_search_open = false;
-            app.conv_search_query.clear();
+    let (esc, browser_back) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::BrowserBack),
+        )
+    });
+    if esc || browser_back {
+        let handled = perform_back_navigation(app, is_mobile);
+        if !handled && browser_back && is_mobile {
+            crate::android_bridge::move_task_to_back();
         }
     }
 
@@ -818,6 +877,32 @@ fn handle_shortcuts(app: &mut ObsidianApp, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
             app.settings.theme = ThemeMode::Light;
             app.dirty = true;
+        }
+    }
+}
+
+fn handle_mobile_edge_swipe_back(app: &mut ObsidianApp, ctx: &egui::Context, is_mobile: bool) {
+    if !is_mobile || app.locked || app.lightbox_image.as_ref().is_some_and(|lb| lb.zoom > 1.05) {
+        app.mobile_edge_swipe_start = None;
+        return;
+    }
+    let (pressed, released, pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos(),
+        )
+    });
+    if pressed {
+        app.mobile_edge_swipe_start = pos.filter(|p| p.x <= 36.0);
+    }
+    if released {
+        if let (Some(start), Some(end)) = (app.mobile_edge_swipe_start.take(), pos) {
+            let dx = end.x - start.x;
+            let dy = (end.y - start.y).abs();
+            if dx >= 56.0 && dy < 64.0 {
+                let _ = perform_back_navigation(app, is_mobile);
+            }
         }
     }
 }

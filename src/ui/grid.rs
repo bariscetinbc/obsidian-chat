@@ -7,36 +7,37 @@ use crate::theme::{Palette, toggle_switch};
 /// ZapZap's `BrowserGridView` reimagined in Obsidian Dark:
 /// responsive cards for every isolated account with unread badges, mute/enable toggles, and quick-switch.
 pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
+    let is_mobile = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 680.0;
+    let margin = if is_mobile {
+        Margin::symmetric(14, 12)
+    } else {
+        Margin::symmetric(28, 22)
+    };
     egui::CentralPanel::no_frame()
-        .frame(
-            Frame::new()
-                .fill(palette.window)
-                .inner_margin(Margin::symmetric(28, 22)),
-        )
+        .frame(Frame::new().fill(palette.window).inner_margin(margin))
         .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             // Header
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(
-                        RichText::new("Accounts Overview")
-                            .size(22.0)
-                            .strong()
-                            .color(palette.text),
-                    );
-                    ui.label(
-                        RichText::new("Switch, mute, enable, or manage your isolated messaging sessions at a glance.")
-                            .size(13.0)
-                            .color(palette.secondary),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if is_mobile {
+                ui.label(
+                    RichText::new("Accounts Overview")
+                        .size(21.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new("Switch, mute, enable, or manage your isolated messaging sessions at a glance.")
+                        .size(12.5)
+                        .color(palette.secondary),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     if ui
                         .add(
                             egui::Button::new(
                                 RichText::new("Back to Chats")
-                                    .size(13.0)
+                                    .size(12.5)
                                     .color(palette.text),
                             )
                             .fill(palette.surface)
@@ -47,28 +48,11 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     {
                         app.set_view(MainView::Chats);
                     }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ Add Teams")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0x62, 0x64, 0xa7))
-                            .corner_radius(CornerRadius::same(9)),
-                        )
-                        .clicked()
-                    {
-                        app.open_new_teams_account_modal();
-                    }
-
                     if ui
                         .add(
                             egui::Button::new(
                                 RichText::new("+ Add Account")
-                                    .size(13.0)
+                                    .size(12.5)
                                     .strong()
                                     .color(palette.on_accent),
                             )
@@ -79,8 +63,90 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                     {
                         app.open_new_account_modal();
                     }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+ Add Teams")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x62, 0x64, 0xa7))
+                            .corner_radius(CornerRadius::same(9)),
+                        )
+                        .clicked()
+                    {
+                        app.open_new_teams_account_modal();
+                    }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new("Accounts Overview")
+                                .size(22.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new("Switch, mute, enable, or manage your isolated messaging sessions at a glance.")
+                                .size(13.0)
+                                .color(palette.secondary),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Back to Chats")
+                                        .size(13.0)
+                                        .color(palette.text),
+                                )
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.outline_strong))
+                                .corner_radius(CornerRadius::same(9)),
+                            )
+                            .clicked()
+                        {
+                            app.set_view(MainView::Chats);
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ Add Teams")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x62, 0x64, 0xa7))
+                                .corner_radius(CornerRadius::same(9)),
+                            )
+                            .clicked()
+                        {
+                            app.open_new_teams_account_modal();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ Add Account")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(CornerRadius::same(9)),
+                            )
+                            .clicked()
+                        {
+                            app.open_new_account_modal();
+                        }
+                    });
+                });
+            }
 
             ui.add_space(18.0);
 
@@ -161,7 +227,10 @@ pub fn show(app: &mut ObsidianApp, ui: &mut Ui, palette: &Palette) {
                                     .corner_radius(CornerRadius::same(14))
                                     .inner_margin(Margin::same(16))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_w - 32.0);
+                                        let inner_w = (card_w - 32.0).max(180.0);
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                         ui.spacing_mut().item_spacing.y = 10.0;
 
                                         // Card Top Row: Avatar/Badge + Name + Status Pill
